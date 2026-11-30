@@ -50,7 +50,7 @@
     "test:compat": "node --test scripts/check-compatibility-manifest.test.mjs"
   },
   "dependencies": {
-    "next": "16.4.2"
+    "next": "16.4.6"
   },
   "engines": {
     "node": ">=20"
