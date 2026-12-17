@@ -32,6 +32,7 @@ function makeEvent(overrides: Partial<OutboxEvent> = {}): OutboxEvent {
     maxAttempts: 8,
     dedupeKey: null,
     lastError: null,
+    originalEventId: null,
     createdAt: new Date(),
     updatedAt: new Date(),
     dispatchedAt: null,

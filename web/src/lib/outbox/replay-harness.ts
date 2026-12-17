@@ -239,6 +239,7 @@ export async function runOutboxReplay(
         maxAttempts: input.maxAttempts ?? config.defaultMaxAttempts,
         dedupeKey,
         lastError: null,
+        originalEventId: null,
         createdAt,
         updatedAt: createdAt,
         dispatchedAt: null,

@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => ({
   mockDb: { select: vi.fn(), insert: vi.fn(), update: vi.fn(), delete: vi.fn(), execute: vi.fn(), transaction: vi.fn() },
 }));
 vi.mock("@/db", () => ({ db: mocks.mockDb }));
+// The structured logger stamps Date.now(); keep it out of the wall-clock assertions.
+vi.mock("@/lib/logger", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 
 import * as store from "../src/lib/outbox/store";
 
