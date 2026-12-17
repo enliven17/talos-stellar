@@ -685,14 +685,35 @@ export class TalosEventStream {
     return this._schemaVersionInfo;
   }
 
+  /**
+   * Whether the current connection's resume detected a server-side history
+   * gap (the server could not replay from the last checkpoint). Reset to
+   * `false` on each new connection. Useful for observability; callers that
+   * need to react should use {@link TalosEventStreamOptions.onHistoryGap}.
+   */
+  get hadHistoryGapOnLastResume(): boolean {
+    return this.lastResumeHadHistoryGap;
+  }
+
+  /**
+   * Manually acknowledge that an event has been processed, persisting a
+   * checkpoint to {@link TalosEventStreamOptions.checkpointStore}.
+   *
+   * Only effective in `"manual"` ack mode with a configured checkpoint store.
+   * In `"auto"` mode (the default) checkpoints are persisted automatically
+   * after every delivered event and this call is a no-op.
+   *
+   * Never throws — a failing store is swallowed so processing is never wedged.
+   */
+  async acknowledge(eventId: string): Promise<void> {
+    if (this.opts.ackMode !== "manual" || !this.opts.checkpointStore) return;
+    if (typeof eventId !== "string" || eventId === "") return;
+    await this._persistCheckpoint(eventId);
+  }
+
   // ── Internal connection loop ───────────────────────────────────────────────
 
   private async run(): Promise<void> {
-    // Seed the resume cursor from the durable checkpoint so a fresh process
-    // resumes from the last acknowledged event identity rather than starting
-    // live. Done once, before the reconnect loop, so mid-loop reconnects keep
-    // using the in-memory cursor that the stream keeps up to date.
-    await this._loadCheckpoint();
     while (
       this.state !== StreamState.Closed &&
       this.reconnectAttempt <= this.opts.maxReconnectAttempts
@@ -702,6 +723,17 @@ export class TalosEventStream {
           ? StreamState.Connecting
           : StreamState.Reconnecting,
       );
+      // Only yield when a store is configured, so the store-less path opens
+      // the connection synchronously exactly as before.
+      if (this.reconnectAttempt === 0 && this.opts.checkpointStore !== undefined) {
+        // Seed the resume cursor from the durable checkpoint so a fresh process
+        // resumes from the last acknowledged event identity rather than starting
+        // live. Done once, after entering Connecting synchronously (keeps
+        // connect() idempotent), so mid-loop reconnects keep using the in-memory
+        // cursor that the stream keeps up to date.
+        await this._loadCheckpoint();
+        if (this.state === StreamState.Closed) break;
+      }
       this.opts.logger?.info("sse:connecting", {
         attempt: this.reconnectAttempt,
         lastEventId: this.lastEventId ?? null,
@@ -813,6 +845,25 @@ export class TalosEventStream {
       negotiated: this._schemaVersionInfo.negotiated,
       compatible: this._schemaVersionInfo.compatible,
     });
+
+    // Per-connection reset: the gap flag reflects THIS connection's resume.
+    this.lastResumeHadHistoryGap = false;
+
+    // Distinguish a server-side history gap from an ordinary reconnect: when
+    // resuming with a Last-Event-ID, a server that cannot replay from that
+    // cursor signals it via the `x-talos-stream-gap` response header. An
+    // ordinary (replayable) reconnect omits the header.
+    if (this.lastEventId !== undefined) {
+      const gapHeader = res.headers.get("x-talos-stream-gap");
+      if (gapHeader === "true" || gapHeader === "1") {
+        const reason = res.headers.get("x-talos-stream-gap-reason") ?? undefined;
+        this._emitHistoryGap({
+          signal: "response-header",
+          requestedAfterEventId: this.lastEventId,
+          reason,
+        });
+      }
+    }
 
     this._setState(StreamState.Open);
     this.heartbeatMisses = 0;
