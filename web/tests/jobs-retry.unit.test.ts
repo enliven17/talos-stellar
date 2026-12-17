@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { backoffMs, decideRetry } from "../src/lib/jobs/retry";
+import { backoffMs, decideRetry, MIN_RETRY_DELAY_MS } from "../src/lib/jobs/retry";
 
 describe("jobs/retry — backoffMs", () => {
   it("grows exponentially with attempts for transient jobs", () => {
@@ -21,13 +21,22 @@ describe("jobs/retry — backoffMs", () => {
     expect(backoffMs("rate_limited", 20, noJitter)).toBe(15 * 60_000);
   });
 
-  it("applies full jitter — result is in [0, exponentialValue)", () => {
+  it("applies full jitter — result is in [MIN_RETRY_DELAY_MS, exponentialValue)", () => {
     const exponentialValue = 4_000; // attempts=3 → base 1000 * 2^2
     for (const random of [0, 0.5, 0.999999]) {
       const delay = backoffMs("transient", 3, () => random);
-      expect(delay).toBeGreaterThanOrEqual(0);
+      expect(delay).toBeGreaterThanOrEqual(MIN_RETRY_DELAY_MS);
       expect(delay).toBeLessThan(exponentialValue);
     }
+  });
+
+  it("clamps zero-jitter backoff to the minimum delay while preserving the cap", () => {
+    const zeroJitter = () => 0;
+    const noJitter = () => 1;
+    expect(backoffMs("transient", 1, zeroJitter)).toBe(MIN_RETRY_DELAY_MS);
+    expect(backoffMs("transient", 20, zeroJitter)).toBe(MIN_RETRY_DELAY_MS);
+    expect(backoffMs("rate_limited", 1, zeroJitter)).toBe(MIN_RETRY_DELAY_MS);
+    expect(backoffMs("rate_limited", 20, noJitter)).toBe(15 * 60_000);
   });
 });
 
@@ -35,7 +44,7 @@ describe("jobs/retry — decideRetry", () => {
   it("retries a transient failure below maxAttempts", () => {
     const decision = decideRetry({ retryClass: "transient", attempts: 2, maxAttempts: 8 }, () => 0.5);
     expect(decision.action).toBe("retry");
-    if (decision.action === "retry") expect(decision.delayMs).toBeGreaterThanOrEqual(0);
+    if (decision.action === "retry") expect(decision.delayMs).toBeGreaterThanOrEqual(MIN_RETRY_DELAY_MS);
   });
 
   it("dead-letters a transient job once attempts reach maxAttempts", () => {

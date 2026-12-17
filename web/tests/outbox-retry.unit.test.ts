@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { backoffMs, boundRetryDelayMs, decideRetry, MAX_RETRY_DELAY_MS } from "../src/lib/outbox/retry";
+import { backoffMs, boundRetryDelayMs, decideRetry, MAX_RETRY_DELAY_MS, MIN_RETRY_DELAY_MS } from "../src/lib/outbox/retry";
 
 describe("outbox/retry — backoffMs", () => {
   it("grows exponentially and is capped at 5 minutes", () => {
@@ -10,13 +10,19 @@ describe("outbox/retry — backoffMs", () => {
     expect(backoffMs(20, noJitter)).toBe(5 * 60_000);
   });
 
-  it("applies full jitter — result is in [0, exponentialValue)", () => {
+  it("applies full jitter — result is in [MIN_RETRY_DELAY_MS, exponentialValue)", () => {
     const exponentialValue = 4_000;
     for (const random of [0, 0.5, 0.999999]) {
       const delay = backoffMs(3, () => random);
-      expect(delay).toBeGreaterThanOrEqual(0);
+      expect(delay).toBeGreaterThanOrEqual(MIN_RETRY_DELAY_MS);
       expect(delay).toBeLessThan(exponentialValue);
     }
+  });
+
+  it("clamps zero-jitter backoff to the minimum delay while preserving the cap", () => {
+    expect(backoffMs(1, () => 0)).toBe(MIN_RETRY_DELAY_MS);
+    expect(backoffMs(20, () => 0)).toBe(MIN_RETRY_DELAY_MS);
+    expect(backoffMs(20, () => 1)).toBe(MAX_RETRY_DELAY_MS);
   });
 });
 

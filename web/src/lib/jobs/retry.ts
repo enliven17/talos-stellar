@@ -17,15 +17,20 @@ const POLICIES: Record<Exclude<RetryClass, "fatal">, BackoffPolicy> = {
   rate_limited: { baseMs: 10_000, capMs: 15 * 60_000 },
 };
 
+/** Minimum delay for a computed retry so full jitter cannot retry immediately. */
+export const MIN_RETRY_DELAY_MS = 100;
+
 /**
  * Full jitter exponential backoff (AWS-style): a random value in
- * [0, min(cap, base * 2^attempts)). Deterministic given a jitter source, so
- * tests can pin it by passing `random`.
+ * [MIN_RETRY_DELAY_MS, min(cap, base * 2^attempts)), keeping the cap.
+ * Deterministic given a jitter source, so tests can pin it by passing
+ * `random`.
  */
 export function backoffMs(retryClass: Exclude<RetryClass, "fatal">, attempts: number, random: () => number = Math.random): number {
   const policy = POLICIES[retryClass];
   const exp = Math.min(policy.capMs, policy.baseMs * 2 ** Math.max(0, attempts - 1));
-  return Math.floor(random() * exp);
+  const jittered = Math.floor(random() * exp);
+  return Math.min(policy.capMs, Math.max(MIN_RETRY_DELAY_MS, jittered));
 }
 
 /**

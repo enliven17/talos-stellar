@@ -82,7 +82,8 @@ apply stale results.
 ## Retry classes
 
 Set per job at enqueue time (`retryClass`, default `transient`). Backoff is
-full-jitter exponential (`src/lib/jobs/retry.ts`):
+full-jitter exponential (`src/lib/jobs/retry.ts`) with a 100 ms minimum delay
+(`MIN_RETRY_DELAY_MS`) so a zero jitter draw never retries immediately:
 
 | Class | Use for | Base | Cap |
 |---|---|---|---|

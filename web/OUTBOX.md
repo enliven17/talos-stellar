@@ -110,12 +110,14 @@ Event types without a declared schema dispatch exactly as before
 
 ## Retry & deduplication
 
-One retry class: full-jitter exponential backoff, 1s base, 5 min cap
-(`src/lib/outbox/retry.ts`), up to `maxAttempts` (default
+One retry class: full-jitter exponential backoff, 1s base, 5 min cap, and a
+100 ms minimum delay (`MIN_RETRY_DELAY_MS`) so a zero jitter draw never retries
+immediately (`src/lib/outbox/retry.ts`), up to `maxAttempts` (default
 `OUTBOX_DEFAULT_MAX_ATTEMPTS`, 8), then `dead_letter`.
 
-Retry delays are clamped to a bounded non-negative duration (`[0, 5 min]`) and
-scheduled in Postgres as a relative interval (`now() + interval`) rather than
+Computed retry backoff delays stay within the bounded duration `[100 ms, 5 min]`
+while `boundRetryDelayMs()` continues to clamp arbitrary delays to `[0, 5 min]`.
+They are scheduled in Postgres as a relative interval (`now() + interval`) rather than
 from the application host's wall clock (`Date.now()`). `dispatchOnce()` also
 tracks an in-process monotonic cooldown (`performance.now()`, overridable via
 `DispatchOnceOptions.monotonicNowMs` in tests) so that if the system clock
