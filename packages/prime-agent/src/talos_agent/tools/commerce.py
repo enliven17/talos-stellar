@@ -20,11 +20,11 @@ from talos_agent.commerce_quote import (
     DEFAULT_X402_CLOCK_SKEW_POLICY,
     INVALID_QUOTE_RECEIPT,
     enforce_commerce_quote_expiry,
+    parse_iso8601_timestamp,
+    quote_clock_policy_diagnostics,
     canonical_request_digest,
     create_quote_acceptance_receipt,
     normalize_stellar_network,
-    parse_iso8601_timestamp,
-    quote_clock_policy_diagnostics,
     quote_expiry_iso,
     verify_quote_acceptance_receipt,
 )
@@ -192,9 +192,6 @@ async def purchase_service(
 
     try:
         amount_units = price_to_usdc_units(price_str)
-    # Convert price to USDC smallest units before reserving or signing.
-    try:
-        amount_units = price_to_usdc_units(str(price))
     except ValueError:
         return {
             "error": f"Commerce quote price is malformed: {price}",
@@ -261,8 +258,6 @@ async def purchase_service(
         if receipt_error is not None:
             return receipt_error
 
-    # Check if purchase would exceed GTM budget
-    if spent_month + float(price) > gtm_budget:
     reserved, gtm_budget_units, aggregate_units = await _reserve_budget_units(amount_units)
     if not reserved:
         return {
@@ -294,14 +289,6 @@ async def purchase_service(
 
     # Step 2: Sign payment (EIP-3009)
     signer = _get_signer()
-    await signer.initialize()
-
-    sign_result = await signer.sign_payment(
-        payee=payee,
-        amount=amount_units,
-        asset_code="USDC",
-        asset_issuer=USDC_TESTNET_ISSUER,
-    )
     try:
         await signer.initialize()
         sign_result = await signer.sign_payment(
