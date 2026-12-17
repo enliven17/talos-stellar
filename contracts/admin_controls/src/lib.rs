@@ -678,6 +678,15 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "Cancellation window closed")]
+    fn cancellation_rejected_at_grace_boundary() {
+        let env = setup();
+        let record = build_queue_record(&env, digest(&env, 1), &queue_config());
+        env.ledger().set_timestamp(record.eta + record.grace_period);
+        validate_cancellable(&env, &record);
+    }
+
+    #[test]
+    #[should_panic(expected = "Cancellation window closed")]
     fn cancellation_rejected_after_expiry() {
         let env = setup();
         let record = build_queue_record(&env, digest(&env, 1), &queue_config());
@@ -701,6 +710,15 @@ mod tests {
         let env = setup();
         let record = build_queue_record(&env, digest(&env, 1), &queue_config());
         env.ledger().set_timestamp(record.eta - 1);
+        validate_queued_execution(&env, &record, &digest(&env, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "Proposal expired")]
+    fn queued_execution_rejected_after_grace_period() {
+        let env = setup();
+        let record = build_queue_record(&env, digest(&env, 1), &queue_config());
+        env.ledger().set_timestamp(record.eta + record.grace_period + 1);
         validate_queued_execution(&env, &record, &digest(&env, 1));
     }
 
