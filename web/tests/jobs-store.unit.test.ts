@@ -114,7 +114,7 @@ describe("jobs/store — heartbeat", () => {
     await store.heartbeat("job_1", "lease_1");
 
     expect(chain.where).toHaveBeenCalledTimes(1);
-    const whereCondition = chain.where.mock.calls[0][0];
+    const whereCondition = (chain.where as ReturnType<typeof vi.fn>).mock.calls[0][0];
     const { PgDialect } = await import("drizzle-orm/pg-core");
     const dialect = new PgDialect();
     const compiled = dialect.sqlToQuery(whereCondition.getSQL());

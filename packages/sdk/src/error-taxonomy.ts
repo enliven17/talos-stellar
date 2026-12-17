@@ -67,6 +67,7 @@ const CODE_TO_CATEGORY: Record<TalosErrorCode, TalosErrorCategory> = {
   server_error: "server",
   transport_error: "transport",
   timeout_error: "timeout",
+  deadline_exceeded: "timeout",
   api_error: "api",
 };
 
