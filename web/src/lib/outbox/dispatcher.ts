@@ -1,6 +1,6 @@
 import * as store from "./store";
 import { getConsumers } from "./registry";
-import { outboxConfig } from "./config";
+import { DEFAULT_SUPPORTED_PAYLOAD_VERSIONS, outboxConfig } from "./config";
 import { boundRetryDelayMs } from "./retry";
 import type { DispatchSummary } from "./types";
 
@@ -50,6 +50,8 @@ export interface DispatchOnceOptions {
   leaseDurationMs?: number;
   /** Optional monotonic clock source in milliseconds (defaults to `performance.now()`). */
   monotonicNowMs?: () => number;
+  /** Payload versions this dispatcher may deliver (defaults to outboxConfig.supportedPayloadVersions). */
+  supportedPayloadVersions?: number[];
 }
 
 /**

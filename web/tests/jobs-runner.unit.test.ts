@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
     heartbeat: vi.fn(),
     complete: vi.fn(),
     fail: vi.fn(),
+    recordAttempt: vi.fn(),
   },
 }));
 

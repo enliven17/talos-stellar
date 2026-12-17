@@ -221,6 +221,12 @@ export async function attemptDelivery(
     return null;
   }
 
+  // Re-check at attempt time: a destination may lose verification after the delivery was enqueued.
+  if (!isSubscriptionDestinationVerified(subscription)) {
+    await markDeliveryFailed(deliveryId, "destination_unverified", claimed.fencingToken);
+    return null;
+  }
+
   // For retries, we reconstruct the event payload from the stored payload
   // hash prefix. The full event payload is not persisted in the delivery
   // record (by design — no sensitive data in the delivery history).

@@ -3,7 +3,7 @@ import { db } from "@/db";
 import { tlsOutboxEvents } from "@/db/schema";
 import type { OutboxEvent, OutboxStatus, WriteEventInput } from "./types";
 import { boundRetryDelayMs, decideRetry } from "./retry";
-import { outboxConfig } from "./config";
+import { DEFAULT_OUTBOX_PAYLOAD_VERSION, outboxConfig } from "./config";
 import { logOutboxEvent, truncateError } from "./metrics";
 
 /** Same shape as `db`, scoped to one transaction — see db.transaction()'s callback param. */

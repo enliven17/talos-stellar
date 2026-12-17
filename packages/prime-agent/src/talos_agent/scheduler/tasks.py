@@ -577,32 +577,6 @@ async def dividend_distribution_task(
                 except asyncio.TimeoutError:
                     continue
 
-            execution = _reserve_execution(db, "dividend_distribution")
-            if execution is None:
-                result = "uncertain"
-            else:
-                try:
-                    with _traced_task_run("dividend_distribution", talos_config):
-                        result = await run_dividend_distribution(
-                            talos_id=settings.talos_id,
-                            talos_config=talos_config,
-                            settings=settings,
-                            stellar=stellar,
-                            api=api,
-                            db=db,
-                            execution_id=execution["execution_id"],
-                        )
-                    _finish_execution(
-                        db,
-                        execution,
-                        "succeeded" if result == "success" else "retryable",
-                    )
-                except asyncio.CancelledError:
-                    _finish_execution(db, execution, "uncertain")
-                    raise
-                except Exception:
-                    _finish_execution(db, execution, "uncertain")
-                    raise
             metrics.record_schedule_lateness(
                 "dividend_distribution",
                 decision.policy,
@@ -632,15 +606,33 @@ async def dividend_distribution_task(
                     async with _task_slot(task_slots, shutdown_event) as has_slot:
                         if not has_slot:
                             break
-                        with _traced_task_run("dividend_distribution", talos_config):
-                            result = await run_dividend_distribution(
-                                talos_id=settings.talos_id,
-                                talos_config=talos_config,
-                                settings=settings,
-                                stellar=stellar,
-                                api=api,
-                                db=db,
-                            )
+                        # Durable identity per executed run (#1618), reserved before external work.
+                        execution = _reserve_execution(db, "dividend_distribution")
+                        if execution is None:
+                            result = "uncertain"
+                        else:
+                            try:
+                                with _traced_task_run("dividend_distribution", talos_config):
+                                    result = await run_dividend_distribution(
+                                        talos_id=settings.talos_id,
+                                        talos_config=talos_config,
+                                        settings=settings,
+                                        stellar=stellar,
+                                        api=api,
+                                        db=db,
+                                        execution_id=execution["execution_id"],
+                                    )
+                                _finish_execution(
+                                    db,
+                                    execution,
+                                    "succeeded" if result == "success" else "retryable",
+                                )
+                            except asyncio.CancelledError:
+                                _finish_execution(db, execution, "uncertain")
+                                raise
+                            except Exception:
+                                _finish_execution(db, execution, "uncertain")
+                                raise
 
                     _RESULT_MESSAGES = {
                         "no_wallet": ("[dim yellow]", "No wallet public key configured — skipping dividend distribution"),

@@ -1,10 +1,10 @@
-import { and, desc, eq, gt, inArray, isNotNull, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, lt, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { tlsJobs, tlsJobAttempts } from "@/db/schema";
 import type { AttemptTerminalReason, EnqueueOptions, JobAttemptRecord, JobRecord, JobStatus, RetryClass } from "./types";
 import { decideRetry } from "./retry";
 import { jobsConfig } from "./config";
-import { boundError, boundResult, logJobEvent } from "./metrics";
+import { boundError, boundResult, logJobEvent, truncateError } from "./metrics";
 
 /** Typed result returned when cancellation races with completion. */
 export class CancellationConflictError extends Error {

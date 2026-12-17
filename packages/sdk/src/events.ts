@@ -618,6 +618,7 @@ export class TalosEventStream {
       | "chaosInjector"
       | "checkpointStore"
       | "onHistoryGap"
+      | "cursor"
     >
   > &
     Pick<
