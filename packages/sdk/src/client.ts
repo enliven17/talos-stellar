@@ -63,9 +63,13 @@ import {
   TalosTransportError,
   TalosPaymentError,
   TalosTimeoutError,
+  TalosCapabilityError,
   classifyTransportError,
   errorFromResponse,
   parseRateLimit,
+  parseEndpointCapabilities,
+  describeCapabilityMismatch,
+  snapshotHeaders,
   parseX402Challenge,
   parseRetryAfter as parseRetryAfterHeader,
   redactEventPath,
@@ -1737,6 +1741,24 @@ export class TalosClient {
           }
 
           if (res.ok) {
+            if (requireCapabilities) {
+              const available = parseEndpointCapabilities(res.headers);
+              const mismatch = describeCapabilityMismatch(requireCapabilities, available);
+              if (mismatch !== null) {
+                throw new TalosCapabilityError(
+                  res.status,
+                  mismatch,
+                  path,
+                  requireCapabilities,
+                  available,
+                  {
+                    message: mismatch,
+                    headers: snapshotHeaders(res.headers),
+                  },
+                );
+              }
+            }
+
             // Malformed JSON on a 2xx intentionally propagates the raw parse error.
             const body = (await this.awaitRequestStage(() => res.json(), effectiveSignal, path)) as T;
 
@@ -1767,55 +1789,58 @@ export class TalosClient {
           }
           throw errorFromResponse(res.status, path, rawBody, res.headers);
         } catch (err) {
+          // Capability mismatches and keyed payload conflicts are deterministic
+          // caller-visible failures, not transient errors.
+          if (err instanceof TalosCapabilityError) throw err;
           if (!(err instanceof TalosAPIError)) throw err;
           lastError = err;
           if (effectiveSignal?.aborted) {
             lastError = new TalosTimeoutError(0, "Request aborted or timed out", path);
             break;
           }
-          delayMs = this.nextRetryDelay(err, {
+          const decision = this.nextRetryDelay(err, {
             method,
             attempt,
             idempotent,
             retryMethodsForCall,
             typedMaxAttempts,
           });
-          if (delayMs === null) break;
+          if (decision === null) break;
+          delayMs = decision.delayMs;
+          const retryEvent: RetryDecisionEvent = {
+            attempt,
+            reason: decision.reason,
+            nextDelayMs: decision.delayMs,
+            delayMs: decision.delayMs,
+            metadata: {
+              code: err.code,
+              status: err.status,
+              isRetryable: err.isRetryable,
+              ...(err.retryAfterMs !== undefined ? { retryAfterMs: err.retryAfterMs } : {}),
+            },
+            error: redactedRetryError(err),
+          };
           try {
-            this.retry.onRetry({ attempt, error: err, delayMs });
+            this.retryPolicy.onRetry?.(retryEvent);
+          } catch {
+            // A misbehaving observer must not break the bounded retry loop.
+          }
+          try {
+            this.retry.onRetry(retryEvent);
           } catch {
             // A misbehaving observer must not break the bounded retry loop.
           }
         }
 
+        if (delayMs === null) break;
         if (effectiveSignal?.aborted) {
           lastError = new TalosTimeoutError(0, "Request aborted or timed out", path);
           break;
         }
 
-        const rawBody = await res.text().catch(() => "");
-        if (res.status === 409 && idempotencyKey !== undefined && isPayloadConflict(rawBody)) {
-          throw new IdempotencyConflictError(idempotencyKey, path, rawBody);
-        }
-        throw errorFromResponse(res.status, path, rawBody, res.headers);
-      } catch (err) {
-        // Capability negotiation failures are deterministic client-side
-        // mismatches, not transient API errors: never retry, and never route
-        // to the onError observer (the endpoint returned a usable 2xx).
-        if (err instanceof TalosCapabilityError) throw err;
-        if (!(err instanceof TalosAPIError)) throw err;
-        lastError = err;
-        delayMs = this.nextRetryDelay(err, {
-          method,
-          attempt,
-          idempotent,
-          retryMethodsForCall,
-          typedMaxAttempts,
-        });
-        if (delayMs === null) break;
         try {
           await this.awaitRequestStage(
-            () => this.wait(delayMs ?? 0, effectiveSignal),
+            () => this.wait(delayMs, effectiveSignal),
             effectiveSignal,
             path,
           );
