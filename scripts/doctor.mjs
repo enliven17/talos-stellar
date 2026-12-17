@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
-import { pathToFileURL } from "node:url";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { codeownersFinding } from "./check-codeowners-patterns.mjs";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 const MINIMUMS = {
   node: [20, 0, 0],
@@ -293,7 +297,12 @@ export function formatJsonReport({ results, exitCode }) {
 }
 
 function main(args = process.argv.slice(2)) {
-  const report = diagnose();
+  const base = diagnose();
+  const report = {
+    ...base,
+    results: [...base.results, codeownersFinding({ root: REPO_ROOT })],
+  };
+  report.exitCode = report.results.some((result) => !result.ok && !result.optional) ? 1 : 0;
   console.log(args.includes("--json") ? formatJsonReport(report) : formatReport(report));
   process.exitCode = report.exitCode;
 }
