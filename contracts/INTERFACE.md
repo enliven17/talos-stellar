@@ -134,6 +134,21 @@ time, and an expired proposal cannot be accepted.
 | `quorum_state`      | `get_proposal_quorum_state` query; `EventQuorumReached` emitted once per proposal when quorum is first crossed. |
 | `execution_receipts` | `get_proposal_action_digest` / `get_execution_receipt`; canonical action digest checked before execution. |
 | `proposal_threshold`| `create_proposal` requires the proposer's snapshot voting power to meet `proposal_threshold` (default `0` preserves prior behavior). |
+| `role_capabilities` | `role_capabilities` / `role_can` — read-only role introspection. |
+
+### Role catalogue (TalosGovernance)
+
+`role_capabilities(role)` returns the full set of action tags for a
+given `GovernanceRole` variant. `role_can(role, action)` answers a
+single point query. Both entry-points are authorisation-free and
+read-only; they do NOT replace enforcement in the write entry-points.
+
+| Role       | Permitted actions                                                                               |
+|------------|-------------------------------------------------------------------------------------------------|
+| `Admin`    | `cache_token_balance`, `config_admin`, `delegate`, `extend_ttl_batch`, `pause_domain`, `record_dividend_snapshot`, `touch_all_ttl`, `unpause_domain`, `update_voting_power` |
+| `Proposer` | `create_proposal`                                                                               |
+| `Voter`    | `delegate`, `vote`                                                                              |
+| `Anyone`   | All read-only entry-points: `get_proposal`, `get_vote`, `get_config`, `get_admin`, `version`, `interface_id`, `interface_features`, `supports_version`, `role_capabilities`, `role_can`, `finalize_proposal`, `execute_proposal`, `touch_proposal`, etc. |
 
 ### TalosDividends
 

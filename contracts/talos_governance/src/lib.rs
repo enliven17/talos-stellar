@@ -640,6 +640,7 @@ pub fn features_list() -> &'static [&'static str] {
         "interface_query",    // version / interface_id / supports_version
         "quorum_state",       // get_proposal_quorum_state / EventQuorumReached
         "execution_receipts", // immutable action digests and execution receipts
+        "role_capabilities",  // role_capabilities / role_can (#1375)
     ]
 }
 
@@ -5592,5 +5593,99 @@ mod tests {
         assert_eq!(p1.status, ProposalStatus::Executed);
         assert_eq!(p2.status, ProposalStatus::Executed,
             "proposals with distinct actions must both execute");
+    }
+
+    // ── Role capability introspection tests (#1375) ──────────────────
+
+    #[test]
+    fn role_capabilities_admin_includes_config_admin() {
+        let (env, _contract_id, _admin, _pulse, client) = setup();
+        let caps = client.role_capabilities(&GovernanceRole::Admin);
+        let config_admin = soroban_sdk::Symbol::new(&env, "config_admin");
+        assert!(
+            caps.contains(config_admin),
+            "Admin role must include config_admin capability"
+        );
+    }
+
+    #[test]
+    fn role_capabilities_proposer_includes_create_proposal() {
+        let (env, _contract_id, _admin, _pulse, client) = setup();
+        let caps = client.role_capabilities(&GovernanceRole::Proposer);
+        let create_proposal = soroban_sdk::Symbol::new(&env, "create_proposal");
+        assert!(
+            caps.contains(create_proposal),
+            "Proposer role must include create_proposal capability"
+        );
+    }
+
+    #[test]
+    fn role_capabilities_voter_includes_vote() {
+        let (env, _contract_id, _admin, _pulse, client) = setup();
+        let caps = client.role_capabilities(&GovernanceRole::Voter);
+        let vote = soroban_sdk::Symbol::new(&env, "vote");
+        assert!(
+            caps.contains(vote),
+            "Voter role must include vote capability"
+        );
+    }
+
+    #[test]
+    fn role_capabilities_anyone_includes_get_proposal() {
+        let (env, _contract_id, _admin, _pulse, client) = setup();
+        let caps = client.role_capabilities(&GovernanceRole::Anyone);
+        let get_proposal = soroban_sdk::Symbol::new(&env, "get_proposal");
+        assert!(
+            caps.contains(get_proposal),
+            "Anyone role must include get_proposal capability"
+        );
+    }
+
+    #[test]
+    fn role_can_returns_true_for_permitted_action() {
+        let (env, _contract_id, _admin, _pulse, client) = setup();
+        let vote = soroban_sdk::Symbol::new(&env, "vote");
+        assert!(
+            client.role_can(&GovernanceRole::Voter, &vote),
+            "Voter role must be permitted to vote"
+        );
+    }
+
+    #[test]
+    fn role_can_returns_false_for_unpermitted_action() {
+        let (env, _contract_id, _admin, _pulse, client) = setup();
+        let update_config = soroban_sdk::Symbol::new(&env, "update_config");
+        assert!(
+            !client.role_can(&GovernanceRole::Voter, &update_config),
+            "Voter role must not be permitted to update_config"
+        );
+    }
+
+    #[test]
+    fn role_can_returns_false_for_unknown_action() {
+        let (env, _contract_id, _admin, _pulse, client) = setup();
+        let unknown = soroban_sdk::Symbol::new(&env, "nonexistent_action");
+        assert!(
+            !client.role_can(&GovernanceRole::Admin, &unknown),
+            "Unknown action must return false for any role"
+        );
+    }
+
+    /// Admin must not appear in Voter or Proposer capabilities, confirming
+    /// authorization enforcement remains in the write entry-points.
+    #[test]
+    fn role_capabilities_voter_does_not_include_admin_actions() {
+        let (env, _contract_id, _admin, _pulse, client) = setup();
+        let voter_caps = client.role_capabilities(&GovernanceRole::Voter);
+        let cache_balance = soroban_sdk::Symbol::new(&env, "cache_token_balance");
+        let update_config = soroban_sdk::Symbol::new(&env, "update_config");
+        assert!(
+            !voter_caps.contains(cache_balance),
+            "Voter must not include cache_token_balance"
+        );
+        assert!(
+            !voter_caps.contains(update_config),
+            "Voter must not include update_config"
+        );
     }
 }
