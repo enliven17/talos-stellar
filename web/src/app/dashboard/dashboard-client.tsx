@@ -6,7 +6,6 @@ import { AgentAvatar } from "@/components/agent-avatar";
 import { LazyFinancialProjectionChart } from "@/components/lazy-financial-projection-chart";
 import { FinancialSnapshotBadge, FinancialMetricValue } from "@/components/financial-state";
 import { TransactionReviewSheet, type TransactionPayload } from "@/components/transaction-review-sheet";
-import { TransactionReviewSheet, type TransactionPayload } from "@/components/transaction-review-sheet";
 
 interface DashboardData {
   stats: {
@@ -244,9 +243,6 @@ function DashboardContent({ stats, approvals: initialApprovals, approvalHistory:
   const [reviewOpen, setReviewOpen] = useState<
     null | { id: string; talosId: string; decision: "approved" | "rejected"; payload: TransactionPayload }
   >(null);
-  const [reviewOpen, setReviewOpen] = useState<
-    null | { id: string; talosId: string; decision: "approved" | "rejected"; payload: TransactionPayload }
-  >(null);
   const { address } = useWallet();
 
   async function handleDecision(id: string, talosId: string, status: "approved" | "rejected") {
@@ -292,29 +288,6 @@ function DashboardContent({ stats, approvals: initialApprovals, approvalHistory:
   ];
 
       return (
-    <>
-      <TransactionReviewSheet
-        open={reviewOpen !== null}
-        title={
-          reviewOpen?.decision === "approved"
-            ? "Approve transaction"
-            : "Reject transaction"
-        }
-        payload={
-          reviewOpen?.payload ?? { amount: null, destination: null, network: null }
-        }
-        expectedNetwork={
-          (process.env.NEXT_PUBLIC_STELLAR_NETWORK === "mainnet" ? "mainnet" : "testnet") as
-            | "mainnet"
-            | "testnet"
-        }
-        onDismiss={() => setReviewOpen(null)}
-        onConfirm={async () => {
-          const pending = reviewOpen;
-          setReviewOpen(null);
-          if (pending) handleDecision(pending.id, pending.talosId, pending.decision);
-        }}
-      />
     <>
       <TransactionReviewSheet
         open={reviewOpen !== null}
@@ -742,7 +715,6 @@ function DashboardContent({ stats, approvals: initialApprovals, approvalHistory:
         </>
       )}
     </div>
-    </>
     </>
   );
 }
