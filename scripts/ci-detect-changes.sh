@@ -2,6 +2,9 @@
 # ──────────────────────────────────────────────────────────────────────
 # ci-detect-changes.sh — Classify changed files into Talos packages
 #
+# Package matrix values: web, sdk, prime-agent, openclaw, contracts.
+# OpenClaw sources under packages/openclaw/ are classified independently.
+#
 # Reads BASE_SHA / HEAD_SHA from the environment (or CLI args) and
 # produces a GitHub Actions-compatible JSON matrix on stdout.
 #
@@ -38,7 +41,7 @@ set -euo pipefail
 export LC_ALL=C
 
 readonly SCRIPT_LABEL="ci-detect-changes"
-readonly ALL_PACKAGES_JSON='{"include":[{"package":"web"},{"package":"sdk"},{"package":"prime-agent"},{"package":"contracts"}]}'
+readonly ALL_PACKAGES_JSON='{"include":[{"package":"web"},{"package":"sdk"},{"package":"prime-agent"},{"package":"openclaw"},{"package":"contracts"}]}'
 readonly EMPTY_MATRIX_JSON='{"include":[]}'
 
 DIFF_TMP=""
@@ -174,6 +177,7 @@ fi
 WEB=false
 SDK=false
 AGENT=false
+OPENCLAW=false
 CONTRACTS=false
 SHARED=false
 
@@ -198,6 +202,11 @@ while IFS= read -r -d '' file || [[ -n "${file}" ]]; do
     # ── Prime Agent ──
     packages/prime-agent/*)
       AGENT=true
+      ;;
+
+    # ── OpenClaw ──
+    packages/openclaw/*)
+      OPENCLAW=true
       ;;
 
     # ── Shared / infrastructure (triggers ALL packages) ──
@@ -271,6 +280,9 @@ if [[ "${SDK}" == "true" ]]; then
 fi
 if [[ "${AGENT}" == "true" ]]; then
   INCLUDES="${INCLUDES}{\"package\":\"prime-agent\"},"
+fi
+if [[ "${OPENCLAW}" == "true" ]]; then
+  INCLUDES="${INCLUDES}{\"package\":\"openclaw\"},"
 fi
 if [[ "${CONTRACTS}" == "true" ]]; then
   INCLUDES="${INCLUDES}{\"package\":\"contracts\"},"
