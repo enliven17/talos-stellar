@@ -52,6 +52,11 @@ const mocks = vi.hoisted(() => ({
 
 // ─── Module mocks ─────────────────────────────────────────────────────────────
 
+// The jobs route reads the lifecycle event log tip (#1637); no history here.
+vi.mock("@/lib/governance/events", () => ({
+  currentStateFromLog: vi.fn(async () => null),
+}));
+
 vi.mock("@/lib/reconciler", () => ({
   registerTx: (...args: any[]) => mocks.mockRegisterTx(...args),
 }));

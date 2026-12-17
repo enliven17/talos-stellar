@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 from talos_agent.db.migrations import DB_PATH, run_migrations
+from talos_agent.db.redacted_export import RedactedStateExport, build_redacted_export
 from talos_agent.db.repos import (
     ActivityRepo,
     CommerceRepo,
@@ -450,6 +451,12 @@ class LocalDB:
             cutoff_iso=cutoff_iso,
         )
 
+    # ── Redacted State Export ─────────────────────────────────────────────
+
+    def redacted_export(self) -> RedactedStateExport:
+        """Allow-listed, secret-free snapshot of local state for support (#1568)."""
+        return build_redacted_export(self._conn)
+
     # ── Cleanup ───────────────────────────────────────────────────────────
 
     def close(self) -> None:
@@ -488,3 +495,13 @@ class LocalDB:
         limit: int = 20,
     ) -> list[sqlite3.Row]:
         return self._replay.list_replay_sessions(talos_id, limit)
+
+
+class DbFacade:
+    """Read-only support view over an existing :class:`LocalDB` (#1568)."""
+
+    def __init__(self, db: LocalDB) -> None:
+        self._db = db
+
+    def redacted_export(self) -> RedactedStateExport:
+        return self._db.redacted_export()

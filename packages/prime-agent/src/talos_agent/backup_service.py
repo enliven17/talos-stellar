@@ -50,6 +50,7 @@ import shutil
 import sqlite3
 import stat
 import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -887,6 +888,142 @@ async def trigger_web_backup(
     return response.json()
 
 
+# ────────────────────────────────────────────────────────────────────
+# Resumable chunked-archive verification (#1569)
+# ────────────────────────────────────────────────────────────────────
+#
+# An archive directory holds encrypted ``*.chunk`` files, each with a
+# ``<name>.meta`` JSON sidecar carrying its ``sha256``. Verification only
+# hashes ciphertext bytes, so no passphrase is needed. Progress is saved
+# after every chunk so an interrupted run resumes where it stopped; the
+# progress file holds only the archive path, chunk filenames and a timestamp.
+
+
+@dataclass(frozen=True)
+class ChunkResult:
+    filename: str
+    status: str  # "pass" | "fail" | "missing_meta"
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        return {"filename": self.filename, "status": self.status, "detail": self.detail}
+
+
+@dataclass(frozen=True)
+class VerificationResult:
+    archive_dir: str
+    total_chunks: int
+    chunks_verified: int
+    chunks_failed: int
+    chunks_skipped: int
+    chunk_results: list[ChunkResult]
+    completed: bool
+    generated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "archive_dir": self.archive_dir,
+            "total_chunks": self.total_chunks,
+            "chunks_verified": self.chunks_verified,
+            "chunks_failed": self.chunks_failed,
+            "chunks_skipped": self.chunks_skipped,
+            "chunk_results": [r.to_dict() for r in self.chunk_results],
+            "completed": self.completed,
+            "generated_at": self.generated_at.isoformat(),
+        }
+
+
+class BackupVerifier:
+    def __init__(
+        self,
+        *,
+        archive_dir: Path,
+        progress_dir: Path,
+        read_bytes: Callable[[Path], bytes] = Path.read_bytes,
+    ) -> None:
+        self._archive_dir = Path(archive_dir)
+        self._progress_path = Path(progress_dir) / f"verify-{self._archive_dir.name}.json"
+        self._read_bytes = read_bytes
+
+    def reset_progress(self) -> None:
+        self._progress_path.unlink(missing_ok=True)
+
+    def _load_progress(self) -> tuple[set[str], set[str]]:
+        """Return (verified, failed); any unreadable or foreign progress starts fresh."""
+        try:
+            data = json.loads(self._progress_path.read_text(encoding="utf-8"))
+            same_archive = Path(data["archive_dir"]).resolve() == self._archive_dir.resolve()
+            verified, failed = data["chunks_verified"], data["chunks_failed"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return set(), set()
+        names_ok = all(isinstance(n, str) for n in [*verified, *failed])
+        if not same_archive or not names_ok:
+            return set(), set()
+        return set(verified), set(failed)
+
+    def _save_progress(self, verified: set[str], failed: set[str]) -> None:
+        state = {
+            "archive_dir": str(self._archive_dir),
+            "chunks_verified": sorted(verified),
+            "chunks_failed": sorted(failed),
+            "last_updated": _now_iso(),
+        }
+        self._progress_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._progress_path.with_name(self._progress_path.name + ".tmp")
+        tmp.write_text(json.dumps(state), encoding="utf-8")
+        os.replace(tmp, self._progress_path)
+
+    def _check_chunk(self, chunk: Path) -> ChunkResult:
+        meta_path = chunk.with_name(chunk.name + ".meta")
+        if not meta_path.exists():
+            return ChunkResult(chunk.name, "missing_meta", "no .meta sidecar")
+        try:
+            expected = json.loads(meta_path.read_text(encoding="utf-8")).get("sha256")
+        except (OSError, ValueError, AttributeError):
+            return ChunkResult(chunk.name, "fail", "Malformed or unreadable .meta")
+        if not isinstance(expected, str) or not expected:
+            return ChunkResult(chunk.name, "fail", "Meta missing sha256 field")
+        try:
+            actual = _sha256_bytes(self._read_bytes(chunk))
+        except OSError as exc:
+            return ChunkResult(chunk.name, "fail", f"Could not read chunk: {exc.strerror or exc}")
+        if actual != expected.lower():
+            return ChunkResult(chunk.name, "fail", "sha256 mismatch")
+        return ChunkResult(chunk.name, "pass")
+
+    def verify(self) -> VerificationResult:
+        chunks = sorted(self._archive_dir.glob("*.chunk"))
+        names = {c.name for c in chunks}
+        verified, failed = self._load_progress()
+        results: list[ChunkResult] = []
+        skipped = 0
+        for chunk in chunks:
+            if chunk.name in verified or chunk.name in failed:
+                skipped += 1
+                continue
+            result = self._check_chunk(chunk)
+            (verified if result.status == "pass" else failed).add(chunk.name)
+            results.append(result)
+            self._save_progress(verified, failed)
+        done = names & (verified | failed)
+        log.info(
+            "prime_agent_backup_chunks_verified",
+            archive=str(self._archive_dir),
+            total=len(chunks),
+            processed=len(results),
+            skipped=skipped,
+        )
+        return VerificationResult(
+            archive_dir=str(self._archive_dir),
+            total_chunks=len(chunks),
+            chunks_verified=len(names & verified),
+            chunks_failed=len(names & failed),
+            chunks_skipped=skipped,
+            chunk_results=results,
+            completed=bool(chunks) and done == names,
+        )
+
+
 # Re-export so callers can hit a single object.
 __all__ = [
     "BACKUP_FORMAT_VERSION",
@@ -904,4 +1041,7 @@ __all__ = [
     "default_backup_dir",
     "prune_backups",
     "preview_database_retention",
+    "BackupVerifier",
+    "ChunkResult",
+    "VerificationResult",
 ]

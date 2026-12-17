@@ -209,7 +209,7 @@ export async function previewPruneDispatched(retentionDays: number = outboxConfi
   const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000);
 
   const result = await db
-    .select({ count: count(), oldest: sql`min(${tlsOutboxEvents.dispatchedAt})` })
+    .select({ count: count(), oldest: sql<string | Date | null>`min(${tlsOutboxEvents.dispatchedAt})` })
     .from(tlsOutboxEvents)
     .where(and(eq(tlsOutboxEvents.status, "dispatched"), lt(tlsOutboxEvents.dispatchedAt, cutoff)));
 

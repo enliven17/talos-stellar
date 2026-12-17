@@ -387,7 +387,7 @@ describe("provisioning workflows", () => {
 
   it("tears down in the reverse order it builds up", () => {
     const workflow = workflowFor("retire", noopEffects);
-    expect(workflow.steps.map((s) => s.name)).toEqual(["runtime", "services", "credentials"]);
+    expect(workflow.steps.map((s) => s.name)).toEqual(["drain-jobs", "runtime", "services", "credentials"]);
     expect(workflow.successState).toBe("retired");
   });
 
