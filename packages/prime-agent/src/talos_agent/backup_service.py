@@ -998,28 +998,59 @@ async def trigger_web_backup(
 # progress file holds only the archive path, chunk filenames and a timestamp.
 
 
-@dataclass(frozen=True)
-class ChunkResult:
-    filename: str
-    status: str  # "pass" | "fail" | "missing_meta"
-    detail: str = ""
+# ── Chunk result ──────────────────────────────────────────────────────────────
 
-    def to_dict(self) -> dict[str, str]:
+
+@dataclass
+class ChunkResult:
+    """Verification outcome for one archive chunk."""
+
+    filename: str
+    """Chunk file name (not full path — basename only)."""
+
+    status: str  # "pass" | "fail" | "missing_meta"
+    """Verification status for this chunk."""
+
+    detail: str = ""
+    """Human-readable explanation, e.g. the expected vs actual checksum."""
+
+    def to_dict(self) -> dict:
         return {"filename": self.filename, "status": self.status, "detail": self.detail}
 
 
-@dataclass(frozen=True)
-class VerificationResult:
-    archive_dir: str
-    total_chunks: int
-    chunks_verified: int
-    chunks_failed: int
-    chunks_skipped: int
-    chunk_results: list[ChunkResult]
-    completed: bool
-    generated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+# ── Verification result ───────────────────────────────────────────────────────
 
-    def to_dict(self) -> dict[str, Any]:
+
+@dataclass
+class VerificationResult:
+    """Aggregate result of a (possibly resumed) verification pass."""
+
+    archive_dir: str
+    """Absolute path of the archive directory."""
+
+    total_chunks: int = 0
+    """Total number of chunk files found in the archive."""
+
+    chunks_verified: int = 0
+    """Chunks that passed verification (this run + prior runs via resume)."""
+
+    chunks_failed: int = 0
+    """Chunks that failed verification."""
+
+    chunks_skipped: int = 0
+    """Chunks skipped because they were already verified in a prior run."""
+
+    chunk_results: list[ChunkResult] = field(default_factory=list)
+    """Per-chunk outcomes for the current run only."""
+
+    completed: bool = False
+    """``True`` when every chunk in the archive has been verified."""
+
+    generated_at: datetime = field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
+
+    def to_dict(self) -> dict:
         return {
             "archive_dir": self.archive_dir,
             "total_chunks": self.total_chunks,
@@ -1032,95 +1063,216 @@ class VerificationResult:
         }
 
 
+# ── Progress state ────────────────────────────────────────────────────────────
+
+
+@dataclass
+class _ProgressState:
+    archive_dir: str
+    chunks_verified: list[str] = field(default_factory=list)
+    chunks_failed: list[str] = field(default_factory=list)
+    last_updated: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "archive_dir": self.archive_dir,
+            "chunks_verified": self.chunks_verified,
+            "chunks_failed": self.chunks_failed,
+            "last_updated": self.last_updated,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "_ProgressState":
+        return cls(
+            archive_dir=data.get("archive_dir", ""),
+            chunks_verified=data.get("chunks_verified", []),
+            chunks_failed=data.get("chunks_failed", []),
+            last_updated=data.get("last_updated", ""),
+        )
+
+
+# ── Verifier ──────────────────────────────────────────────────────────────────
+
+_DEFAULT_CHUNK_GLOB = "*.chunk"
+_META_SUFFIX = ".meta"
+
+
 class BackupVerifier:
+    """Verifies encrypted archive chunks without restoring them.
+
+    Parameters
+    ----------
+    archive_dir:
+        Directory containing ``.chunk`` files and their ``.meta`` sidecars.
+    progress_dir:
+        Directory where the bounded progress file is stored.  Created if it
+        does not exist.  Must not be inside ``archive_dir``.
+    chunk_glob:
+        Glob pattern used to discover chunk files (default: ``"*.chunk"``).
+    hasher_factory:
+        Callable that returns a new hashlib-compatible hash object.  Defaults
+        to ``hashlib.sha256``.  Injected for testing without real files.
+    read_bytes:
+        Callable ``(path: Path) -> bytes`` used to read chunk content.
+        Defaults to ``Path.read_bytes``.  Injected for testing.
+    """
+
     def __init__(
         self,
-        *,
-        archive_dir: Path,
-        progress_dir: Path,
-        read_bytes: Callable[[Path], bytes] = Path.read_bytes,
+        archive_dir: str | Path,
+        progress_dir: str | Path,
+        chunk_glob: str = _DEFAULT_CHUNK_GLOB,
+        hasher_factory: Callable[[], Any] = hashlib.sha256,
+        read_bytes: Callable[[Path], bytes] | None = None,
     ) -> None:
         self._archive_dir = Path(archive_dir)
-        self._progress_path = Path(progress_dir) / f"verify-{self._archive_dir.name}.json"
-        self._read_bytes = read_bytes
+        self._progress_dir = Path(progress_dir)
+        self._chunk_glob = chunk_glob
+        self._hasher_factory = hasher_factory
+        self._read_bytes: Callable[[Path], bytes] = read_bytes or (lambda p: p.read_bytes())
 
-    def reset_progress(self) -> None:
-        self._progress_path.unlink(missing_ok=True)
+    # ── Progress file I/O ─────────────────────────────────────
 
-    def _load_progress(self) -> tuple[set[str], set[str]]:
-        """Return (verified, failed); any unreadable or foreign progress starts fresh."""
-        try:
-            data = json.loads(self._progress_path.read_text(encoding="utf-8"))
-            same_archive = Path(data["archive_dir"]).resolve() == self._archive_dir.resolve()
-            verified, failed = data["chunks_verified"], data["chunks_failed"]
-        except (OSError, ValueError, KeyError, TypeError):
-            return set(), set()
-        names_ok = all(isinstance(n, str) for n in [*verified, *failed])
-        if not same_archive or not names_ok:
-            return set(), set()
-        return set(verified), set(failed)
+    def _progress_path(self) -> Path:
+        name = f"verify-{self._archive_dir.name}.json"
+        return self._progress_dir / name
 
-    def _save_progress(self, verified: set[str], failed: set[str]) -> None:
-        state = {
-            "archive_dir": str(self._archive_dir),
-            "chunks_verified": sorted(verified),
-            "chunks_failed": sorted(failed),
-            "last_updated": _now_iso(),
-        }
-        self._progress_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._progress_path.with_name(self._progress_path.name + ".tmp")
-        tmp.write_text(json.dumps(state), encoding="utf-8")
-        os.replace(tmp, self._progress_path)
+    def _load_progress(self) -> _ProgressState:
+        path = self._progress_path()
+        if path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if data.get("archive_dir") == str(self._archive_dir):
+                    return _ProgressState.from_dict(data)
+            except (json.JSONDecodeError, OSError):
+                pass
+        return _ProgressState(archive_dir=str(self._archive_dir))
 
-    def _check_chunk(self, chunk: Path) -> ChunkResult:
-        meta_path = chunk.with_name(chunk.name + ".meta")
+    def _save_progress(self, state: _ProgressState) -> None:
+        self._progress_dir.mkdir(parents=True, exist_ok=True)
+        state.last_updated = datetime.now(timezone.utc).isoformat()
+        self._progress_path().write_text(
+            json.dumps(state.to_dict(), indent=2), encoding="utf-8"
+        )
+
+    # ── Chunk verification ────────────────────────────────────
+
+    def _verify_chunk(self, chunk_path: Path) -> ChunkResult:
+        """Verify one chunk file against its metadata checksum.
+
+        Returns a :class:`ChunkResult` with status ``"pass"``, ``"fail"``, or
+        ``"missing_meta"``.  No decryption is performed.
+        """
+        filename = chunk_path.name
+        meta_path = chunk_path.with_suffix(chunk_path.suffix + _META_SUFFIX)
+
         if not meta_path.exists():
-            return ChunkResult(chunk.name, "missing_meta", "no .meta sidecar")
+            return ChunkResult(
+                filename=filename,
+                status="missing_meta",
+                detail=f"Metadata file not found: {meta_path.name}",
+            )
+
         try:
-            expected = json.loads(meta_path.read_text(encoding="utf-8")).get("sha256")
-        except (OSError, ValueError, AttributeError):
-            return ChunkResult(chunk.name, "fail", "Malformed or unreadable .meta")
-        if not isinstance(expected, str) or not expected:
-            return ChunkResult(chunk.name, "fail", "Meta missing sha256 field")
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as exc:
+            return ChunkResult(
+                filename=filename,
+                status="fail",
+                detail=f"Could not read metadata: {exc}",
+            )
+
+        expected_checksum: str = meta.get("sha256", "")
+        if not expected_checksum:
+            return ChunkResult(
+                filename=filename,
+                status="fail",
+                detail="Metadata does not contain a sha256 field.",
+            )
+
         try:
-            actual = _sha256_bytes(self._read_bytes(chunk))
+            data = self._read_bytes(chunk_path)
         except OSError as exc:
-            return ChunkResult(chunk.name, "fail", f"Could not read chunk: {exc.strerror or exc}")
-        if actual != expected.lower():
-            return ChunkResult(chunk.name, "fail", "sha256 mismatch")
-        return ChunkResult(chunk.name, "pass")
+            return ChunkResult(
+                filename=filename,
+                status="fail",
+                detail=f"Could not read chunk: {exc}",
+            )
+
+        h = self._hasher_factory()
+        h.update(data)
+        actual_checksum = h.hexdigest()
+
+        if actual_checksum == expected_checksum:
+            return ChunkResult(filename=filename, status="pass")
+
+        return ChunkResult(
+            filename=filename,
+            status="fail",
+            detail=f"Checksum mismatch: expected {expected_checksum}, got {actual_checksum}",
+        )
+
+    # ── Public API ────────────────────────────────────────────
 
     def verify(self) -> VerificationResult:
-        chunks = sorted(self._archive_dir.glob("*.chunk"))
-        names = {c.name for c in chunks}
-        verified, failed = self._load_progress()
-        results: list[ChunkResult] = []
+        """Run (or resume) the verification pass.
+
+        Chunks already recorded as verified in the progress file are skipped.
+        Progress is saved incrementally after each chunk so the run can be
+        interrupted and resumed at any point.
+
+        Returns
+        -------
+        VerificationResult
+            Aggregate outcome.  ``completed`` is ``True`` when every chunk
+            has been verified (pass or fail).
+        """
+        state = self._load_progress()
+        already_verified = set(state.chunks_verified)
+        already_failed = set(state.chunks_failed)
+        already_done = already_verified | already_failed
+
+        chunk_paths = sorted(self._archive_dir.glob(self._chunk_glob))
+        total = len(chunk_paths)
+
+        chunk_results: list[ChunkResult] = []
         skipped = 0
-        for chunk in chunks:
-            if chunk.name in verified or chunk.name in failed:
+
+        for chunk_path in chunk_paths:
+            filename = chunk_path.name
+            if filename in already_done:
                 skipped += 1
                 continue
-            result = self._check_chunk(chunk)
-            (verified if result.status == "pass" else failed).add(chunk.name)
-            results.append(result)
-            self._save_progress(verified, failed)
-        done = names & (verified | failed)
-        log.info(
-            "prime_agent_backup_chunks_verified",
-            archive=str(self._archive_dir),
-            total=len(chunks),
-            processed=len(results),
-            skipped=skipped,
-        )
+
+            result = self._verify_chunk(chunk_path)
+            chunk_results.append(result)
+
+            if result.status == "pass":
+                state.chunks_verified.append(filename)
+            else:
+                state.chunks_failed.append(filename)
+
+            self._save_progress(state)
+
+        verified_count = len(state.chunks_verified)
+        failed_count = len(state.chunks_failed)
+        completed = (verified_count + failed_count) == total and total > 0
+
         return VerificationResult(
             archive_dir=str(self._archive_dir),
-            total_chunks=len(chunks),
-            chunks_verified=len(names & verified),
-            chunks_failed=len(names & failed),
+            total_chunks=total,
+            chunks_verified=verified_count,
+            chunks_failed=failed_count,
             chunks_skipped=skipped,
-            chunk_results=results,
-            completed=bool(chunks) and done == names,
+            chunk_results=chunk_results,
+            completed=completed,
         )
+
+    def reset_progress(self) -> None:
+        """Delete the progress file so the next ``verify()`` starts fresh."""
+        path = self._progress_path()
+        if path.exists():
+            path.unlink()
 
 
 # Re-export so callers can hit a single object.
