@@ -910,4 +910,120 @@ describe("TalosClient.trackJob (#1017)", () => {
       expect(() => trackJob("job-1017" as any)).toThrow(TypeError);
     });
   });
+
+  // ── 9. Progress revisions across reconnects (#1412) ─────────────────────────
+
+  describe("Progress revisions across a reconnect (#1412)", () => {
+    it("ignores replayed and out-of-order revisions, keeping the highest accepted revision", async () => {
+      // The stream delivers revisions 1 and 3, then drops. The tracker closes it
+      // and falls back to polling (#1666), which replays revisions 1, 2 and 3
+      // before delivering 4 and 5 and the completed job.
+      const firstConnection = sseStream(
+        'event: snapshot\ndata: {"id":"job-1017","status":"pending","progress":{"percent":10,"stage":"start","updatedAt":"2026-01-01T00:00:01Z","revision":1}}\n\n',
+        'event: progress\ndata: {"id":"job-1017","status":"pending","progress":{"percent":30,"stage":"working","updatedAt":"2026-01-01T00:00:03Z","revision":3}}\n\n',
+      );
+      const polled: CommerceJob[] = [
+        makeJob("pending", { percent: 10, stage: "start", updatedAt: "2026-01-01T00:00:01Z", revision: 1 }),
+        makeJob("pending", { percent: 20, stage: "replayed", updatedAt: "2026-01-01T00:00:02Z", revision: 2 }),
+        makeJob("pending", { percent: 30, stage: "working", updatedAt: "2026-01-01T00:00:03Z", revision: 3 }),
+        makeJob("pending", { percent: 40, stage: "step4", updatedAt: "2026-01-01T00:00:04Z", revision: 4 }),
+        makeJob("pending", { percent: 50, stage: "step5", updatedAt: "2026-01-01T00:00:05Z", revision: 5 }),
+        makeJob("completed", null, { ok: true }),
+      ];
+
+      let progressCalls = 0;
+      let pollCalls = 0;
+      const mockFetch = vi.fn().mockImplementation((url: string) => {
+        if (url.includes("/progress")) {
+          progressCalls += 1;
+          return Promise.resolve(sseResponse(firstConnection));
+        }
+        const job = polled[Math.min(pollCalls, polled.length - 1)];
+        pollCalls += 1;
+        return Promise.resolve(jsonResponse(job));
+      });
+
+      const client = new TalosClient({
+        baseUrl: "https://api.example.com",
+        fetch: mockFetch,
+      });
+
+      const events: TrackJobEvent[] = [];
+      const tracker = client.trackJob("job-1017", {
+        intervalMs: 100,
+        maxIntervalMs: 200,
+        maxStreamReconnectAttempts: 2,
+      });
+
+      const iteratePromise = (async () => {
+        for await (const evt of tracker) {
+          events.push(evt);
+        }
+      })();
+
+      await vi.runAllTimersAsync();
+      await iteratePromise;
+
+      expect(progressCalls).toBe(1);
+      // Revisions 1, 2 and 3 are replayed by polling and must not repeat a user callback.
+      expect(events.map((e) => e.percent)).toEqual([10, 30, 40, 50, 100]);
+      expect(events.map((e) => e.revision)).toEqual([1, 3, 4, 5, 5]);
+      expect(tracker.highestAcceptedRevision).toBe(5);
+      expect(events[events.length - 1].type).toBe("result");
+    });
+
+    it("treats an explicit revision as authoritative over a changed updatedAt", async () => {
+      const sseBody = sseStream(
+        'event: snapshot\ndata: {"id":"job-1017","status":"pending","progress":{"percent":70,"stage":"working","updatedAt":"2026-01-01T00:00:01Z","revision":7}}\n\n',
+      );
+
+      let pollCall = 0;
+      const mockFetch = vi.fn().mockImplementation((url: string) => {
+        if (url.includes("/progress")) {
+          return Promise.resolve(sseResponse(sseBody));
+        }
+        pollCall += 1;
+        if (pollCall === 1) {
+          // Same revision, different updatedAt: must not produce a second callback.
+          return Promise.resolve(
+            jsonResponse(
+              makeJob("pending", {
+                percent: 70,
+                stage: "working",
+                updatedAt: "2026-01-01T00:00:09Z",
+                revision: 7,
+              }),
+            ),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse(makeJob("completed", undefined, { done: true })),
+        );
+      });
+
+      const client = new TalosClient({
+        baseUrl: "https://api.example.com",
+        fetch: mockFetch,
+      });
+
+      const events: TrackJobEvent[] = [];
+      const tracker = client.trackJob("job-1017", {
+        intervalMs: 100,
+        maxIntervalMs: 200,
+      });
+
+      const iteratePromise = (async () => {
+        for await (const evt of tracker) {
+          events.push(evt);
+        }
+      })();
+
+      await vi.runAllTimersAsync();
+      await iteratePromise;
+
+      expect(events.map((e) => e.type)).toEqual(["snapshot", "result"]);
+      expect(events[1].type).toBe("result");
+      expect(tracker.highestAcceptedRevision).toBe(7);
+    });
+  });
 });
