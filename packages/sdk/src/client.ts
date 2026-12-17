@@ -45,6 +45,7 @@ import type {
   WebhookDelivery,
   ListWebhookDeliveriesParams,
   WebhookDeliveryPage,
+  RequiredCapabilities,
 } from "./types.js";
 
 import {
@@ -63,6 +64,7 @@ import {
   TalosTransportError,
   TalosPaymentError,
   TalosTimeoutError,
+  TalosCapabilityError,
   classifyTransportError,
   errorFromResponse,
   parseRateLimit,
@@ -71,6 +73,9 @@ import {
   redactEventPath,
   diagnoseBuyerProof,
   SENSITIVE_FIELD_PATTERN,
+  parseEndpointCapabilities,
+  describeCapabilityMismatch,
+  snapshotHeaders,
   type RateLimitInfo,
 } from "./errors.js";
 import {
@@ -1430,18 +1435,6 @@ export class TalosClient {
       }
     }
 
-    if (this.typedRetryEnabled) {
-      const delay = Math.min(
-        this.retryOptions.baseDelayMs * Math.pow(2, attempt - 1),
-        this.retryOptions.maxDelayMs,
-      );
-      const jitter = this.retryOptions.jitter;
-      return Math.max(
-        0,
-        Math.round(delay * (1 - jitter + 2 * jitter * Math.random())),
-      );
-    }
-
     const exponent = Math.pow(2, attempt - 1);
     const delay = Math.min(
       this.retryPolicy.baseDelayMs * exponent,
@@ -1737,6 +1730,17 @@ export class TalosClient {
           }
 
           if (res.ok) {
+            if (requireCapabilities) {
+              const available = parseEndpointCapabilities(res.headers);
+              const mismatch = describeCapabilityMismatch(requireCapabilities, available);
+              if (mismatch !== null) {
+                throw new TalosCapabilityError(res.status, mismatch, path, requireCapabilities, available, {
+                  message: mismatch,
+                  headers: snapshotHeaders(res.headers),
+                });
+              }
+            }
+
             // Malformed JSON on a 2xx intentionally propagates the raw parse error.
             const body = (await this.awaitRequestStage(() => res.json(), effectiveSignal, path)) as T;
 
@@ -1744,7 +1748,7 @@ export class TalosClient {
             if (cacheKey !== null && this.etagStore) {
               const etag = res.headers.get("ETag") ?? res.headers.get("etag");
               if (etag) {
-                this.etagStore.set(cacheKey, { etag, body });
+                this.etagStore.set(cacheKey, { etag, body, version: ETAG_CACHE_VERSION });
               }
             }
 
@@ -1767,22 +1771,47 @@ export class TalosClient {
           }
           throw errorFromResponse(res.status, path, rawBody, res.headers);
         } catch (err) {
+          // Capability negotiation failures are deterministic client-side
+          // mismatches, not transient API errors: never retry, and never route
+          // to the onError observer (the endpoint returned a usable 2xx).
+          if (err instanceof TalosCapabilityError) throw err;
           if (!(err instanceof TalosAPIError)) throw err;
           lastError = err;
           if (effectiveSignal?.aborted) {
             lastError = new TalosTimeoutError(0, "Request aborted or timed out", path);
             break;
           }
-          delayMs = this.nextRetryDelay(err, {
+          const decision = this.nextRetryDelay(err, {
             method,
             attempt,
             idempotent,
             retryMethodsForCall,
             typedMaxAttempts,
           });
-          if (delayMs === null) break;
+          if (decision === null) break;
+          delayMs = decision.delayMs;
+          const event: RetryDecisionEvent = {
+            attempt,
+            reason: decision.reason,
+            nextDelayMs: decision.delayMs,
+            delayMs: decision.delayMs,
+            metadata: {
+              code: err.code,
+              status: err.status,
+              isRetryable: err.isRetryable,
+              ...(err.retryAfterMs !== undefined ? { retryAfterMs: err.retryAfterMs } : {}),
+            },
+            error: redactedRetryError(err),
+          };
+          if (decision.source === "status-code") {
+            try {
+              this.retryPolicy.onRetry(event);
+            } catch {
+              // A misbehaving observer must not break the bounded retry loop.
+            }
+          }
           try {
-            this.retry.onRetry({ attempt, error: err, delayMs });
+            this.retry.onRetry(event);
           } catch {
             // A misbehaving observer must not break the bounded retry loop.
           }
@@ -1793,26 +1822,6 @@ export class TalosClient {
           break;
         }
 
-        const rawBody = await res.text().catch(() => "");
-        if (res.status === 409 && idempotencyKey !== undefined && isPayloadConflict(rawBody)) {
-          throw new IdempotencyConflictError(idempotencyKey, path, rawBody);
-        }
-        throw errorFromResponse(res.status, path, rawBody, res.headers);
-      } catch (err) {
-        // Capability negotiation failures are deterministic client-side
-        // mismatches, not transient API errors: never retry, and never route
-        // to the onError observer (the endpoint returned a usable 2xx).
-        if (err instanceof TalosCapabilityError) throw err;
-        if (!(err instanceof TalosAPIError)) throw err;
-        lastError = err;
-        delayMs = this.nextRetryDelay(err, {
-          method,
-          attempt,
-          idempotent,
-          retryMethodsForCall,
-          typedMaxAttempts,
-        });
-        if (delayMs === null) break;
         try {
           await this.awaitRequestStage(
             () => this.wait(delayMs ?? 0, effectiveSignal),
@@ -2712,11 +2721,12 @@ export class TalosClient {
   async listWebhookSubscriptions(
     params?: ListWebhookSubscriptionsParams,
   ): Promise<WebhookSubscriptionPage> {
-    const { signal, timeoutMs, ...query } = params ?? {};
+    const { signal, timeoutMs, requireCapabilities, ...query } = params ?? {};
     return this.request("/api/webhooks/subscriptions", {
       params: query,
       signal,
       timeoutMs,
+      requireCapabilities,
     });
   }
 
@@ -2782,6 +2792,52 @@ export class TalosClient {
       signal: options?.signal,
       timeoutMs: options?.timeoutMs,
     });
+  }
+
+  // ── Webhook Deliveries ──────────────────────────────────────────
+
+  /**
+   * List webhook deliveries with cursor pagination.
+   *
+   * @param params - Query parameters (limit, cursor, status, subscriptionId, eventType) and request options.
+   * @returns Page of webhook deliveries with nextCursor.
+   */
+  async listWebhookDeliveries(
+    params?: ListWebhookDeliveriesParams,
+  ): Promise<WebhookDeliveryPage> {
+    const { signal, timeoutMs, requireCapabilities, ...query } = params ?? {};
+    return this.request("/api/webhooks/deliveries", {
+      params: query,
+      signal,
+      timeoutMs,
+      requireCapabilities,
+    });
+  }
+
+  /**
+   * Async iterator for paginated webhook delivery history.
+   *
+   * Reuses typed pagination and cancellation. Stops at an explicit caller
+   * limit without fetching an unnecessary page.
+   *
+   * @param options - Pagination options (limit, maxPages, signal, timeoutMs) and delivery filters (status, subscriptionId, eventType).
+   * @returns Async iterable iterator yielding individual WebhookDelivery items.
+   *
+   * @example
+   * ```ts
+   * for await (const delivery of client.paginateWebhookDeliveries({ limit: 10, status: "failed" })) {
+   *   console.log(delivery.id, delivery.status, delivery.lastError);
+   * }
+   * ```
+   */
+  paginateWebhookDeliveries(
+    options?: AsyncPaginationIteratorOptions & ListWebhookDeliveriesParams,
+  ): AsyncPaginationIterator<WebhookDelivery> {
+    const { maxPages, signal, timeoutMs, limit, ...query } = options ?? {};
+    return createPaginationIterator<WebhookDelivery>(
+      (opts) => this.listWebhookDeliveries({ ...query, ...opts }),
+      { maxPages, signal, timeoutMs, limit },
+    );
   }
 
   // ── HTTP Transcript ─────────────────────────────────────────────

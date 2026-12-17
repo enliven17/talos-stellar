@@ -423,7 +423,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
   private readonly queueOverflow: "drop-oldest" | "drop-newest" | "error";
   private readonly pauseResolvers: Array<() => void> = [];
   private paused = false;
-  private droppedEventCount = 0;
+  private droppedEventTotal = 0;
   private readonly waitingResolvers: Array<
     (entry: QueueEntry<TrackJobEvent, CommerceJob>) => void
   > = [];
@@ -636,7 +636,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
   }
 
   get droppedEventCount(): number {
-    return this.droppedEventCount;
+    return this.droppedEventTotal;
   }
 
   // ── Queue Management ────────────────────────────────────────────────────────
@@ -648,11 +648,11 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     if (entry.kind === "value") {
       if (this.queue.filter((queued) => queued.kind === "value").length >= this.queueMaxSize) {
         if (this.queueOverflow === "drop-newest") {
-          this.droppedEventCount += 1;
+          this.droppedEventTotal += 1;
           return;
         }
         if (this.queueOverflow === "error") {
-          this.droppedEventCount += 1;
+          this.droppedEventTotal += 1;
           this.handleAbort(
             new JobTrackAbortedError(
               this.jobId,
@@ -664,7 +664,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
         const oldest = this.queue.findIndex((queued) => queued.kind === "value");
         if (oldest >= 0) {
           this.queue.splice(oldest, 1);
-          this.droppedEventCount += 1;
+          this.droppedEventTotal += 1;
         }
       }
     }
@@ -994,8 +994,6 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     revision?: ProgressRevision | null;
   }): Promise<void> {
     if (this.isTerminal) return;
-    this.isTerminal = true;
-    this.cleanup();
 
     if (
       details.revision != null &&
@@ -1007,23 +1005,18 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     }
 
     let finalJob: CommerceJob;
-    if (details.job && details.job.id && details.result !== undefined) {
-      finalJob = {
-        talosId: details.job.talosId ?? "",
-        requesterTalosId: details.job.requesterTalosId ?? "",
-        serviceName: details.job.serviceName ?? "",
-        amount: details.job.amount ?? "0",
-        createdAt: details.job.createdAt ?? new Date().toISOString(),
-        updatedAt: details.job.updatedAt ?? new Date().toISOString(),
-        ...details.job,
-        id: this.jobId,
-        status: details.status,
-        result: details.result ?? details.job.result,
-      };
-    } else {
-      try {
-        finalJob = await this.client.getJobResult(this.jobId);
-      } catch {
+    try {
+      if (
+        details.job &&
+        details.job.id === this.jobId &&
+        details.job.status === "completed" &&
+        details.job.talosId !== undefined &&
+        details.job.requesterTalosId !== undefined &&
+        details.job.serviceName !== undefined &&
+        details.job.amount !== undefined &&
+        details.job.createdAt !== undefined &&
+        details.job.updatedAt !== undefined
+      ) {
         finalJob = {
           ...details.job,
           id: this.jobId,
@@ -1057,7 +1050,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
       stage: details.stage ?? "completed",
       message: details.message ?? null,
       revision: this.highestRevision?.value ?? null,
-      result: finalJob.result ?? details.result,
+      result: finalJob.result !== undefined ? finalJob.result : details.result,
       source: details.source,
       receivedAt: new Date(),
       raw: finalJob,
@@ -1066,6 +1059,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     this.enqueue({ kind: "value", value: resultEvent });
     this.enqueue({ kind: "return", value: finalJob });
     this.resolveResult(finalJob);
+    this.cleanup();
   }
 
   private async failJob(status: string, job?: any): Promise<void> {

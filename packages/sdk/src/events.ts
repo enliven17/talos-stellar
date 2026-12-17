@@ -49,7 +49,7 @@ export const MAX_SUPPORTED_EVENT_PAYLOAD_VERSION = 1 as const;
 export class UnsupportedEventPayloadVersionError extends Error {
   constructor(
     public readonly version: number,
-    public readonly maxSupportedVersion = MAX_SUPPORTED_EVENT_PAYLOAD_VERSION,
+    public readonly maxSupportedVersion: number = MAX_SUPPORTED_EVENT_PAYLOAD_VERSION,
   ) {
     super(
       `Unsupported event payload version: ${version}; maximum supported version is ${maxSupportedVersion}`,
@@ -60,7 +60,7 @@ export class UnsupportedEventPayloadVersionError extends Error {
 
 export function validateEventPayloadVersion(
   payload: unknown,
-  maxSupportedVersion = MAX_SUPPORTED_EVENT_PAYLOAD_VERSION,
+  maxSupportedVersion: number = MAX_SUPPORTED_EVENT_PAYLOAD_VERSION,
 ): void {
   if (typeof payload !== "object" || payload === null) return;
   const version = (payload as Record<string, unknown>).version;
@@ -647,6 +647,7 @@ export class TalosEventStream {
       | "chaosInjector"
       | "checkpointStore"
       | "onHistoryGap"
+      | "cursor"
     >
   > &
     Pick<

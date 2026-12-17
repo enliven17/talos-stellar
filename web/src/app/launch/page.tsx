@@ -535,7 +535,7 @@ function LaunchForm() {
   ];
 
   return (
-    <div className="max-w-3xl mx-auto px-6 py-12">
+    <form onSubmit={handleNextOrSubmit} className="max-w-3xl mx-auto px-6 py-12">
       {/* Header */}
       <div className="mb-8 flex items-end justify-between">
         <div>

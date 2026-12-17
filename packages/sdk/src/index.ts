@@ -102,6 +102,7 @@ export {
   TalosServerRetryableError,
   TalosTransportError,
   TalosTimeoutError,
+  TalosDeadlineExceededError,
   TalosCapabilityError,
   errorFromResponse,
   classifyTransportError,
@@ -171,6 +172,7 @@ export {
   TalosEventStream,
   TalosStreamError,
   InMemorySeenStore,
+  InMemoryCheckpointStore,
   TALOS_EVENT_SCHEMA_VERSION,
   SCHEMA_VERSION_REQUEST_HEADER,
   SCHEMA_VERSION_RESPONSE_HEADER,
@@ -196,6 +198,11 @@ export type {
   TalosCursorValidationReason,
   SeenStore,
   SchemaVersionNegotiationResult,
+  EventStreamCheckpoint,
+  CheckpointStore,
+  CheckpointAckMode,
+  HistoryGapInfo,
+  HistoryGapSignal,
 } from "./events.js";
 
 // ── Job Tracker ───────────────────────────────────────────────────

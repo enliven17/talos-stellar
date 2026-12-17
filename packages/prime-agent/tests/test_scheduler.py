@@ -43,7 +43,8 @@ def test_recurring_interval_accepts_supported_boundary():
     validate_recurring_task_interval(
         "dividend_distribution",
         MIN_RECURRING_TASK_INTERVAL_SECONDS,
-    )─
+    )
+
 
 def test_check_should_run_uses_clock_and_utc_boundaries():
     clock = FixedClock(datetime(2024, 1, 2, 6, 0, 0, tzinfo=timezone.utc))
