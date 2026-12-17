@@ -1445,7 +1445,7 @@ A Stellar keypair for the agent wallet is provisioned and funded on testnet via 
       get: {
         tags: ["TALOS"],
         summary: "Check agent name availability",
-        description: "Checks both the database and the on-chain Soroban TalosNameService. Names must be 3+ chars, lowercase alphanumeric with hyphens, no consecutive hyphens.",
+        description: "Checks both the database and the on-chain Soroban TalosNameService. Names must be 3+ chars, lowercase alphanumeric with hyphens, no consecutive hyphens. If the on-chain check fails, returns available: false and verified: false because availability could not be confirmed.",
         operationId: "checkTalosName",
         parameters: [
           {
@@ -1465,12 +1465,14 @@ A Stellar keypair for the agent wallet is provisioned and funded on testnet via 
                   type: "object",
                   properties: {
                     available: { type: "boolean" },
+                    verified: { type: "boolean", description: "False when the on-chain availability check could not be completed." },
                     reason: { type: "string", description: "Populated when `available` is false" },
                   },
                 },
                 examples: {
                   available: { value: { available: true } },
                   taken: { value: { available: false, reason: "Name already taken" } },
+                  unverified: { value: { available: false, verified: false, reason: "Unable to verify name availability on-chain" } },
                 },
               },
             },
