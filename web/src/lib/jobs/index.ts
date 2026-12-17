@@ -8,7 +8,8 @@
  *
  * See web/JOBS.md for configuration, operational signals, and rollback.
  */
-export { CancellationConflictError, enqueue, getJob, getJobAttempts, listJobs, recordAttempt, release, requestCancel, requeue } from "./store";
+export { CancellationConflictError, enqueue, extendLease, getJob, getJobAttempts, heartbeat, listJobs, recordAttempt, release, requestCancel, requeue } from "./store";
+export type { ExtendLeaseOptions } from "./store";
 export { registerHandler } from "./registry";
 export { runOnce } from "./runner";
 export type { RunOnceOptions } from "./runner";
@@ -19,6 +20,8 @@ export type {
   BoundErrorOutcome,
   BoundResultOutcome,
   EnqueueOptions,
+  ExtendLeaseResult,
+  HeartbeatResult,
   JobAttemptRecord,
   JobContext,
   JobHandler,

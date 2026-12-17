@@ -73,7 +73,15 @@ export interface DispatchOnceOptions {
  * retried and is excluded from leasing from then on.
  */
 export async function dispatchOnce(opts: DispatchOnceOptions = {}): Promise<DispatchSummary> {
-  const summary: DispatchSummary = { leased: 0, dispatched: 0, retried: 0, deadLettered: 0, reaped: 0, pruned: 0 };
+  const summary: DispatchSummary = {
+    leased: 0,
+    dispatched: 0,
+    retried: 0,
+    deadLettered: 0,
+    quarantined: 0,
+    reaped: 0,
+    pruned: 0,
+  };
   const monotonicNow = opts.monotonicNowMs ?? defaultMonotonicNowMs;
 
   const reaped = await store.reapExpiredLeases();
@@ -88,6 +96,15 @@ export async function dispatchOnce(opts: DispatchOnceOptions = {}): Promise<Disp
   await Promise.all(
     batch.map(async (event) => {
       const leaseId = event.leaseId!; // guaranteed by leaseBatch()
+
+      const validation = validatePayload(event.eventType, event.payload);
+      if (!validation.ok) {
+        const quarantined = await store.quarantine(event.id, leaseId, validation.summary);
+        retryNotBeforeMonotonicMs.delete(event.id);
+        if (quarantined) summary.quarantined += 1;
+        return;
+      }
+
       const nowMonotonic = monotonicNow();
       const notBefore = retryNotBeforeMonotonicMs.get(event.id);
       if (notBefore !== undefined) {
@@ -115,7 +132,10 @@ export async function dispatchOnce(opts: DispatchOnceOptions = {}): Promise<Disp
 
       try {
         for (const handler of handlers) await handler(event);
-        const acked = await store.ack(event.id, leaseId);
+        const acked =
+          validation.schemaVersion === null
+            ? await store.ack(event.id, leaseId)
+            : await store.ack(event.id, leaseId, validation.schemaVersion);
         if (acked) {
           retryNotBeforeMonotonicMs.delete(event.id);
           summary.dispatched += 1;
