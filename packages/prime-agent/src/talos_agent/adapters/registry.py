@@ -10,6 +10,7 @@ import sqlite3
 from typing import TYPE_CHECKING, Any
 
 from talos_agent.adapters.base import BaseSocialAdapter, ChannelCapabilities
+from talos_agent.adapters.diagnostics import CapabilityReport, CapabilityReporter
 
 if TYPE_CHECKING:
     from talos_agent.adapters.capability import AdapterSandbox
@@ -374,6 +375,10 @@ class AdapterReloadPreview:
 class AdapterRegistry:
     """Holds all registered channel adapters and routes publishing calls.
 
+    A :class:`~talos_agent.adapters.diagnostics.CapabilityReporter` is
+    embedded so callers can retrieve a full capability negotiation report and
+    keep unavailable adapters out of autonomous tool selection.
+
     Duplicate registration behaviour is controlled by the ``on_duplicate``
     constructor parameter:
 
@@ -547,6 +552,18 @@ class AdapterRegistry:
             intent.last_error = getattr(result, "error", None) or status
         self._intent_store.write(intent)
         return result
+
+    # ── Capability negotiation ────────────────────────────────────────────────
+
+    def capability_report(self) -> CapabilityReport:
+        """Return the full capability negotiation report for all adapters.
+
+        The report separates adapters into ``available`` (fully configured and
+        safe for autonomous tool selection) and ``unavailable`` (missing
+        required configuration).  Callers should consult ``report.available``
+        before passing adapter capabilities to the agent's tool chooser.
+        """
+        return CapabilityReporter(self).report()
 
     def __len__(self) -> int:
         return len(self._adapters)
