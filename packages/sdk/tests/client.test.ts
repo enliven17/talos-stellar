@@ -1755,7 +1755,7 @@ describe("Typed SDK Error Hierarchy", () => {
         nextDelayMs: 0,
         delayMs: 0,
         metadata: {
-          code: "server_retryable_error",
+          code: "server_error",
           status: 503,
           isRetryable: true,
         },

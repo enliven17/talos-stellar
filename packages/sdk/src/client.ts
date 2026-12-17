@@ -73,6 +73,7 @@ import {
 } from "./pagination.js";
 import {
   TalosAPIError,
+  TalosDeadlineExceededError,
   TalosTransportError,
   TalosPaymentError,
   TalosTimeoutError,
@@ -867,10 +868,6 @@ export class TalosClient {
     this.baseUrl = (
       options.baseUrl ?? "https://talos-stellar.vercel.app"
     ).replace(/\/$/, "");
-    this.timeoutMs = options.timeoutMs;
-    this.fetchOverride = options.fetch;
-    this.onError = options.onError;
-    this.chaosInjector = options.chaosInjector;
     this.headers = { "Content-Type": "application/json" };
     if (options.apiKey) {
       this.headers["Authorization"] = `Bearer ${options.apiKey}`;
@@ -1219,18 +1216,6 @@ export class TalosClient {
       if (headerDelay !== undefined) {
         return Math.min(headerDelay, this.retryPolicy.maxDelayMs);
       }
-    }
-
-    if (this.typedRetryEnabled) {
-      const delay = Math.min(
-        this.retryOptions.baseDelayMs * Math.pow(2, attempt - 1),
-        this.retryOptions.maxDelayMs,
-      );
-      const jitter = this.retryOptions.jitter;
-      return Math.max(
-        0,
-        Math.round(delay * (1 - jitter + 2 * jitter * Math.random())),
-      );
     }
 
     const exponent = Math.pow(2, attempt - 1);
@@ -1585,6 +1570,15 @@ export class TalosClient {
           typedMaxAttempts,
         });
         if (decision === null) break;
+        // timeoutMs is the total budget: never sleep into (or past) the deadline.
+        const budgetMs = callTimeoutMs ?? this.timeoutMs;
+        if (budgetMs != null) {
+          const remainingMs = Math.max(0, startedAt + budgetMs - Date.now());
+          if (decision.delayMs >= remainingMs) {
+            lastError = new TalosDeadlineExceededError(err, decision.delayMs, remainingMs);
+            break;
+          }
+        }
         delayMs = decision.delayMs;
         const event: RetryDecisionEvent = {
           attempt,
