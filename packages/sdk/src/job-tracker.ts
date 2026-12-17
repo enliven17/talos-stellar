@@ -284,6 +284,23 @@ export interface JobTrackerStateChange {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+const COMMERCE_JOB_FIELDS = [
+  "id",
+  "talosId",
+  "requesterTalosId",
+  "serviceName",
+  "amount",
+  "createdAt",
+  "updatedAt",
+] as const;
+
+/** True when a terminal payload is a full job record, not a partial event. */
+function isCompleteJob(job: unknown): job is CommerceJob {
+  if (job === null || typeof job !== "object") return false;
+  const record = job as Record<string, unknown>;
+  return COMMERCE_JOB_FIELDS.every((field) => typeof record[field] === "string");
+}
+
 /** Internal queue entry for async iterator buffering. */
 type QueueEntry<T, R> =
   | { kind: "value"; value: T }
@@ -803,46 +820,26 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     stage?: string | null;
     message?: string | null;
   }): Promise<void> {
-    if (this.isTerminal) return;
-    this.isTerminal = true;
-    this.cleanup();
-
-    let finalJob: CommerceJob;
-    if (details.job && details.job.id && details.result !== undefined) {
-      finalJob = {
-        talosId: details.job.talosId ?? "",
-        requesterTalosId: details.job.requesterTalosId ?? "",
-        serviceName: details.job.serviceName ?? "",
-        amount: details.job.amount ?? "0",
-        createdAt: details.job.createdAt ?? new Date().toISOString(),
-        updatedAt: details.job.updatedAt ?? new Date().toISOString(),
-        ...details.job,
-        id: this.jobId,
-        status: details.status,
-        result: details.result ?? details.job.result,
-      };
-    } else {
-      try {
-        finalJob = await this.client.getJobResult(this.jobId);
-      } catch {
-        finalJob = {
-          ...details.job,
-          id: this.jobId,
-          status: details.status,
-          result: details.result !== undefined ? details.result : details.job.result,
-        };
-      } else {
-        finalJob = await this.client.getJobResult(this.jobId, {
-          signal: this.abortController.signal,
-        });
-      }
-    } catch (error) {
-      this.handleTrackingError(error);
-      return;
-    }
-
     if (this.isTerminal || this.isClosed) return;
     this.isTerminal = true;
+    // Release stream readers and timers before the final read (#1516).
+    this.cleanup();
+
+    // Use the terminal event only when it carries a complete job; otherwise read
+    // the authoritative job and surface a failed read as an error (#1666).
+    let finalJob: CommerceJob;
+    try {
+      finalJob = isCompleteJob(details.job)
+        ? { ...details.job, id: this.jobId, status: details.status }
+        : await this.client.getJobResult(this.jobId);
+    } catch (error) {
+      if (this.isClosed) return;
+      this.setState("terminal", { status: "error" });
+      this.enqueue({ kind: "error", error });
+      this.rejectResult(error);
+      return;
+    }
+    if (this.isClosed) return;
     this.setState("terminal", { source: details.source, status: details.status });
 
     const resultEvent: TrackJobEvent = {

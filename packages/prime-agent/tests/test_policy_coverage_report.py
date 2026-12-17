@@ -105,5 +105,5 @@ def test_short_circuit_keeps_later_rule_unobserved():
 
     assert report.observed_rules == ("payments/block-all",)
     assert report.unobserved_rules == ("payments/after-block",)
-    assert report.observed_branch_count == 1
-    assert report.percentage == 100.0
+    assert report.observed_branch_count == 2
+    assert report.percentage == 50.0

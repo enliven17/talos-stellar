@@ -13,10 +13,7 @@ from talos_agent.adapters.base import BaseSocialAdapter, ChannelCapabilities
 
 if TYPE_CHECKING:
     from talos_agent.adapters.capability import AdapterSandbox
-    from talos_agent.adapters.publication_intent import (
-        PublicationIntent,
-        PublicationIntentStore,
-    )
+    from talos_agent.adapters.publication_intent import PublicationIntentStore
 
 logger = logging.getLogger(__name__)
 
@@ -399,6 +396,7 @@ class AdapterRegistry:
         *,
         on_duplicate: str = "raise",
         recovery_queue: AdapterRecoveryQueue | None = None,
+        intent_store: PublicationIntentStore | None = None,
     ) -> None:
         if on_duplicate not in self._VALID_ON_DUPLICATE:
             raise ValueError(
@@ -409,6 +407,10 @@ class AdapterRegistry:
         self._sandbox = sandbox
         self._on_duplicate = on_duplicate
         self._recovery_queue = recovery_queue
+        # Optional durable publication intent store (#1458). When present,
+        # ``publish()`` writes the intent before the adapter runs and updates it
+        # after; when absent, ``publish()`` is a thin adapter lookup.
+        self._intent_store = intent_store
 
     @property
     def recovery_queue(self) -> AdapterRecoveryQueue | None:
@@ -516,6 +518,7 @@ class AdapterRegistry:
         from talos_agent.adapters.publication_intent import (
             PublicationIntent,
             PublicationIntentStatus,
+            _utcnow_iso,
             payload_hash,
         )
 
@@ -536,7 +539,7 @@ class AdapterRegistry:
 
         result = await adapter.post(content, **kwargs)
         status = getattr(result, "status", None)
-        intent.resolved_at = intent.resolved_at or _now_iso()
+        intent.resolved_at = intent.resolved_at or _utcnow_iso()
         if status == "success":
             intent.status = PublicationIntentStatus.CONFIRMED
         else:

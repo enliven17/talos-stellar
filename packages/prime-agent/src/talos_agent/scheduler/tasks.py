@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, AsyncIterator
 import structlog
 from rich.console import Console
 
+from talos_agent import metrics
 from talos_agent.circuit_breaker import cb_registry
 from talos_agent.observability import log
 from talos_agent.scheduler.backoff import DurableBackoff

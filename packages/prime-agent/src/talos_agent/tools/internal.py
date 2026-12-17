@@ -19,22 +19,20 @@ _settings: Settings = None  # type: ignore[assignment]
 def _content_history_max_limit() -> int:
     """Resolve the configured hard cap, falling back to a safe default."""
     settings = _deps().settings
-    if settings is not None:
-        try:
-            return int(settings.content_history_max_limit)
-        except (AttributeError, TypeError, ValueError):
-            pass
+    value = getattr(settings, "content_history_max_limit", None)
+    # Only trust a real positive int (a mocked settings object coerces to 1).
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
     return 50
 
 
 def _research_notes_max_bytes() -> int:
     """Resolve the configured note size budget, falling back to a safe default."""
     settings = _deps().settings
-    if settings is not None:
-        try:
-            return int(settings.research_notes_max_bytes)
-        except (AttributeError, TypeError, ValueError):
-            pass
+    value = getattr(settings, "research_notes_max_bytes", None)
+    # Only trust a real positive int (a mocked settings object coerces to 1).
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
     return 4096
 
 

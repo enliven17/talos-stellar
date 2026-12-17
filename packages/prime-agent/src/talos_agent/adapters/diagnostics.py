@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from talos_agent.adapters.publication_intent import PublicationIntentStore
 
 MAX_PROVIDER_LENGTH = 64
 MAX_ACCOUNT_LENGTH = 64

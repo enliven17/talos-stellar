@@ -7,6 +7,7 @@ applies any pending entries in a single transaction.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from pathlib import Path
 
@@ -14,6 +15,25 @@ from talos_agent.config import APP_DIR
 
 DB_PATH = APP_DIR / "talos-agent.db"
 
+
+
+_ADD_COLUMN_RE = re.compile(
+    r"^\s*ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(\w+)", re.IGNORECASE
+)
+
+
+def _column_already_added(cursor: sqlite3.Cursor, stmt: str) -> bool:
+    """True when ``stmt`` adds a column that already exists.
+
+    Every other migration statement is idempotent (``IF NOT EXISTS``); this
+    keeps ``ADD COLUMN`` re-runnable too when an older ``user_version`` is
+    replayed over a newer schema.
+    """
+    match = _ADD_COLUMN_RE.match(stmt)
+    if not match:
+        return False
+    table, column = match.groups()
+    return any(row[1] == column for row in cursor.execute(f"PRAGMA table_info({table})"))
 
 def get_db_path(agent_id: str | None = None) -> Path:
     """Return per-agent DB path when running multi-agent, else default.
@@ -592,6 +612,8 @@ def run_migrations(
                     statements.append(remaining)
 
             for stmt in statements:
+                if _column_already_added(cursor, stmt):
+                    continue
                 cursor.execute(stmt)
 
         latest_version = pending[-1][0]

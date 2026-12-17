@@ -11,7 +11,8 @@ import math
 
 from dataclasses import dataclass
 from datetime import datetime, time, timezone
-from typing import TYPE_CHECKING
+from fractions import Fraction
+from typing import TYPE_CHECKING, Literal
 
 try:
     from zoneinfo import ZoneInfo
