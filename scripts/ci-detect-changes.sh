@@ -266,6 +266,7 @@ if [[ "${SHARED}" == "true" ]]; then
   WEB=true
   SDK=true
   AGENT=true
+  OPENCLAW=true
   CONTRACTS=true
 fi
 
