@@ -26,6 +26,7 @@ from talos_agent.adapters.health import (
 )
 from talos_agent.adapters.mastodon import MastodonAdapter, MastodonAdapterConfig
 from talos_agent.adapters.registry import (
+    AdapterCapabilityConflictError,
     AdapterRecoveryQueue,
     AdapterRegistry,
     AdapterReloadPreview,
@@ -59,6 +60,7 @@ __all__ = [
     "BaseSocialAdapter",
     "ChannelCapabilities",
     "PublishResult",
+    "AdapterCapabilityConflictError",
     "AdapterRegistry",
     "AdapterRecoveryQueue",
     "AdapterReloadPreview",
