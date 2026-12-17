@@ -179,6 +179,28 @@ const {
         return { error: "Invalid signature", status: 403 };
       }
 
+      // Check blocking obligations: in-flight jobs must be drained unless drainJobs is explicitly false
+      const inFlightJobs = await tx
+        .select({ id: tlsCommerceJobs.id })
+        .from(tlsCommerceJobs)
+        .where(
+          and(
+            eq(tlsCommerceJobs.talosId, id),
+            inArray(tlsCommerceJobs.status, ["pending", "in_progress"])
+          )
+        )
+        .limit(10);
+
+      const shouldDrain = drainJobs ?? true;
+      if (inFlightJobs.length > 0 && shouldDrain) {
+        return {
+          error: `Cannot retire agent with ${inFlightJobs.length} in-flight job(s). Drain pending work before retiring.`,
+          code: "LIFECYCLE_PREREQUISITE_FAILED",
+          status: 409,
+          details: { inFlightJobs: inFlightJobs.length },
+        };
+      }
+
       const observedState = talos.status.toLowerCase();
       if (expectedState && observedState !== expectedState) {
         return { error: "Lifecycle state changed", status: 409 };
