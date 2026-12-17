@@ -36,6 +36,10 @@ class PolicyLoadError(ValueError):
     """Raised when policy overrides cannot be loaded safely."""
 
 
+class InvalidPolicyPatternError(PolicyLoadError, PolicyPatternError):
+    """A policy file holds an invalid pattern: fails closed as a load error and keeps the pattern error type."""
+
+
 # ── Default policies ──────────────────────────────────────────────────────────
 
 
@@ -286,22 +290,12 @@ def _load_from_file(path: Path) -> list[Policy]:
 
     try:
         return [Policy.from_dict(policy) for policy in policies_data]
+    except PolicyPatternError as exc:
+        logger.error("Invalid policy pattern in policies.json: %s", exc)
+        raise InvalidPolicyPatternError(str(exc)) from exc
     except (AttributeError, TypeError, ValueError) as exc:
         logger.error("Invalid policy in policies.json: %s", exc)
         raise PolicyLoadError("Policy file contains an invalid policy") from exc
-        policies_data = raw.get("policies", [])
-        if not isinstance(policies_data, list):
-            logger.warning("policies.json 'policies' key must be a list")
-            return []
-        return [Policy.from_dict(p) for p in policies_data]
-    except json.JSONDecodeError as exc:
-        logger.error("Failed to parse policies.json: %s", exc)
-        return []
-    except PolicyPatternError:
-        raise
-    except Exception as exc:
-        logger.error("Unexpected error loading policies.json: %s", exc)
-        return []
 
 
 # ── PolicyLoader ──────────────────────────────────────────────────────────────
