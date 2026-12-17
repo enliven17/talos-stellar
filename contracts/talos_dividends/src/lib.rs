@@ -359,6 +359,97 @@ fn require_admin(env: &Env, caller: &Address) -> Result<(), ContractError> {
     Ok(())
 }
 
+/// Read-only evaluation of a claim, used by `claim_eligibility`.
+struct ClaimAssessment {
+    eligibility: ClaimEligibility,
+}
+
+/// Mirror of `claim_dividend`'s checks without auth, writes or events.
+/// Claim-specific ineligibility (expired, already claimed, zero share) is
+/// returned as a `ClaimEligibility`; data/arithmetic problems stay errors.
+#[allow(clippy::too_many_arguments)]
+fn assess_claim(
+    env: &Env,
+    claimant: &Address,
+    talos_id: u32,
+    epoch_id: u64,
+    patron_creator: &Address,
+    patron_investor: &Address,
+    patron_treasury: &Address,
+    creator_share: u32,
+    investor_share: u32,
+    treasury_share: u32,
+) -> Result<ClaimAssessment, ContractError> {
+    let record: EpochRecord = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Epoch(talos_id, epoch_id))
+        .ok_or(ContractError::EpochNotFound)?;
+    let done = |eligibility| Ok(ClaimAssessment { eligibility });
+
+    if record.status != EpochStatus::Active {
+        return done(ClaimEligibility::Expired);
+    }
+    let deadline = record
+        .created_at
+        .checked_add(record.expiry_secs)
+        .ok_or(ContractError::Overflow)?;
+    if env.ledger().timestamp() > deadline {
+        return done(ClaimEligibility::Expired);
+    }
+
+    let share_sum = creator_share
+        .checked_add(investor_share)
+        .and_then(|s| s.checked_add(treasury_share))
+        .ok_or(ContractError::Overflow)?;
+    if share_sum != 100 {
+        return Err(ContractError::InvalidPatronShares);
+    }
+
+    let (role, share_pct) = if claimant == patron_creator {
+        (PatronRole::Creator, creator_share)
+    } else if claimant == patron_investor {
+        (PatronRole::Investor, investor_share)
+    } else if claimant == patron_treasury {
+        (PatronRole::Treasury, treasury_share)
+    } else {
+        return Err(ContractError::NotAPatron);
+    };
+
+    if env
+        .storage()
+        .persistent()
+        .has(&DataKey::Claimed(epoch_id, claimant.clone()))
+    {
+        return done(ClaimEligibility::AlreadyClaimed);
+    }
+
+    let allocation = match compute_allocation(record.total_amount, share_pct) {
+        Ok(a) => a,
+        Err(ContractError::ZeroAllocation) => return done(ClaimEligibility::ZeroAllocation),
+        Err(e) => return Err(e),
+    };
+
+    let dust = compute_rounding_dust(record.total_amount, creator_share, investor_share, treasury_share)?;
+    let recorded_dust: Option<i128> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::RoundingDust(talos_id, epoch_id));
+    if recorded_dust.is_some_and(|recorded| recorded != dust) {
+        return Err(ContractError::InconsistentShareData);
+    }
+
+    let new_claimed = record
+        .claimed_amount
+        .checked_add(allocation)
+        .ok_or(ContractError::Overflow)?;
+    if new_claimed > record.total_amount {
+        return Err(ContractError::AccountingOverflow);
+    }
+
+    done(ClaimEligibility::Eligible(allocation, role))
+}
+
 /// Compute the share-proportional allocation for a given `share_bps` (0-100 percentage).
 ///
 /// `allocation = total_amount * share_bps / 100`
@@ -1332,12 +1423,6 @@ mod tests {
                 &investor_share,
                 &treasury_share,
             )
-        {
-            Ok(Ok(allocation)) => Ok(allocation),
-            Ok(Err(error)) => panic!("claim invocation failed: {:?}", error),
-            Err(Ok(error)) => Err(error),
-            Err(Err(error)) => panic!("claim invocation failed: {:?}", error),
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2026,7 +2111,7 @@ mod tests {
         let treasury = Address::generate(&env);
         let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
         let record_before = client.get_epoch(&talos_id, &epoch_id).unwrap();
-        let event_count = env.events().all().len();
+        let event_count = env.events().all().events().len();
 
         assert_eq!(
             client
@@ -2045,7 +2130,7 @@ mod tests {
         );
         assert_eq!(client.get_epoch(&talos_id, &epoch_id), Some(record_before));
         assert!(!client.has_claimed(&epoch_id, &creator));
-        assert_eq!(env.events().all().len(), event_count);
+        assert_eq!(env.events().all().events().len(), event_count);
     }
 
     #[test]
@@ -2058,10 +2143,9 @@ mod tests {
         let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
         do_claim(
             &env, &contract_id, &client, &creator, talos_id, epoch_id, &creator, &investor, &treasury,
-        )
-        .unwrap();
+        );
         let record_before = client.get_epoch(&talos_id, &epoch_id).unwrap();
-        let event_count = env.events().all().len();
+        let event_count = env.events().all().events().len();
 
         assert_eq!(
             client
@@ -2080,7 +2164,7 @@ mod tests {
         );
         assert_eq!(client.get_epoch(&talos_id, &epoch_id), Some(record_before));
         assert!(client.has_claimed(&epoch_id, &creator));
-        assert_eq!(env.events().all().len(), event_count);
+        assert_eq!(env.events().all().events().len(), event_count);
     }
 
     #[test]
@@ -2092,7 +2176,7 @@ mod tests {
         let treasury = Address::generate(&env);
         let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
         let record_before = client.get_epoch(&talos_id, &epoch_id).unwrap();
-        let event_count = env.events().all().len();
+        let event_count = env.events().all().events().len();
 
         assert_eq!(
             client
@@ -2111,7 +2195,7 @@ mod tests {
         );
         assert_eq!(client.get_epoch(&talos_id, &epoch_id), Some(record_before));
         assert!(!client.has_claimed(&epoch_id, &creator));
-        assert_eq!(env.events().all().len(), event_count);
+        assert_eq!(env.events().all().events().len(), event_count);
     }
 
     #[test]
@@ -2142,7 +2226,7 @@ mod tests {
 
         env.ledger().with_mut(|li| li.timestamp = 8_201);
         let record_before = client.get_epoch(&talos_id, &epoch_id).unwrap();
-        let event_count = env.events().all().len();
+        let event_count = env.events().all().events().len();
         assert_eq!(
             client
                 .claim_eligibility(
@@ -2160,7 +2244,7 @@ mod tests {
         );
         assert_eq!(client.get_epoch(&talos_id, &epoch_id), Some(record_before));
         assert!(!client.has_claimed(&epoch_id, &creator));
-        assert_eq!(env.events().all().len(), event_count);
+        assert_eq!(env.events().all().events().len(), event_count);
     }
 
     #[test]
