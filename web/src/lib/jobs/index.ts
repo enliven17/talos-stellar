@@ -12,7 +12,11 @@ export { CancellationConflictError, enqueue, getJob, listJobs, release, requestC
 export { registerHandler } from "./registry";
 export { runOnce } from "./runner";
 export { jobsConfig, JOBS_ENABLED } from "./config";
+export { boundError, boundResult, truncateError, truncateResult } from "./metrics";
 export type {
+  BoundedResultDiagnostic,
+  BoundErrorOutcome,
+  BoundResultOutcome,
   EnqueueOptions,
   JobContext,
   JobHandler,
