@@ -477,6 +477,25 @@ impl TalosNameService {
         crate::timelock::get_timelock_proposal(&e, proposal_id)
     }
 
+    /// Expire a scheduled transfer that has matured past its grace window.
+    ///
+    /// Emits and logs the expiry reference (`nm_exp`). Requires the admin to sign.
+    pub fn expire_transfer(e: Env, proposal_id: u64) {
+        crate::timelock::expire_transfer(&e, proposal_id);
+    }
+
+    /// Number of name-transfer history records currently retained. Bounded
+    /// by `MAX_TRANSFER_HISTORY`; never grows unbounded.
+    pub fn transfer_history_len(e: Env) -> u32 {
+        crate::timelock::transfer_history_len(&e)
+    }
+
+    /// Fetch a single retained name-transfer history record, oldest first.
+    /// Returns `None` when `index >= transfer_history_len()`.
+    pub fn transfer_record_at(e: Env, index: u32) -> Option<crate::types::TransferRecord> {
+        crate::timelock::transfer_record_at(&e, index)
+    }
+
     // ── Emergency Pause Controls ──────────────────────────────────────
 
     /// Pause a single write-path domain, blocking it while leaving all

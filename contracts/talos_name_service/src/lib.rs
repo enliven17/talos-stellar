@@ -15,6 +15,9 @@ mod upgrade_simulation_tests;
 mod name_validation_proptests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod name_transfer_history_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 extern crate std;
 
 // Module declarations
@@ -37,6 +40,7 @@ pub use types::{
     NameTransfer, NamesPage, MAX_REVERSE_PAGE_SIZE, MAX_REVERSE_SCAN_WINDOW,
     MAX_TOUCH_ALL_KEYS, NAME_TRANSFER_WINDOW_SECS,
 };
+pub use types::{TransferRecord, MAX_TRANSFER_HISTORY};
 pub use interface::{INTERFACE_ID, INTERFACE_NAMESPACE, CONTRACT_VERSION};
 pub use interface::{EXPECTED_REGISTRY_INTERFACE_ID, features_list, DEPRECATED_DIRECT_ADMIN};
 pub use interface::{version_supports, check_registry_compatible};
