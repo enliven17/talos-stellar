@@ -190,7 +190,7 @@ describe("executeRepairPlan", () => {
         }),
         applyRepair: vi.fn(async (record) => {
           repairedIds.push(record.id);
-          return { ok: true, repaired: true, detail: "Job status -> payment_failed" };
+          return { ok: true as const, repaired: true, detail: "Job status -> payment_failed" };
         }),
         now: () => NOW,
       },

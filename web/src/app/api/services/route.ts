@@ -34,8 +34,10 @@ type ServiceRow = {
   createdAt: Date;
 };
 
-type ServiceResult = Omit<ServiceRow, "price" | "createdAt" | "id"> & {
+type ServiceResult = Omit<ServiceRow, "price" | "createdAt" | "id" | "talosStatus"> & {
   price: number;
+  availability: "available" | "draining";
+  acceptsNewWork: boolean;
 };
 
 export function encodeServiceCursor(cursor: ServiceCursor): string {
