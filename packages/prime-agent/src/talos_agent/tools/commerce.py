@@ -392,6 +392,8 @@ async def purchase_service(
                     "reconcile before retrying."
                 ),
             }
+        # A definite failure did not pay: give the reserved budget back.
+        await _release_budget_units(amount_units)
         raise
 
     if not submit_result:
