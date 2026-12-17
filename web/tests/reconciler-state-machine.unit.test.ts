@@ -56,6 +56,10 @@ import {
   isTerminal,
   normalizeNetworkPassphrase,
   isMatchingNetwork,
+  isAuthorizationFailure,
+  isThrottlingFailure,
+  isProviderFailure,
+  getFailureCategory,
 } from "../src/lib/reconciler/state-machine";
 import type { TxRecord, ReconcilerConfig, HorizonPollResult } from "../src/lib/reconciler/types";
 

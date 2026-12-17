@@ -130,7 +130,7 @@ export type HorizonPollResult =
   | { outcome: "confirmed"; ledger: number; successful: true; networkPassphrase?: string }
   | { outcome: "failed";    ledger: number; successful: false; detail?: string; networkPassphrase?: string }
   | { outcome: "not_found"; networkPassphrase?: string }
-  | { outcome: "error";     message: string; retryable: boolean; networkPassphrase?: string };
+  | { outcome: "error";     message: string; retryable: boolean; networkPassphrase?: string; reasonCode?: HorizonProviderFailureReasonCode };
 
 // ─── State Transition ─────────────────────────────────────────────────────────
 
