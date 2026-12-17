@@ -381,6 +381,11 @@ async def test_polling_wait_does_not_hold_task_slot(monkeypatch):
         def delay_until_next_attempt(self):
             return 3600
 
+        terminal = False
+
+        def cancel(self):
+            pass
+
     monkeypatch.setattr(scheduler_tasks, "DurableBackoff", NoWaitBackoff)
     shutdown = asyncio.Event()
     slots = asyncio.BoundedSemaphore(1)

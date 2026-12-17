@@ -332,6 +332,10 @@ async def polling_task(
         except asyncio.TimeoutError:
             pass
 
+    # Cancel retry timer on draining to avoid resurrecting work after retirement.
+    if shutdown_event.is_set() and not backoff.terminal:
+        backoff.cancel()
+
 
 async def heartbeat_task(
     *,
@@ -374,6 +378,10 @@ async def heartbeat_task(
             break
         except asyncio.TimeoutError:
             pass
+
+    # Cancel retry timer on draining to avoid resurrecting work after retirement.
+    if shutdown_event.is_set() and not backoff.terminal:
+        backoff.cancel()
 
 
 async def job_heartbeat_task(
@@ -434,6 +442,10 @@ async def job_heartbeat_task(
         except asyncio.TimeoutError:
             pass
 
+    # Cancel retry timer on draining to avoid resurrecting work after retirement.
+    if shutdown_event.is_set() and not backoff.terminal:
+        backoff.cancel()
+
 
 async def activity_flush_task(
     *,
@@ -489,6 +501,10 @@ async def activity_flush_task(
             break
         except asyncio.TimeoutError:
             pass
+
+    # Cancel retry timer on draining to avoid resurrecting work after retirement.
+    if shutdown_event.is_set() and not backoff.terminal:
+        backoff.cancel()
 
 
 async def learning_cycle_task(
@@ -869,6 +885,10 @@ async def job_effect_dispatch_task(
             break
         except asyncio.TimeoutError:
             pass
+
+    # Cancel retry timer on draining to avoid resurrecting work after retirement.
+    if shutdown_event.is_set() and not backoff.terminal:
+        backoff.cancel()
 
 
 async def telegram_queue_task(
