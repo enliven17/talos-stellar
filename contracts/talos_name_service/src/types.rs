@@ -123,6 +123,34 @@ pub struct TransferRecord {
     pub recorded_at: u64,
 }
 
+/// A read-only view of a name reservation's owner and ledger expiry.
+///
+/// `status` is `active` while the underlying persistent record is within its
+/// TTL window, `expired` once the ledger has advanced past the computed
+/// expiry, and the whole record is `None` (i.e. the query returns `None`)
+/// when the name was never registered — so callers can distinguish expired,
+/// active and nonexistent reservations. `owner` mirrors the Talos creator
+/// (`creator_of` on the configured registry); it is `None` only if the
+/// registry reports no creator for the bound `talos_id`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NameReservation {
+    pub name: String,
+    pub talos_id: u32,
+    pub owner: Option<Address>,
+    pub status: Symbol,
+    pub expiry_ledger: u32,
+}
+
+/// Ledger span a name reservation stays active after it was last touched.
+/// Mirrors `ttl_manager::RENEWAL_THRESHOLD` (the ledger age at which a name
+/// record is due for renewal): past this span the reservation is lapsed
+/// (`status == "expired"`) even though the underlying persistent entry may
+/// still be live up to Soroban's max TTL. Deriving `expiry_ledger =
+/// last_touched + this` from existing state keeps the query read-only — it
+/// never mutates storage.
+pub const NAME_RESERVATION_LEDGERS: u32 = 2_000_000;
+
 /// Maximum number of name-transfer history records retained on-chain.
 /// Older records are dropped (FIFO) so the history stays bounded; the
 /// `sch_mig`-style bounded event stream still emits one event per transfer.

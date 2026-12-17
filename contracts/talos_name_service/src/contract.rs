@@ -7,7 +7,7 @@ use crate::events::{
 use crate::interface::{CONTRACT_VERSION, features_list, version_supports, INTERFACE_ID};
 use crate::pause::{PAUSE_NAME_CONFIG, PAUSE_NAME_REGISTRATION};
 use crate::types::{
-    DataKey, NameTransfer, NamesPage, MAX_REVERSE_PAGE_SIZE, MAX_REVERSE_SCAN_WINDOW,
+    DataKey, NameReservation, NameTransfer, NamesPage, NAME_RESERVATION_LEDGERS, MAX_REVERSE_PAGE_SIZE, MAX_REVERSE_SCAN_WINDOW,
     MAX_TOUCH_ALL_KEYS, NAME_TRANSFER_WINDOW_SECS, EVENT_SCHEMA_VERSION,
 };
 use crate::validation::{canonicalize_name, try_canonicalize_name, validate_name};
@@ -812,6 +812,66 @@ impl TalosNameService {
             .persistent()
             .get::<_, String>(&DataKey::TalosName(talos_id))
             .is_some()
+    }
+
+    /// Read-only reservation expiry query for a name.
+    ///
+    /// Returns the reservation owner and the ledger at which the reservation
+    /// lapses, **without mutating storage**.
+    ///
+    /// - `None` — the name was never registered (a *nonexistent* reservation).
+    /// - `Some { status: active }` — the record exists and the current ledger
+    ///   has not advanced past `expiry_ledger`.
+    /// - `Some { status: expired }` — the record exists but the current ledger
+    ///   has advanced past `expiry_ledger` (the reservation has lapsed and is
+    ///   due for renewal).
+    ///
+    /// `expiry_ledger` is derived as `last_touched + NAME_RESERVATION_LEDGERS`
+    /// (the renewal window, mirroring `ttl_manager::RENEWAL_THRESHOLD`), and
+    /// `owner` mirrors the Talos creator via a read-only `creator_of` call
+    /// against the configured registry pointer. Requires no authorization.
+    pub fn name_reservation(e: Env, name: String) -> Option<NameReservation> {
+        // Nonexistent: no forward record → None.
+        let talos_id: u32 = e
+            .storage()
+            .persistent()
+            .get(&DataKey::NameRecord(name.clone()))?;
+
+        let current_ledger = e.ledger().sequence();
+        let last_touched: u32 = e
+            .storage()
+            .persistent()
+            .get(&DataKey::LastTouched(talos_id))
+            .unwrap_or(0);
+        let expiry_ledger = last_touched.saturating_add(NAME_RESERVATION_LEDGERS);
+
+        let status = if current_ledger > expiry_ledger {
+            Symbol::new(&e, "expired")
+        } else {
+            Symbol::new(&e, "active")
+        };
+
+        // Owner mirrors the Talos creator (read-only cross-contract).
+        let owner: Option<Address> = match e
+            .storage()
+            .persistent()
+            .get::<_, Address>(&DataKey::RegistryContract)
+        {
+            Some(registry) => e.invoke_contract(
+                &registry,
+                &Symbol::new(&e, "creator_of"),
+                soroban_sdk::vec![&e, talos_id.into_val(&e)],
+            ),
+            None => None,
+        };
+
+        Some(NameReservation {
+            name,
+            talos_id,
+            owner,
+            status,
+            expiry_ledger,
+        })
     }
 
     // ── Storage TTL Management ───────────────────────────────────
