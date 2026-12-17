@@ -1075,6 +1075,10 @@ disables the deadline for that call.
      the compatibility `error` and `delayMs` fields are redacted, and no Authorization
      headers, request/response bodies, payment payloads, or cause values are exposed.
 
+Both retry policies stop when the request is aborted. Required-capability
+mismatches and keyed-write payload conflicts are deterministic failures: they
+are surfaced immediately and are not retried.
+
 ```typescript
 import {
   TalosClient,

@@ -16,6 +16,7 @@ import {
   TalosTransportError,
   TalosTimeoutError,
   TalosDeadlineExceededError,
+  IdempotencyConflictError,
   errorFromResponse,
   classifyTransportError,
   sanitizeBody,
@@ -1315,6 +1316,30 @@ describe("Typed SDK Error Hierarchy", () => {
   });
 
   describe("Conflict (409)", () => {
+    it("surfaces keyed payload conflicts through the public client without retrying", async () => {
+      vi.mocked(fetch).mockResolvedValue({
+        ok: false,
+        status: 409,
+        headers: new Headers(),
+        text: async () => JSON.stringify({ error: "Idempotency key was reused with a different payload" }),
+      } as Response);
+      const c = new TalosClient({
+        baseUrl: "http://localhost:3000",
+        retryPolicy: { maxAttempts: 3, baseDelayMs: 0, maxDelayMs: 0, jitter: false },
+      });
+
+      const err = await c
+        .reportActivity(
+          "talos-1",
+          { type: "post", content: "hello", channel: "test" },
+          { idempotencyKey: "key-1" },
+        )
+        .catch((error: unknown) => error);
+
+      expect(err).toBeInstanceOf(IdempotencyConflictError);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
     it("preserves detail", async () => {
       vi.mocked(fetch).mockResolvedValue({
         ok: false,
