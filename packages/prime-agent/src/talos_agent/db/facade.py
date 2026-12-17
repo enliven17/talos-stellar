@@ -37,7 +37,8 @@ class LocalDB:
     not need to be updated.
     """
 
-    def __init__(self, path: Path = DB_PATH, *, timeout_ms: int = 5000):
+    def __init__(self, path: Path | str = DB_PATH, *, timeout_ms: int = 5000):
+        path = Path(path)
         self._path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(path))

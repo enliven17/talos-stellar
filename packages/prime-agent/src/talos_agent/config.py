@@ -25,8 +25,8 @@ _CONFIG_SECRET_VALUE = re.compile(r"(?i)(input_value\s*=\s*)(['\"])(.*?)(\2)")
 def safe_config_error(error: BaseException) -> str:
     """Return a useful configuration error without exposing secret values."""
     text = str(error)
-    if _CONFIG_SECRET_FIELDS.search(text):
-        text = _CONFIG_SECRET_VALUE.sub(r"\1'[REDACTED]'", text)
+    # Redact every rejected input value, not only secret-looking fields (#873 test).
+    text = _CONFIG_SECRET_VALUE.sub(r"\1'[REDACTED]'", text)
     return text or "configuration could not be loaded"
 
 
@@ -388,6 +388,24 @@ class Settings(BaseSettings):
         validation_alias="TALOS_TOOL_TIMEOUT_SECONDS",
         description="Maximum seconds for a single external tool call before it is cancelled.",
     )
+
+    # Publishing tool timeout (Issue #873)
+    # Default 90 preserves the previous hard-coded _TIMEOUT in publishing.py.
+    # Browser-based X posting can need longer; API adapters (Telegram/Discord)
+    # should fail faster. Validated via http.validate_tool_timeout at load time.
+    publish_timeout_seconds: float = Field(
+        default=90,
+        ge=1,
+        le=300,
+        validation_alias="TALOS_PUBLISH_TIMEOUT",
+        description="Maximum seconds for a publishing tool action before it is cancelled.",
+    )
+
+    @field_validator("publish_timeout_seconds")
+    @classmethod
+    def validate_publish_timeout(cls, value: float) -> float:
+        """Validate via http.validate_tool_timeout so bounds stay consistent."""
+        return validate_tool_timeout(value)
 
     # Content history and research note bounds (Issue #974)
     content_history_max_limit: int = Field(

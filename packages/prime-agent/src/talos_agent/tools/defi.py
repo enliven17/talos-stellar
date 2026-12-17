@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from talos_agent.payments.stellar_kit import format_stellar_amount, to_stellar_amount
 from talos_agent.tools import context as _context
 from talos_agent.tools.registry import tool
 
@@ -85,13 +86,6 @@ async def request_defi_loan(
         repayment_address=repayment_address,
     )
     
-    # Record as spending for budget tracking
-    _deps().db.record_spending(
-        amount=amount,
-        category="defi_loan",
-        description=f"Loan from {platform}: {purpose}",
-    )
-    
     return {
         "status": "requested",
         "loan_id": loan_id,
@@ -139,7 +133,8 @@ async def repay_loan(loan_id: int, amount: float | str | None = None) -> dict:
     if loan["status"] != "active":
         return {"error": f"Loan {loan_id} is not active (status: {loan['status']})"}
     
-    outstanding_dec = to_stellar_amount(loan["outstanding_amount"])
+    # The DB stores floats; quantize so 0.3 - 0.1 compares as 0.2, not 0.19999…
+    outstanding_dec = to_stellar_amount(format_stellar_amount(loan["outstanding_amount"]))
 
     # If amount not specified, repay full outstanding
     if amount is None:
@@ -152,10 +147,11 @@ async def repay_loan(loan_id: int, amount: float | str | None = None) -> dict:
     
     formatted_amount = format_stellar_amount(amount_dec)
     amount_float = float(formatted_amount)
+    formatted_remaining = format_stellar_amount(outstanding_dec - amount_dec)
 
     # Check approval threshold for repayment
-    threshold = float(_deps().settings.approval_threshold)
-    if amount > threshold:
+    threshold = to_stellar_amount(_deps().settings.approval_threshold)
+    if amount_dec > threshold:
         result = await _deps().api.create_approval(
             _deps().settings.talos_id,
             type_="transaction",
@@ -171,7 +167,13 @@ async def repay_loan(loan_id: int, amount: float | str | None = None) -> dict:
         }
     
     # Process repayment
-    _deps().db.record_repayment(loan_id, amount)
+    _deps().db.record_repayment(loan_id, amount_float)
+    # Borrowing is not spending; repaying is (#1039).
+    _deps().db.record_spending(
+        amount=amount_float,
+        category="defi_repayment",
+        description=f"Repayment for loan {loan_id} ({loan['platform']})",
+    )
     
     return {
         "status": "repayment_recorded",

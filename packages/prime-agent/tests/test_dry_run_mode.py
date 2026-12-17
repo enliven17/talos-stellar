@@ -11,7 +11,7 @@ Verifies that:
 from __future__ import annotations
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 from talos_agent.dry_run import (
     DryRunConflictError,
@@ -367,7 +367,7 @@ class TestDryRunCycleSimulation:
         assert post_result.status == "dry_run"
 
         transfer_result = await proxy_api.request_transfer(
-            to_account="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            to_account="GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             amount=5,
         )
         assert transfer_result["status"] == "dry_run"

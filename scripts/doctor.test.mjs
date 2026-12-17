@@ -16,7 +16,7 @@ const healthyTools = {
   "uv --version": "uv 0.5.11",
   "rustc --version": "rustc 1.82.0 (f6e511eec 2024-10-15)",
   "cargo --version": "cargo 1.82.0 (8f40fc59f 2024-08-21)",
-  "rustup target list --installed": "wasm32-unknown-unknown\nx86_64-apple-darwin",
+  "rustup target list --installed": "wasm32v1-none\nx86_64-apple-darwin",
   "docker --version": "Docker version 27.3.1, build ce12230",
   "stellar --version": "stellar 22.0.0",
 };
@@ -46,7 +46,7 @@ test("fails for missing and outdated required tools with actionable guidance", (
   assert.match(formatReport(report), /Node\.js 18\.19\.0 is too old/);
   assert.match(formatReport(report), /pnpm 8\.15\.0 is too old/);
   assert.match(formatReport(report), /Python 3\.10\.14 is too old/);
-  assert.match(formatReport(report), /rustup target add wasm32-unknown-unknown/);
+  assert.match(formatReport(report), /rustup target add wasm32v1-none/);
   assert.match(formatReport(report), /uv not found/);
 });
 
@@ -58,7 +58,7 @@ test("uses Windows Python launcher and command alternatives", () => {
       "uv --version": "uv 0.5.0",
       "rustc --version": "rustc 1.82.0",
       "cargo --version": "cargo 1.82.0",
-      "rustup target list --installed": "wasm32-unknown-unknown",
+      "rustup target list --installed": "wasm32v1-none",
       "docker --version": "Docker version 25.0.0",
       "stellar --version": "stellar 22.0.0",
     }),
@@ -76,7 +76,7 @@ test("treats Stellar CLI as optional and uv as a required contributor tool", () 
       "python3 --version": "Python 3.11.1",
       "rustc --version": "rustc 1.82.0",
       "cargo --version": "cargo 1.82.0",
-      "rustup target list --installed": "wasm32-unknown-unknown",
+      "rustup target list --installed": "wasm32v1-none",
       "docker --version": "Docker version 27.0.0",
     }),
     nodeVersion: "v20.1.0",

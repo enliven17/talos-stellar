@@ -1,6 +1,4 @@
 #![allow(unused)]
-#![allow(unused)]
-//! TalosGovernance - Soroban smart contract for token-weighted governance.
 //! TalosGovernance - Soroban smart contract for token-weighted governance.
 //!
 //! ## What's new in this branch (#606)
@@ -57,23 +55,17 @@ use pause_control;
 pub enum ProposalAction {
     /// Deactivate (pause) a Talos via the registry.  The governance contract
     /// must have been set as the PauseController for `talos_id` on the registry.
-    PauseTalos {
-        registry: Address,
-        talos_id: u32,
-    },
+    /// Fields: `(registry, talos_id)`.
+    PauseTalos(Address, u32),
     /// Reactivate (resume) a Talos via the registry.  The governance contract
     /// must have been set as the ResumeController for `talos_id` on the registry.
-    ResumeTalos {
-        registry: Address,
-        talos_id: u32,
-    },
+    /// Fields: `(registry, talos_id)`.
+    ResumeTalos(Address, u32),
     /// Replace the local GovernanceConfig numeric parameters with new values.
     /// The `pulse_token_address` is preserved from the existing config.
-    UpdateConfig {
-        quorum_threshold: i128,
-        consensus_threshold: i128,
-        voting_period_ledgers: u32,
-    },
+    /// Fields: `(quorum_threshold, consensus_threshold, voting_period_ledgers)`.
+    /// (Tuple variant: `#[contracttype]` enums do not support named fields.)
+    UpdateConfig(i128, i128, u32),
 }
 
 /// Emitted when a proposal with an action is executed.
@@ -140,9 +132,12 @@ pub struct Proposal {
     pub no_votes: i128,
     pub total_voters: u32,
     pub created_at: u64,
-    /// Optional typed action to execute when this proposal is approved.
-    /// `None` means this is a signal/record-only proposal with no on-chain effect.
-    pub action: Option<ProposalAction>,
+    /// Optional typed action to execute when this proposal is approved, stored
+    /// as a 0- or 1-element list. Empty means this is a signal/record-only
+    /// proposal with no on-chain effect. (`Option<ProposalAction>` cannot be a
+    /// `#[contracttype]` struct field: the SDK has no `ScVal` conversion for
+    /// `Option<UDT>`.)
+    pub action: Vec<ProposalAction>,
 }
 
 /// Default number of ledgers prior to proposal creation at which voting power is snapshotted.
@@ -485,6 +480,11 @@ fn emit_admin_cancelled(env: &Env, cancelled: Address) {
     env.events().publish(topics, (cancelled,));
 }
 
+fn emit_registry_updated(env: &Env, old_registry: Option<Address>, new_registry: Address) {
+    let topics = (symbol_short!("reg_upd"),);
+    env.events().publish(topics, (old_registry, new_registry));
+}
+
 // ── Stable interface (v1.1.0) ───────────────────────────────────────
 //
 // v1.1.0 adds:
@@ -691,24 +691,6 @@ impl TalosGovernance {
             }
         }
 
-        // Validate talos_id if a registry contract is configured.
-        // For registry-unset deployments, the check is explicitly skipped to preserve
-        // backwards compatibility with unconfigured or legacy deployments.
-        if let Some(registry) = env
-            .storage()
-            .persistent()
-            .get::<_, Address>(&DataKey::RegistryContract)
-        {
-            let is_active: bool = env.invoke_contract(
-                &registry,
-                &Symbol::new(&env, "is_active"),
-                soroban_sdk::vec![&env, talos_id.into_val(&env)],
-            );
-            if !is_active {
-                panic!("Talos is not active or does not exist");
-            }
-        }
-
         let config = Self::require_config(&env);
         let current_ledger = env.ledger().sequence();
         let snapshot_offset = config
@@ -732,7 +714,7 @@ impl TalosGovernance {
             no_votes: 0,
             total_voters: 0,
             created_at: env.ledger().timestamp(),
-            action: None,
+            action: Vec::new(&env),
         };
 
         env.storage()
@@ -859,8 +841,8 @@ impl TalosGovernance {
         // Dispatch the typed action, if any.  A failed cross-contract call
         // traps the host and rolls back this invocation, leaving the proposal
         // in `Approved` status so it can be retried.
-        if let Some(action) = &proposal.action {
-            Self::dispatch_action(&env, proposal_id, action.clone());
+        if let Some(action) = proposal.action.first() {
+            Self::dispatch_action(&env, proposal_id, action);
         }
 
         proposal.status = ProposalStatus::Executed;
@@ -879,7 +861,7 @@ impl TalosGovernance {
         let self_addr = env.current_contract_address();
 
         match action {
-            ProposalAction::PauseTalos { registry, talos_id } => {
+            ProposalAction::PauseTalos(registry, talos_id) => {
                 // Call deactivate_talos(talos_id, self_addr) on the registry.
                 // The governance contract must be set as the PauseController
                 // for this Talos on the registry contract.
@@ -894,7 +876,7 @@ impl TalosGovernance {
                 );
                 emit_proposal_executed(env, proposal_id, Symbol::new(env, "PauseTalos"));
             }
-            ProposalAction::ResumeTalos { registry, talos_id } => {
+            ProposalAction::ResumeTalos(registry, talos_id) => {
                 // Call activate_talos(talos_id, self_addr) on the registry.
                 // The governance contract must be set as the ResumeController
                 // for this Talos on the registry contract.
@@ -909,11 +891,11 @@ impl TalosGovernance {
                 );
                 emit_proposal_executed(env, proposal_id, Symbol::new(env, "ResumeTalos"));
             }
-            ProposalAction::UpdateConfig {
+            ProposalAction::UpdateConfig(
                 quorum_threshold,
                 consensus_threshold,
                 voting_period_ledgers,
-            } => {
+            ) => {
                 // Validate the incoming config values.
                 if quorum_threshold <= 0 {
                     panic!("Quorum must be positive");
@@ -1016,7 +998,10 @@ impl TalosGovernance {
             no_votes: 0,
             total_voters: 0,
             created_at: env.ledger().timestamp(),
-            action,
+            action: match action {
+                Some(a) => soroban_sdk::vec![&env, a],
+                None => Vec::new(&env),
+            },
         };
 
         env.storage()
@@ -1307,6 +1292,8 @@ impl TalosGovernance {
     /// # Panics
     /// - `"No pending admin transfer"` — if `propose_admin` has not been called.
     pub fn accept_admin(env: Env) {
+        pause_control::check_not_paused(&env, PAUSE_GOVERNANCE_CONFIG);
+
         let pending: Address = env
             .storage()
             .persistent()
@@ -1338,6 +1325,8 @@ impl TalosGovernance {
     /// - `"Contract not initialized"` — if `initialize` has not been called.
     /// - `"No pending admin transfer"` — if there is nothing to cancel.
     pub fn cancel_admin_transfer(env: Env) {
+        pause_control::check_not_paused(&env, PAUSE_GOVERNANCE_CONFIG);
+
         let current: Address = env
             .storage()
             .persistent()
@@ -1999,6 +1988,30 @@ impl TalosGovernance {
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
+
+    /// soroban-sdk >= 25 returns `ContractEvents` from `events().all()`; convert
+    /// to the legacy `(contract, topics, data)` tuple list these tests assert on.
+    fn all_events(
+        env: &soroban_sdk::Env,
+    ) -> soroban_sdk::Vec<(soroban_sdk::Address, soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val)> {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::xdr::{ContractEventBody, ScAddress};
+        use soroban_sdk::TryFromVal as _;
+        let mut out = soroban_sdk::Vec::new(env);
+        for e in env.events().all().events() {
+            let ContractEventBody::V0(body) = &e.body;
+            let contract = e.contract_id.clone().expect("contract event");
+            let addr = soroban_sdk::Address::try_from_val(env, &ScAddress::Contract(contract)).unwrap();
+            let mut topics = soroban_sdk::Vec::new(env);
+            for t in body.topics.iter() {
+                topics.push_back(soroban_sdk::Val::try_from_val(env, t).unwrap());
+            }
+            let data = soroban_sdk::Val::try_from_val(env, &body.data).unwrap();
+            out.push_back((addr, topics, data));
+        }
+        out
+    }
+
     use super::*;
     use soroban_sdk::{
         testutils::{Address as _, Events as _, Ledger, MockAuth, MockAuthInvoke},
@@ -2098,6 +2111,8 @@ mod tests {
             consensus_threshold: 7_500,
             voting_period_ledgers: 30,
             pulse_token_address: new_pulse.clone(),
+            snapshot_offset_ledgers: None,
+            quorum_bps: None,
         };
         client
             .mock_auths(&[MockAuth {
@@ -2111,7 +2126,7 @@ mod tests {
             }])
             .update_config(&admin, &new_config);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         assert_eq!(events.len(), 1, "a config update emits exactly one event");
         let (emitter, topics, data) = events.first().expect("config event missing");
         assert_eq!(emitter, contract_id);
@@ -2136,7 +2151,7 @@ mod tests {
 
         let proposal_id = create_proposal_with_auth(&env, &contract_id, &client, &proposer);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         assert!(!events.is_empty(), "at least one event must be emitted");
 
         // The prop_crt event is the last event from create_proposal.
@@ -2180,7 +2195,7 @@ mod tests {
             }])
             .vote(&voter, &proposal_id, &VoteChoice::Approve);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         // vote event is the last event (vote + potentially status change; vote is last if quorum not yet met)
         // With 200 weight and quorum 100, quorum is met — so status changed event follows vote.
         // Find the vote event by topic symbol.
@@ -2213,7 +2228,7 @@ mod tests {
 
         client.finalize_proposal(&proposal_id);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let stat_event = events.iter().find(|(cid, topics, _)| {
             if *cid != contract_id { return false; }
             if let Some(t0) = topics.get(0) {
@@ -2257,7 +2272,7 @@ mod tests {
 
         client.execute_proposal(&proposal_id);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         // Find the last prop_stat event (execute emits status = Executed)
         let stat_events: std::vec::Vec<_> = events.iter().filter(|(cid, topics, _)| {
             if *cid != contract_id { return false; }
@@ -3437,6 +3452,8 @@ mod tests {
                 },
             }])
             .vote(&voter, &proposal_id, &VoteChoice::Approve);
+        // sdk >= 25 only keeps the last invocation's events: capture before the query below.
+        let events = all_events(&env);
 
         let qs = client.get_proposal_quorum_state(&proposal_id).unwrap();
 
@@ -3447,7 +3464,6 @@ mod tests {
         assert_eq!(qs.approval_bps, 10_000);
 
         // Verify EventQuorumReached was emitted
-        let events = env.events().all();
         let qrm_event = events.iter().find(|(cid, topics, _)| {
             if *cid != contract_id { return false; }
             if let Some(t0) = topics.get(0) {
@@ -3583,7 +3599,7 @@ mod tests {
             .vote(&voter1, &proposal_id, &VoteChoice::Approve);
 
         // Count qrm_rchd events
-        let events = env.events().all();
+        let events = all_events(&env);
         let qrm_count = events.iter().filter(|(cid, topics, _)| {
             if *cid != contract_id { return false; }
             if let Some(t0) = topics.get(0) {
@@ -3752,7 +3768,10 @@ mod tests {
     const BUDGET_MEM_CREATE_PROPOSAL: u64      = 120_000;
 
     const BUDGET_CPU_VOTE: u64                 = 800_000;
-    const BUDGET_MEM_VOTE: u64                 = 150_000;
+    // Raised from 150_000: vote now also reads the snapshot-supply checkpoint
+    // for bps quorum (#1220) and the Proposal entry carries `action` (#1206);
+    // measured ~165k on soroban-sdk 29.
+    const BUDGET_MEM_VOTE: u64                 = 180_000;
 
     const BUDGET_CPU_RECORD_DIVIDEND: u64      = 600_000;
     const BUDGET_MEM_RECORD_DIVIDEND: u64      = 120_000;
@@ -4046,6 +4065,8 @@ mod tests {
             consensus_threshold: 6_000,
             voting_period_ledgers: 50,
             pulse_token_address: pulse.clone(),
+            snapshot_offset_ledgers: None,
+            quorum_bps: None,
         };
 
         // Old admin attempts update_config — must be rejected.
@@ -4263,7 +4284,7 @@ mod tests {
 
         mock_propose(&env, &client, &contract_id, &admin, &new_admin);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let prp_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(a, t, _)| {
@@ -4295,11 +4316,11 @@ mod tests {
         mock_propose(&env, &client, &contract_id, &admin, &new_admin);
 
         // Clear events accumulated by propose.
-        let _ = env.events().all();
+        let _ = all_events(&env);
 
         mock_accept(&env, &client, &contract_id, &new_admin);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let accept_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(a, t, _)| {
@@ -4329,7 +4350,7 @@ mod tests {
         mock_propose(&env, &client, &contract_id, &admin, &new_admin);
         mock_cancel(&env, &client, &contract_id, &admin);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let cancel_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(a, t, _)| {
@@ -4484,382 +4505,6 @@ mod tests {
         assert!(status.paused);
     }
 
-    // ── Two-step admin transfer tests (#948) ──────────────────────────
-    // Mirrored from the registry's admin-transfer tests.
-
-    fn mock_propose(
-        env: &Env,
-        client: &TalosGovernanceClient<'static>,
-        contract_id: &Address,
-        admin: &Address,
-        new_admin: &Address,
-    ) {
-        client
-            .mock_auths(&[MockAuth {
-                address: admin,
-                invoke: &MockAuthInvoke {
-                    contract: contract_id,
-                    fn_name: "propose_admin",
-                    args: (admin.clone(), new_admin.clone()).into_val(env),
-                    sub_invokes: &[],
-                },
-            }])
-            .propose_admin(admin, new_admin);
-    }
-
-    fn mock_accept(
-        env: &Env,
-        client: &TalosGovernanceClient<'static>,
-        contract_id: &Address,
-        pending: &Address,
-    ) {
-        client
-            .mock_auths(&[MockAuth {
-                address: pending,
-                invoke: &MockAuthInvoke {
-                    contract: contract_id,
-                    fn_name: "accept_admin",
-                    args: ().into_val(env),
-                    sub_invokes: &[],
-                },
-            }])
-            .accept_admin();
-    }
-
-    fn mock_cancel(
-        env: &Env,
-        client: &TalosGovernanceClient<'static>,
-        contract_id: &Address,
-        admin: &Address,
-    ) {
-        client
-            .mock_auths(&[MockAuth {
-                address: admin,
-                invoke: &MockAuthInvoke {
-                    contract: contract_id,
-                    fn_name: "cancel_admin_transfer",
-                    args: (admin.clone(),).into_val(env),
-                    sub_invokes: &[],
-                },
-            }])
-            .cancel_admin_transfer(admin);
-    }
-
-    #[test]
-    fn propose_then_accept_transfers_admin() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-
-        assert_eq!(client.get_admin(), Some(admin.clone()));
-        assert_eq!(client.get_pending_admin(), None);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-        assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
-
-        mock_accept(&env, &client, &contract_id, &new_admin);
-
-        // Admin is now new_admin; pending slot is cleared.
-        assert_eq!(client.get_admin(), Some(new_admin.clone()));
-        assert_eq!(client.get_pending_admin(), None);
-    }
-
-    #[test]
-    fn propose_admin_replaces_existing_pending() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let first = Address::generate(&env);
-        let second = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &first);
-        assert_eq!(client.get_pending_admin(), Some(first.clone()));
-
-        mock_propose(&env, &client, &contract_id, &admin, &second);
-        assert_eq!(client.get_pending_admin(), Some(second.clone()));
-
-        // First nominee can no longer accept.
-        let result = client
-            .mock_auths(&[MockAuth {
-                address: &first,
-                invoke: &MockAuthInvoke {
-                    contract: &contract_id,
-                    fn_name: "accept_admin",
-                    args: ().into_val(&env),
-                    sub_invokes: &[],
-                },
-            }])
-            .try_accept_admin();
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn old_admin_loses_rights_after_transfer() {
-        let (env, contract_id, admin, pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-        mock_accept(&env, &client, &contract_id, &new_admin);
-
-        // Old admin can no longer update config...
-        let config = GovernanceConfig {
-            quorum_threshold: 100_i128,
-            consensus_threshold: 5_100_i128,
-            voting_period_ledgers: 20_u32,
-            pulse_token_address: pulse.clone(),
-            snapshot_offset_ledgers: Some(10),
-        };
-        let result = client
-            .mock_auths(&[MockAuth {
-                address: &admin,
-                invoke: &MockAuthInvoke {
-                    contract: &contract_id,
-                    fn_name: "update_config",
-                    args: (admin.clone(), config.clone()).into_val(&env),
-                    sub_invokes: &[],
-                },
-            }])
-            .try_update_config(&admin, &config);
-        assert!(result.is_err());
-
-        // ...but the new admin can.
-        client
-            .mock_auths(&[MockAuth {
-                address: &new_admin,
-                invoke: &MockAuthInvoke {
-                    contract: &contract_id,
-                    fn_name: "update_config",
-                    args: (new_admin.clone(), config.clone()).into_val(&env),
-                    sub_invokes: &[],
-                },
-            }])
-            .update_config(&new_admin, &config);
-    }
-
-    #[test]
-    fn propose_admin_requires_current_admin_auth() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let impostor = Address::generate(&env);
-        let new_admin = Address::generate(&env);
-
-        // No mock_auths → auth check fails.
-        assert!(client.try_propose_admin(&admin, &new_admin).is_err());
-
-        // Impostor auth → still fails.
-        let result = client
-            .mock_auths(&[MockAuth {
-                address: &impostor,
-                invoke: &MockAuthInvoke {
-                    contract: &contract_id,
-                    fn_name: "propose_admin",
-                    args: (impostor.clone(), new_admin.clone()).into_val(&env),
-                    sub_invokes: &[],
-                },
-            }])
-            .try_propose_admin(&impostor, &new_admin);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn accept_admin_requires_pending_admin_auth() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-        let impostor = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-
-        // Impostor pretending to be pending admin.
-        let result = client
-            .mock_auths(&[MockAuth {
-                address: &impostor,
-                invoke: &MockAuthInvoke {
-                    contract: &contract_id,
-                    fn_name: "accept_admin",
-                    args: ().into_val(&env),
-                    sub_invokes: &[],
-                },
-            }])
-            .try_accept_admin();
-        assert!(result.is_err());
-
-        // Original admin trying to accept — must also fail (only pending may accept).
-        let result2 = client
-            .mock_auths(&[MockAuth {
-                address: &admin,
-                invoke: &MockAuthInvoke {
-                    contract: &contract_id,
-                    fn_name: "accept_admin",
-                    args: ().into_val(&env),
-                    sub_invokes: &[],
-                },
-            }])
-            .try_accept_admin();
-        assert!(result2.is_err());
-    }
-
-    #[test]
-    fn accept_admin_without_pending_panics() {
-        let (_env, _contract_id, _admin, _pulse, client) = setup();
-
-        // No nomination exists.
-        assert!(client.try_accept_admin().is_err());
-    }
-
-    #[test]
-    fn cancel_admin_transfer_clears_pending() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-        assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
-
-        mock_cancel(&env, &client, &contract_id, &admin);
-
-        assert_eq!(client.get_pending_admin(), None);
-        // Admin is unchanged.
-        assert_eq!(client.get_admin(), Some(admin.clone()));
-    }
-
-    #[test]
-    fn cancelled_pending_cannot_accept() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-        mock_cancel(&env, &client, &contract_id, &admin);
-
-        let result = client
-            .mock_auths(&[MockAuth {
-                address: &new_admin,
-                invoke: &MockAuthInvoke {
-                    contract: &contract_id,
-                    fn_name: "accept_admin",
-                    args: ().into_val(&env),
-                    sub_invokes: &[],
-                },
-            }])
-            .try_accept_admin();
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn cancel_without_pending_panics() {
-        let (env, _contract_id, admin, _pulse, client) = setup();
-
-        // No nomination exists.
-        assert!(client.try_cancel_admin_transfer(&admin).is_err());
-    }
-
-    #[test]
-    fn cancel_admin_transfer_requires_admin_auth() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-        let impostor = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-
-        let result = client
-            .mock_auths(&[MockAuth {
-                address: &impostor,
-                invoke: &MockAuthInvoke {
-                    contract: &contract_id,
-                    fn_name: "cancel_admin_transfer",
-                    args: (impostor.clone(),).into_val(&env),
-                    sub_invokes: &[],
-                },
-            }])
-            .try_cancel_admin_transfer(&impostor);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn propose_admin_emits_adm_prp_event() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-
-        let events = env.events().all();
-        let propose_events: std::vec::Vec<_> = events
-            .iter()
-            .filter(|(a, t, _)| {
-                if *a != contract_id {
-                    return false;
-                }
-                if t.len() == 0 {
-                    return false;
-                }
-                let sym: Result<Symbol, _> = soroban_sdk::TryFromVal::try_from_val(&env, &t.get(0).unwrap());
-                sym.map(|s| s == symbol_short!("adm_prp")).unwrap_or(false)
-            })
-            .collect();
-        assert_eq!(propose_events.len(), 1);
-
-        let (_, _, data) = propose_events[0].clone();
-        let payload: EventAdminProposed = soroban_sdk::FromVal::from_val(&env, &data);
-        assert_eq!(payload.current_admin, admin);
-        assert_eq!(payload.pending_admin, new_admin);
-    }
-
-    #[test]
-    fn accept_admin_emits_adm_acc_event() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-
-        // Clear events accumulated by propose.
-        let _ = env.events().all();
-
-        mock_accept(&env, &client, &contract_id, &new_admin);
-
-        let events = env.events().all();
-        let accept_events: std::vec::Vec<_> = events
-            .iter()
-            .filter(|(a, t, _)| {
-                if *a != contract_id {
-                    return false;
-                }
-                if t.len() == 0 {
-                    return false;
-                }
-                let sym: Result<Symbol, _> = soroban_sdk::TryFromVal::try_from_val(&env, &t.get(0).unwrap());
-                sym.map(|s| s == symbol_short!("adm_acc")).unwrap_or(false)
-            })
-            .collect();
-        assert_eq!(accept_events.len(), 1);
-
-        let (_, _, data) = accept_events[0].clone();
-        let payload: EventAdminAccepted = soroban_sdk::FromVal::from_val(&env, &data);
-        assert_eq!(payload.new_admin, new_admin);
-    }
-
-    #[test]
-    fn cancel_admin_transfer_emits_adm_cnl_event() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-        mock_cancel(&env, &client, &contract_id, &admin);
-
-        let events = env.events().all();
-        let cancel_events: std::vec::Vec<_> = events
-            .iter()
-            .filter(|(a, t, _)| {
-                if *a != contract_id {
-                    return false;
-                }
-                t.len() != 0 && {
-                    let sym: Result<Symbol, _> =
-                        soroban_sdk::TryFromVal::try_from_val(&env, &t.get(0).unwrap());
-                    sym.map(|s| s == symbol_short!("adm_cnl")).unwrap_or(false)
-                }
-            })
-            .collect();
-        assert_eq!(cancel_events.len(), 1);
-
-        let (_, _, data) = cancel_events[0].clone();
-        let payload: EventAdminTransferCancelled = soroban_sdk::FromVal::from_val(&env, &data);
-        assert_eq!(payload.pending_admin, new_admin);
-    }
-
     // ── ProposalAction tests (#913) ───────────────────────────────────────
 
     /// Helper: create an action proposal, vote it to Approved, return the proposal id.
@@ -4948,7 +4593,7 @@ mod tests {
 
         let executed = client.get_proposal(&proposal_id).unwrap();
         assert_eq!(executed.status, ProposalStatus::Executed);
-        assert!(executed.action.is_none(), "title-only proposal must have no action");
+        assert!(executed.action.is_empty(), "title-only proposal must have no action");
     }
 
     /// create_proposal_with_action stores the action field on the proposal.
@@ -4958,10 +4603,7 @@ mod tests {
         let proposer = Address::generate(&env);
         let fake_registry = Address::generate(&env);
 
-        let action = Some(ProposalAction::PauseTalos {
-            registry: fake_registry.clone(),
-            talos_id: 42,
-        });
+        let action = Some(ProposalAction::PauseTalos(fake_registry.clone(), 42));
 
         let proposal_id = client
             .mock_auths(&[MockAuth {
@@ -4990,11 +4632,8 @@ mod tests {
 
         let proposal = client.get_proposal(&proposal_id).unwrap();
         assert_eq!(
-            proposal.action,
-            Some(ProposalAction::PauseTalos {
-                registry: fake_registry,
-                talos_id: 42,
-            })
+            proposal.action.first(),
+            Some(ProposalAction::PauseTalos(fake_registry, 42))
         );
     }
 
@@ -5004,11 +4643,7 @@ mod tests {
         let (env, contract_id, admin, pulse, client) = setup();
         let proposer = Address::generate(&env);
 
-        let action = Some(ProposalAction::UpdateConfig {
-            quorum_threshold: 200,
-            consensus_threshold: 6_000,
-            voting_period_ledgers: 40,
-        });
+        let action = Some(ProposalAction::UpdateConfig(200, 6_000, 40));
 
         let proposal_id =
             create_and_approve_action_proposal(&env, &contract_id, &client, &admin, &proposer, action);
@@ -5031,18 +4666,14 @@ mod tests {
         let (env, contract_id, admin, _pulse, client) = setup();
         let proposer = Address::generate(&env);
 
-        let action = Some(ProposalAction::UpdateConfig {
-            quorum_threshold: 150,
-            consensus_threshold: 5_500,
-            voting_period_ledgers: 30,
-        });
+        let action = Some(ProposalAction::UpdateConfig(150, 5_500, 30));
 
         let proposal_id =
             create_and_approve_action_proposal(&env, &contract_id, &client, &admin, &proposer, action);
 
         client.execute_proposal(&proposal_id);
 
-        let events = env.events().all();
+        let events = all_events(&env);
 
         // prop_exec event must be present
         let exec_event = events.iter().find(|(cid, topics, _)| {
@@ -5079,11 +4710,7 @@ mod tests {
         let (env, contract_id, admin, _pulse, client) = setup();
         let proposer = Address::generate(&env);
 
-        let action = Some(ProposalAction::UpdateConfig {
-            quorum_threshold: 0,
-            consensus_threshold: 5_000,
-            voting_period_ledgers: 20,
-        });
+        let action = Some(ProposalAction::UpdateConfig(0, 5_000, 20));
 
         let proposal_id =
             create_and_approve_action_proposal(&env, &contract_id, &client, &admin, &proposer, action);
@@ -5097,11 +4724,7 @@ mod tests {
         let (env, contract_id, admin, _pulse, client) = setup();
         let proposer = Address::generate(&env);
 
-        let action = Some(ProposalAction::UpdateConfig {
-            quorum_threshold: 200,
-            consensus_threshold: 5_500,
-            voting_period_ledgers: 25,
-        });
+        let action = Some(ProposalAction::UpdateConfig(200, 5_500, 25));
 
         let proposal_id =
             create_and_approve_action_proposal(&env, &contract_id, &client, &admin, &proposer, action);

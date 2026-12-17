@@ -16,7 +16,7 @@ const INSTALL_HINTS = {
   uv: "Install uv using the instructions at https://docs.astral.sh/uv/getting-started/installation/.",
   rustc: "Install the stable Rust toolchain with rustup: https://rustup.rs/.",
   cargo: "Install the stable Rust toolchain with rustup: https://rustup.rs/.",
-  rustTarget: "Run `rustup target add wasm32-unknown-unknown`.",
+  rustTarget: "Run `rustup target add wasm32v1-none`.",
   docker: "Install Docker Desktop or Docker Engine: https://docs.docker.com/get-docker/.",
   stellar: "Optional: install the Stellar CLI with `cargo install --locked stellar-cli --features opt`.",
 };
@@ -120,13 +120,13 @@ export function diagnose({ run = runCommand, platform = process.platform, nodeVe
   });
 
   const target = rustc && probe(run, [["rustup", ["target", "list", "--installed"]]]);
-  const targetInstalled = target?.output.split(/\s+/).includes("wasm32-unknown-unknown") ?? false;
+  const targetInstalled = target?.output.split(/\s+/).includes("wasm32v1-none") ?? false;
   results.push({
     name: "Rust Wasm target",
     ok: targetInstalled,
     message: targetInstalled
-      ? "wasm32-unknown-unknown installed"
-      : `wasm32-unknown-unknown is not installed. ${INSTALL_HINTS.rustTarget}`,
+      ? "wasm32v1-none installed"
+      : `wasm32v1-none is not installed. ${INSTALL_HINTS.rustTarget}`,
   });
 
   const docker = probe(run, windows

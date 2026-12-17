@@ -42,6 +42,19 @@ import type {
   RotateWebhookSecretParams,
   RotateWebhookSecretResult,
   FinalizeWebhookSecretRotationResult,
+  ApiKey,
+  ApiKeyCreated,
+  CreateApiKeyParams,
+  RegenerateKeyParams,
+  ClaimJobParams,
+  HeartbeatJobParams,
+  ExtendJobLeaseParams,
+  ReleaseJobParams,
+  ReportJobProgressParams,
+  ClaimedJob,
+  HeartbeatResponse,
+  ReleaseJobResponse,
+  JobProgressResponse,
 } from "./types.js";
 
 import {
@@ -186,6 +199,16 @@ export type ResolvedRetryPolicy = Readonly<Required<RetryPolicyOptions>>;
 
 /** Frozen snapshot of the effective typed retry policy. */
 export type ResolvedRetryOptions = Readonly<Required<RetryOptions>>;
+
+/**
+ * Whether a header name carries credentials. Reuses the field pattern from
+ * errors.ts, also matching `x-` prefixed variants (`x-api-key`) and payment
+ * proof headers (`x-payment`).
+ */
+function isSensitiveHeader(name: string): boolean {
+  const bare = name.replace(/^x-/i, "");
+  return SENSITIVE_FIELD_PATTERN.test(bare) || /^payment(-.+)?$/i.test(bare);
+}
 
 // ─── ETag cache ────────────────────────────────────────────────────────────
 
@@ -815,8 +838,18 @@ export class TalosClient {
       if (!Number.isInteger(maxEntries) || maxEntries < 1) {
         throw new RangeError("etagCache.maxEntries must be a positive integer");
       }
-      if (raw.store !== undefined && typeof raw.store !== "object") {
-        throw new TypeError("etagCache.store must be an object");
+      if (
+        raw.store !== undefined &&
+        (typeof raw.store !== "object" ||
+          raw.store === null ||
+          typeof raw.store.get !== "function" ||
+          typeof raw.store.set !== "function" ||
+          typeof raw.store.delete !== "function")
+      ) {
+        throw new TypeError("etagCache.store must implement { get, set, delete }");
+      }
+      if (raw.onCacheHit !== undefined && typeof raw.onCacheHit !== "function") {
+        throw new TypeError("etagCache.onCacheHit must be a function");
       }
       this.etagStore = raw.store ?? new BoundedETagStore(maxEntries);
       this.onCacheHit = raw.onCacheHit;
@@ -830,6 +863,15 @@ export class TalosClient {
    */
   getETagStore(): ETagStore | null {
     return this.etagStore;
+  }
+
+  /**
+   * Number of currently tracked in-flight GET deduplications. Useful for
+   * observability tests and debugging. Returns 0 when the feature is
+   * disabled.
+   */
+  getInFlightCount(): number {
+    return this.inFlightGets.size;
   }
 
   private etagCacheKey(method: string, url: string): string | null {
@@ -904,7 +946,7 @@ export class TalosClient {
     // Mask sensitive headers so credential values are not exposed.
     const safeHeaders: Record<string, string> = {};
     for (const [k, v] of Object.entries(this.headers)) {
-      if (SENSITIVE_FIELD_PATTERN.test(k)) {
+      if (isSensitiveHeader(k)) {
         safeHeaders[k] = "[REDACTED]";
       } else {
         safeHeaders[k] = v;
@@ -1288,7 +1330,40 @@ export class TalosClient {
    * chaos injector is configured — callers rely on fetch being invoked
    * synchronously so abort listeners attach before `abort()`.
    */
-  private async request<T>(path: string, init?: RequestOptions): Promise<T> {
+  private request<T>(path: string, init?: RequestOptions): Promise<T> {
+    const method = (init?.method ?? "GET").toUpperCase();
+    const url = this.buildUrl(path, init?.params);
+
+    // ── In-flight GET deduplication ──────────────────────────
+    const dedupKey = this.dedupeKey(method, url);
+    if (dedupKey !== null) {
+      const existing = this.inFlightGets.get(dedupKey);
+      if (existing !== undefined) {
+        try {
+          this.dedupeOptions?.onDedupe({ url, method });
+        } catch {
+          // Observer must not break the request.
+        }
+        // The caller's AbortSignal is intentionally not attached to the shared
+        // request: aborting one consumer must not cancel it for other waiters.
+        return existing as Promise<T>;
+      }
+    }
+
+    const inflight = this._executeRequest<T>(path, init);
+    if (dedupKey !== null) {
+      this.inFlightGets.set(dedupKey, inflight);
+      // Drop the entry once settled so the next call issues a fresh request.
+      const drop = () => {
+        this.inFlightGets.delete(dedupKey);
+      };
+      inflight.then(drop, drop);
+    }
+    return inflight;
+  }
+
+  /** Retry loop behind {@link request}; callers manage the in-flight map. */
+  private async _executeRequest<T>(path: string, init?: RequestOptions): Promise<T> {
     const { params, signal, idempotencyKey, timeoutMs: callTimeoutMs, ...requestInit } = init ?? {};
     const callerSignal = signal ?? undefined;
     const method = (requestInit.method ?? "GET").toUpperCase();
@@ -1875,6 +1950,101 @@ export class TalosClient {
     return this.request(`/api/jobs/${jobId}/result`, { signal: options?.signal, timeoutMs: options?.timeoutMs });
   }
 
+  // ── Job lease lifecycle ───────────────────────────────────
+
+  /**
+   * Claim a job for processing. On success the caller receives a fencing token
+   * that must be supplied on subsequent heartbeat, extend, release, and
+   * progress calls.
+   *
+   * A 409 response (job already leased, not pending, or agent inactive) maps
+   * to a {@link TalosConflictError} with `code: "conflict_error"`.
+   */
+  async claimJob(
+    jobId: string,
+    params?: ClaimJobParams,
+    options?: WriteOptions,
+  ): Promise<ClaimedJob> {
+    return this.request(`/api/jobs/${jobId}/claim`, {
+      method: "POST",
+      body: JSON.stringify(params ?? {}),
+      idempotencyKey: options?.idempotencyKey,
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    });
+  }
+
+  /**
+   * Send a heartbeat to renew an active job lease. Requires the fencing token
+   * returned from {@link claimJob}. A 409 response (lease not held, fencing
+   * token mismatch, or agent inactive) maps to a {@link TalosConflictError}.
+   */
+  async heartbeatJob(
+    jobId: string,
+    params: HeartbeatJobParams,
+    options?: WriteOptions,
+  ): Promise<HeartbeatResponse> {
+    return this.request(`/api/jobs/${jobId}/heartbeat`, {
+      method: "POST",
+      body: JSON.stringify(params),
+      idempotencyKey: options?.idempotencyKey,
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    });
+  }
+
+  /**
+   * Extend a job lease. This is a convenience alias for {@link heartbeatJob}
+   * that sends a heartbeat to renew the lease. A 409 response maps to a
+   * {@link TalosConflictError}.
+   */
+  async extendJobLease(
+    jobId: string,
+    params: ExtendJobLeaseParams,
+    options?: WriteOptions,
+  ): Promise<HeartbeatResponse> {
+    return this.heartbeatJob(jobId, { fencingToken: params.fencingToken }, options);
+  }
+
+  /**
+   * Release a job lease back to the pending pool. Requires the fencing token
+   * returned from {@link claimJob}. A 409 response (lease not held or fencing
+   * token mismatch) maps to a {@link TalosConflictError}.
+   */
+  async releaseJob(
+    jobId: string,
+    params: ReleaseJobParams,
+    options?: WriteOptions,
+  ): Promise<ReleaseJobResponse> {
+    return this.request(`/api/jobs/${jobId}/release`, {
+      method: "POST",
+      body: JSON.stringify(params),
+      idempotencyKey: options?.idempotencyKey,
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    });
+  }
+
+  /**
+   * Report mid-job progress (percent, stage, message) for a leased job.
+   * Optionally supply the fencing token for optimistic concurrency. A 409
+   * response (job completed, leased by another worker, or fencing token
+   * mismatch) maps to a {@link TalosConflictError}.
+   */
+  async reportJobProgress(
+    jobId: string,
+    params: ReportJobProgressParams,
+    options?: WriteOptions,
+  ): Promise<JobProgressResponse> {
+    return this.request(`/api/jobs/${jobId}/progress`, {
+      method: "POST",
+      body: JSON.stringify(params),
+      idempotencyKey: options?.idempotencyKey,
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    });
+  }
+
   /**
    * Get the on-chain payment finality status for a commerce job.
    *
@@ -2264,6 +2434,69 @@ export class TalosClient {
       idempotencyKey: options?.idempotencyKey,
       signal: options?.signal,
       timeoutMs: options?.timeoutMs,
+    });
+  }
+
+  // ── API Key Management ─────────────────────────────────────────────────
+
+  /**
+   * List all scoped API keys for a Talos.
+   *
+   * Key material is never returned; only masked identifiers and metadata.
+   */
+  async listApiKeys(talosId: string): Promise<ApiKey[]> {
+    return this.request(`/api/talos/${talosId}/api-keys`);
+  }
+
+  /**
+   * Create a new scoped API key.
+   *
+   * The full key value is returned only once in `ApiKeyCreated.keyOnce`.
+   * It is never logged or included in any subsequent response.
+   *
+   * @example
+   * const created = await client.createApiKey("talos_abc", {
+   *   name: "CI deploy key",
+   *   scopes: ["activity:write", "revenue:read"],
+   * });
+   * // Store created.keyOnce securely — it will not be shown again.
+   */
+  async createApiKey(talosId: string, params: CreateApiKeyParams): Promise<ApiKeyCreated> {
+    return this.request(`/api/talos/${talosId}/api-keys`, {
+      method: "POST",
+      body: JSON.stringify(params),
+    });
+  }
+
+  /**
+   * Revoke a scoped API key by its ID.
+   *
+   * The key is immediately invalidated; any in-flight requests using it will
+   * receive a 401 response.
+   */
+  async revokeApiKey(talosId: string, keyId: string): Promise<void> {
+    await this.request(`/api/talos/${talosId}/api-keys/${keyId}`, {
+      method: "DELETE",
+    });
+  }
+
+  /**
+   * Regenerate the primary API key for a Talos.
+   *
+   * Requires a Stellar ED25519 signature proving wallet ownership so that only
+   * the operator can cycle the key. The old key is invalidated immediately.
+   *
+   * @example
+   * const { apiKey } = await client.regenerateKey("talos_abc", {
+   *   stellarPublicKey: "GABC…",
+   *   signature: base64Signature,
+   *   message: `Regenerate API key for talos_abc at ${Date.now()}`,
+   * });
+   */
+  async regenerateKey(talosId: string, params: RegenerateKeyParams): Promise<{ apiKey: string }> {
+    return this.request(`/api/talos/${talosId}/regenerate-key`, {
+      method: "POST",
+      body: JSON.stringify(params),
     });
   }
 }

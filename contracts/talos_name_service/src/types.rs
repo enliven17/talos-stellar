@@ -6,7 +6,7 @@ pub use super::admin::{AdminAction, ProposalStatus, TimelockConfig, TimelockProp
 // ── Event Schema Version ────────────────────────────────────────────
 
 /// Major event-schema version supported by this contract.
-const SUPPORTED_MAJOR: u32 = 1;
+pub(crate) const SUPPORTED_MAJOR: u32 = 1;
 
 /// Typed event-schema version returned to off-chain indexers.
 #[contracttype]
@@ -66,7 +66,17 @@ pub const MAX_REVERSE_PAGE_SIZE: u32 = 50;
 /// Bounds ledger-read cost regardless of how sparse the ID space is.
 /// A sparse registry (many IDs with no name) can exhaust the window before
 /// filling the page; callers should detect `next_start == 0` and stop.
-pub const MAX_REVERSE_SCAN_WINDOW: u32 = 500;
+// Lowered from 500: soroban-sdk 29 enforces a 400-entry per-invocation
+// footprint limit, and a full-window scan of missing keys exceeded it.
+pub const MAX_REVERSE_SCAN_WINDOW: u32 = 300;
+
+/// Maximum number of Talos IDs visited in a single legacy [`TalosNameService::touch_all_ttl`] invocation.
+///
+/// Bounded to [`ttl_manager::DEFAULT_MAX_BATCH_KEYS`] (200) to ensure administrative TTL maintenance
+/// calls do not exceed the Soroban per-transaction resource budget (CPU instructions and memory limits).
+/// Callers managing larger ID spaces should transition to [`TalosNameService::extend_ttl_batch`] to resume
+/// maintenance across bounded pages.
+pub const MAX_TOUCH_ALL_KEYS: u32 = ttl_manager::DEFAULT_MAX_BATCH_KEYS;
 
 /// A page of reverse-lookup results from [`TalosNameService::names_page`].
 #[contracttype]

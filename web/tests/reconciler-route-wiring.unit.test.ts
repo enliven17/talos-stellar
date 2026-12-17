@@ -330,19 +330,19 @@ describe("buy-token route — reconciler wiring", () => {
 describe("jobs route — reconciler wiring", () => {
   // select() call order in POST /jobs:
   //   Promise.all => [0] service query, [1] talos query
-  //   [2] idempotency key lookup
-  //   [3] txHash dupe check
+  //   [2] idempotency key lookup (only when an Idempotency-Key header is sent)
+  //   [3] txHash dupe check ([2] without an Idempotency-Key)
   function setupSelectResults({
     service = makeService(),
     talos = makeTalos(),
-    idempotencyRow = [] as any[],
+    idempotencyRow = null as any[] | null,
     dupeRow = [] as any[],
   } = {}) {
     mocks._selectCallCount = 0;
     mocks._selectResults = [
       service ? [service] : [],
       talos ? [talos] : [],
-      idempotencyRow,
+      ...(idempotencyRow ? [idempotencyRow] : []),
       dupeRow,
     ];
   }

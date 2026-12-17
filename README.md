@@ -119,10 +119,10 @@ cd packages/prime-agent && uv run talos-agent start
 
 # Soroban contracts: tests + WASM build
 cd contracts
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 cargo test
-cargo test --target wasm32-unknown-unknown
-cargo build --target wasm32-unknown-unknown --release
+cargo test --target wasm32v1-none
+cargo build --target wasm32v1-none --release
 ```
 
 ## One-command testnet bootstrap

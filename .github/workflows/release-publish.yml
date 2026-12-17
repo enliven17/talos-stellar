@@ -162,10 +162,10 @@ jobs:
         if: matrix.release.name == 'contracts'
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32v1-none
 
       # Contract artifact cache (#635): warms
-      # contracts/target/wasm32-unknown-unknown/release keyed by OS +
+      # contracts/target/wasm32v1-none/release keyed by OS +
       # rustc fingerprint + strong hash of the contract build inputs
       # (scripts/ci-contract-cache.sh key-hash). Release builds still
       # always run cargo build and pass the verify gate before artifacts
@@ -191,7 +191,7 @@ jobs:
         uses: actions/cache/restore@v4
         continue-on-error: true
         with:
-          path: contracts/target/wasm32-unknown-unknown/release
+          path: contracts/target/wasm32v1-none/release
           key: ${{ runner.os }}-contracts-wasm-${{ steps.cache-key.outputs.toolchain }}-${{ steps.cache-key.outputs.hash }}
           restore-keys: |
             ${{ runner.os }}-contracts-wasm-${{ steps.cache-key.outputs.toolchain }}-
@@ -202,23 +202,23 @@ jobs:
 
       - name: Validate restored contract artifacts
         if: matrix.release.name == 'contracts'
-        run: bash scripts/ci-contract-cache.sh validate contracts/target/wasm32-unknown-unknown/release
+        run: bash scripts/ci-contract-cache.sh validate contracts/target/wasm32v1-none/release
 
       - name: Build contracts artifact
         if: matrix.release.name == 'contracts'
         working-directory: contracts
-        run: cargo build --target wasm32-unknown-unknown --release
+        run: cargo build --target wasm32v1-none --release
 
       - name: Verify contract artifacts
         if: matrix.release.name == 'contracts'
-        run: bash scripts/ci-contract-cache.sh verify contracts/target/wasm32-unknown-unknown/release
+        run: bash scripts/ci-contract-cache.sh verify contracts/target/wasm32v1-none/release
 
       - name: Save contract artifact cache
         if: matrix.release.name == 'contracts' && steps.cache-restore.outcome == 'success' && steps.cache-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         continue-on-error: true
         with:
-          path: contracts/target/wasm32-unknown-unknown/release
+          path: contracts/target/wasm32v1-none/release
           key: ${{ steps.cache-restore.outputs.cache-primary-key }}
 
       - name: Collect artifact paths
@@ -227,7 +227,7 @@ jobs:
           case "${{ matrix.release.name }}" in
             sdk) echo "paths=packages/sdk/*.tgz" >> "$GITHUB_OUTPUT" ;;
             agent) echo "paths=packages/prime-agent/dist/*" >> "$GITHUB_OUTPUT" ;;
-            contracts) echo "paths=contracts/target/wasm32-unknown-unknown/release/*.wasm" >> "$GITHUB_OUTPUT" ;;
+            contracts) echo "paths=contracts/target/wasm32v1-none/release/*.wasm" >> "$GITHUB_OUTPUT" ;;
             web) echo "paths=" >> "$GITHUB_OUTPUT" ;;
           esac
 

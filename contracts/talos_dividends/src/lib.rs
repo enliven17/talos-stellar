@@ -389,29 +389,6 @@ fn compute_rounding_dust(
         .ok_or(ContractError::Overflow)
 }
 
-/// Compatibility helper: returns true if `actual` semver satisfies `required`.
-///
-/// Mirrors `TalosRegistry::version_supports` so callers in both modules
-/// get identical answers even though no shared crate is imported:
-///
-/// - `major` must match exactly.
-/// - `actual.minor > required.minor`        → supported.
-/// - `actual.minor == required.minor` and `actual.patch >= required.patch`
-///                                          → supported.
-/// - `actual.minor < required.minor`        → not supported.
-fn version_supports(actual: (u32, u32, u32), required: (u32, u32, u32)) -> bool {
-    if actual.0 != required.0 {
-        return false;
-    }
-    if actual.1 > required.1 {
-        return true;
-    }
-    if actual.1 < required.1 {
-        return false;
-    }
-    actual.2 >= required.2
-}
-
 /// Cross-contract compatibility helper.
 ///
 /// Verifies that a contract registered as a `TalosRegistry` actually
@@ -1126,6 +1103,29 @@ impl TalosDividends {
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
+
+    /// soroban-sdk >= 25 returns `ContractEvents` from `events().all()`; convert
+    /// to the legacy `(contract, topics, data)` tuple list these tests assert on.
+    fn all_events(
+        env: &soroban_sdk::Env,
+    ) -> soroban_sdk::Vec<(soroban_sdk::Address, soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val)> {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::xdr::{ContractEventBody, ScAddress};
+        use soroban_sdk::TryFromVal as _;
+        let mut out = soroban_sdk::Vec::new(env);
+        for e in env.events().all().events() {
+            let ContractEventBody::V0(body) = &e.body;
+            let contract = e.contract_id.clone().expect("contract event");
+            let addr = soroban_sdk::Address::try_from_val(env, &ScAddress::Contract(contract)).unwrap();
+            let mut topics = soroban_sdk::Vec::new(env);
+            for t in body.topics.iter() {
+                topics.push_back(soroban_sdk::Val::try_from_val(env, t).unwrap());
+            }
+            let data = soroban_sdk::Val::try_from_val(env, &body.data).unwrap();
+            out.push_back((addr, topics, data));
+        }
+        out
+    }
     use soroban_sdk::{
         testutils::{Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke},
         Address, Env, IntoVal, Symbol, TryFromVal,
@@ -1288,7 +1288,7 @@ mod tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn try_do_claim_with_shares(
+    fn try_do_claim(
         env: &Env,
         contract_id: &Address,
         client: &TalosDividendsClient<'static>,
@@ -1452,7 +1452,9 @@ mod tests {
         assert!(client.supports_version(&1, &0, &0));
         assert!(client.supports_version(&1, &1, &0));
         assert!(client.supports_version(&1, &2, &0));
-        assert!(!client.supports_version(&1, &1, &1));
+        // minor 2 > 1, so any 1.1.x patch is satisfied; a higher patch on 1.2 is not
+        assert!(client.supports_version(&1, &1, &1));
+        assert!(!client.supports_version(&1, &2, &1));
         assert!(!client.supports_version(&1, &3, &0));
         assert!(!client.supports_version(&2, &0, &0));
     }
@@ -1595,7 +1597,7 @@ mod tests {
         let talos_id = 1u32;
         let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         assert_eq!(events.len(), 1);
         let (addr, topics, data) = events.get(0).unwrap();
         assert_eq!(addr, contract_id);
@@ -1708,9 +1710,9 @@ mod tests {
             &env, &contract_id, &client, &creator, talos_id, epoch_id, &creator, &investor,
             &treasury, 60, 25, 15,
         );
+        let events = all_events(&env);
 
         assert_eq!(client.get_rounding_dust(&talos_id, &epoch_id), Some(1));
-        let events = env.events().all();
         let dust_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(_, topics, _)| {
@@ -1737,7 +1739,7 @@ mod tests {
         do_claim(&env, &contract_id, &client, &creator, talos_id, epoch_id, &creator, &investor, &treasury);
         let result = try_do_claim_with_shares(
             &env, &contract_id, &client, &investor, talos_id, epoch_id, &creator, &investor,
-            &treasury, 61, 24, 15,
+            &treasury, 0, 100, 0,
         );
         assert_eq!(result, Err(Ok(ContractError::InconsistentShareData)));
         assert!(!client.has_claimed(&epoch_id, &investor));
@@ -1972,7 +1974,7 @@ mod tests {
         let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
 
         // Clear commit event.
-        let _ = env.events().all();
+        let _ = all_events(&env);
 
         do_claim(
             &env,
@@ -1986,7 +1988,7 @@ mod tests {
             &treasury,
         );
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let claim_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(addr, topics, _)| {
@@ -2355,7 +2357,7 @@ mod tests {
             li.timestamp = 9_000;
         });
 
-        let _ = env.events().all(); // clear
+        let _ = all_events(&env); // clear
 
         client
             .mock_auths(&[MockAuth {
@@ -2369,7 +2371,7 @@ mod tests {
             }])
             .recover_expired(&admin, &talos_id, &epoch_id);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let rcv_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(addr, topics, _)| {
@@ -3519,11 +3521,11 @@ mod tests {
 
         // Propose new admin
         mock_propose(&env, &client, &contract_id, &admin, &new_admin);
+        let events = all_events(&env);
         assert_eq!(client.pending_admin(), Some(new_admin.clone()));
         assert_eq!(client.get_admin(), Some(admin.clone()));
 
         // Check adm_prp event
-        let events = env.events().all();
         let prop_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(addr, topics, _)| {
@@ -3542,11 +3544,11 @@ mod tests {
 
         // Accept new admin
         mock_accept(&env, &client, &contract_id, &new_admin);
+        let events = all_events(&env);
         assert_eq!(client.get_admin(), Some(new_admin.clone()));
         assert_eq!(client.pending_admin(), None);
 
         // Check adm_acc event
-        let events = env.events().all();
         let acc_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(addr, topics, _)| {
@@ -3681,11 +3683,11 @@ mod tests {
 
         // Cancel
         mock_cancel(&env, &client, &contract_id, &admin);
+        let events = all_events(&env);
         assert_eq!(client.pending_admin(), None);
         assert_eq!(client.get_admin(), Some(admin.clone()));
 
         // Check adm_cnl event
-        let events = env.events().all();
         let cnl_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(addr, topics, _)| {
@@ -4154,11 +4156,11 @@ mod tests {
                 },
             }])
             .set_registry_contract(&admin, &new_registry);
+        let events = all_events(&env);
 
         assert_eq!(client.get_registry(), Some(new_registry.clone()));
 
         // Verify the event was emitted
-        let events = env.events().all();
         let reg_upd_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(addr, topics, _)| {

@@ -404,6 +404,10 @@ export class StellarKeypairSigner implements RequestSigner {
   }
 }
 
+export function encodeSignature(bytes: Uint8Array): string {
+  return base64Url(bytes);
+}
+
 export interface WalletSignMessageResult {
   signature: string | Uint8Array;
   signerAddress?: string;
@@ -523,4 +527,17 @@ export class WalletMessageSigner implements RequestSigner {
         : undefined;
     return { algorithm: this.algorithm, keyId: this.keyId, signature, metadata };
   }
+}
+
+/**
+ * Canonicalize an HTTP request and sign it with a browser wallet signer.
+ * Wallet errors surface as {@link SigningError} (e.g. `REJECTED`).
+ */
+export async function signRequestWithWallet(
+  signer: WalletMessageSigner,
+  request: CanonicalRequest,
+  options?: SignOptions,
+): Promise<SignatureResult> {
+  const bytes = await canonicalizeRequest(request);
+  return signer.sign({ kind: "http-request-v1", bytes }, options);
 }

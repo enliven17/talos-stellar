@@ -298,6 +298,8 @@ export {
   canonicalizeRequest,
   detectSignerCapability,
   encodeSignature,
+  WalletMessageSigner,
+  signRequestWithWallet,
 } from "./signing.js";
 export type {
   CanonicalRequest,
@@ -311,6 +313,9 @@ export type {
   SigningPayload,
   SignerCapabilities,
   StellarKeypairSignerOptions,
+  WalletMessageSignerOptions,
+  WalletSignMessageFn,
+  WalletSignMessageResult,
 } from "./signing.js";
 
 // ── Generated types provenance ────────────────────────────────────────────────

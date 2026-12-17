@@ -3,8 +3,8 @@ use soroban_sdk::{contract, contractimpl, panic_with_error, Address, Env, IntoVa
 use crate::events::{emit_name_fee_paid, emit_name_registered, emit_registry_updated};
 use crate::interface::{CONTRACT_VERSION, features_list, version_supports, INTERFACE_ID};
 use crate::pause::{PAUSE_NAME_CONFIG, PAUSE_NAME_REGISTRATION};
-use crate::types::{DataKey, NamesPage, MAX_REVERSE_PAGE_SIZE, MAX_REVERSE_SCAN_WINDOW, EVENT_SCHEMA_VERSION};
-use crate::validation::{canonicalize_name, validate_name};
+use crate::types::{DataKey, NamesPage, MAX_REVERSE_PAGE_SIZE, MAX_REVERSE_SCAN_WINDOW, MAX_TOUCH_ALL_KEYS, EVENT_SCHEMA_VERSION};
+use crate::validation::{canonicalize_name, try_canonicalize_name, validate_name};
 use pause_control;
 use ttl_manager;
 
@@ -493,10 +493,15 @@ impl TalosNameService {
     // ── Read Methods ────────────────────────────────────────────────
 
     /// Resolve a name to a Talos ID.
-    /// Returns None if the name doesn't exist.
+    /// Returns None if the name doesn't exist, including input that cannot be
+    /// a name at all (empty, all whitespace, or too long).
     pub fn resolve_name(e: Env, name: String) -> Option<u32> {
-        // Canonicalize so "Vega" and "vega" resolve to the same record.
-        let name = canonicalize_name(&e, &name);
+        // Canonicalize so "Vega" and "vega" resolve to the same record. Input
+        // that cannot be canonicalized cannot be registered either, so it
+        // resolves to nothing instead of failing the read.
+        let Ok(name) = try_canonicalize_name(&e, &name) else {
+            return None;
+        };
         e.storage().persistent().get(&DataKey::NameRecord(name))
     }
 
@@ -577,10 +582,15 @@ impl TalosNameService {
     }
 
     /// Check if a name is available.
+    /// Returns false for a name that is invalid, including input that cannot be
+    /// canonicalized (empty, all whitespace, or too long).
     pub fn is_name_available(e: Env, name: String) -> bool {
         // Canonicalize before availability check so mixed-case inputs agree
-        // with the stored canonical form.
-        let name = canonicalize_name(&e, &name);
+        // with the stored canonical form. Input that cannot be canonicalized is
+        // not a valid name, so it is not available.
+        let Ok(name) = try_canonicalize_name(&e, &name) else {
+            return false;
+        };
         if !validate_name(&name) {
             return false;
         }
@@ -628,11 +638,18 @@ impl TalosNameService {
         }
     }
 
-    /// Batch-touch admin keys plus name records for talos IDs (admin only).
+    /// [Legacy] Batch-touch admin keys plus name records for talos IDs (admin only).
     ///
-    /// The name-record sweep is bounded by the renewal age window; use
-    /// [`TalosNameService::extend_ttl_batch`] to pass explicit bounds and a
-    /// per-call key cap.
+    /// Sweeps name records for talos IDs in `[1, min(max_talos_id + 1, 1 + MAX_TOUCH_ALL_KEYS))`
+    /// using [`ttl_manager::TtlBounds::renewal`]. The iteration count is capped at
+    /// [`MAX_TOUCH_ALL_KEYS`] so that large caller-supplied `max_talos_id` values do not exceed
+    /// the transaction resource budget.
+    ///
+    /// This function is superseded by [`TalosNameService::extend_ttl_batch`], which provides
+    /// bounded paging, explicit limits, and custom age windows so callers can resume maintenance
+    /// across batches without risking budget exhaustion.
+    ///
+    /// Returns the total number of keys touched (administrative keys plus renewed name records).
     ///
     /// # Authorization
     /// Requires the admin to sign.
@@ -665,11 +682,20 @@ impl TalosNameService {
             touched += 1;
         }
 
-        let sweep = Self::sweep_name_records(
-            &e,
-            &ttl_manager::TtlBounds::renewal(),
-            1..max_talos_id.saturating_add(1),
+        let bounds = ttl_manager::TtlBounds::new(
+            ttl_manager::RENEWAL_THRESHOLD,
+            u32::MAX,
+            MAX_TOUCH_ALL_KEYS,
         );
+        let range = ttl_manager::bounded_range(
+            1,
+            max_talos_id,
+            &bounds,
+            max_talos_id.saturating_add(1),
+        )
+        .unwrap_or_else(|err| panic!("{}", err.message()));
+
+        let sweep = Self::sweep_name_records(&e, &bounds, range);
         touched += sweep.touched;
 
         ttl_manager::emit_ttl_batch(&e, touched, touched, 0);

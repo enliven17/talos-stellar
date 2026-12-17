@@ -13,7 +13,7 @@ text, seeds, payment proofs, or response bodies are ever surfaced.
 from __future__ import annotations
 
 import os
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -171,9 +171,12 @@ class StellarKit:
                 data = r.json()
                 balance = data.get("balances", [])
                 xlm_balance = next((b for b in balance if b.get("asset_type") == "native"), None)
-                if xlm_balance:
-                    return {"balance_xlm": float(xlm_balance["balance"]), "account": acct}
-                return {"balance_xlm": 0, "account": acct}
+                bal_dec = to_stellar_amount(xlm_balance["balance"]) if xlm_balance else Decimal(0)
+                return {
+                    "balance_xlm": format_stellar_amount(bal_dec),
+                    "balance_xlm_decimal": bal_dec,
+                    "account": acct,
+                }
             return attach_stellar_failure(
                 None,
                 classify_stellar_failure(status_code=r.status_code),
@@ -214,6 +217,8 @@ class StellarKit:
 
             if not account_id:
                 return {"error": "No Stellar account configured"}
+            if not _validate_account_id(account_id):
+                return {"error": "invalid_account", "account": account_id}
 
             # Parse CODE[:ISSUER]
             parsed_code: str
@@ -307,9 +312,10 @@ class StellarKit:
                             "indeterminate": False,
                             "terminal": True,
                         }
-                    balance = float(matching[0]["balance"]) if matching else 0.0
+                    bal_dec = to_stellar_amount(matching[0]["balance"]) if matching else Decimal(0)
                     return {
-                        "balance": balance,
+                        "balance": float(bal_dec),
+                        "balance_decimal": bal_dec,
                         "token_id": token_id,
                         "account": account_id,
                         "asset_code": parsed_code,
@@ -338,10 +344,11 @@ class StellarKit:
 
                 if len(code_matches) == 1:
                     single = code_matches[0]
-                    balance = float(single.get("balance", 0))
+                    bal_dec = to_stellar_amount(single.get("balance", 0))
                     matched_issuer = single.get("asset_issuer")
                     return {
-                        "balance": balance,
+                        "balance": float(bal_dec),
+                        "balance_decimal": bal_dec,
                         "token_id": token_id,
                         "account": account_id,
                         "asset_code": parsed_code,
@@ -350,6 +357,7 @@ class StellarKit:
 
                 return {
                     "balance": 0.0,
+                    "balance_decimal": Decimal(0),
                     "token_id": token_id,
                     "account": account_id,
                     "asset_code": parsed_code,
