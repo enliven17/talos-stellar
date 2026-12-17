@@ -144,6 +144,12 @@ export interface QuotaResult {
   resetAt: number;
   /** The resource that was checked. */
   resource: QuotaResource;
+  /** Window granularity for this quota (hourly/daily/monthly). */
+  windowSize: WindowSize;
+  /** Source of the applied policy: "agent" for agent-specific override, "platform" for platform default. */
+  policy: "agent" | "platform";
+  /** Human-readable explanation of the quota decision. */
+  explanation: string;
   /**
    * Whether this call consumed a unit by incrementing tls_quota_usage.
    *
@@ -348,10 +354,11 @@ export async function checkAndIncrementQuota(
   clock?: Date | number,
 ): Promise<QuotaResult> {
   const config = await resolveQuotaConfig(db, talosId, resource);
-
-  const now = new Date();
-  const windowStart = floorToWindow(now, config.windowSize);
-  const resetAt = nextWindowStart(windowStart, config.windowSize).getTime();
+  const scope = typeof scopeOrClock === "string" ? scopeOrClock : quotaScopeForResource(resource);
+  const effectiveClock = typeof scopeOrClock === "string" ? clock : scopeOrClock;
+  const breakdownScope = QUOTA_SCOPES.includes(scope) ? scope : quotaScopeForResource(resource);
+  const boundaries = computeQuotaWindow(effectiveClock ?? new Date(), config.windowSize);
+  const now = typeof effectiveClock === "number" ? new Date(effectiveClock) : effectiveClock ?? new Date();
   const policy = config.talosId === talosId ? "agent" : "platform";
 
   if (!config.enabled) {
@@ -363,6 +370,9 @@ export async function checkAndIncrementQuota(
       used: 0,
       resetAt: boundaries.resetAt,
       resource,
+      windowSize: config.windowSize,
+      policy,
+      explanation: `Quota disabled (${policy} default). No enforcement applied.`,
       incremented: false,
     };
   }
@@ -421,15 +431,46 @@ export async function checkAndIncrementQuota(
 
   // The upsert above always runs for enabled quotas, including exhausted
   // decisions, so the unit is reported as consumed in every case.
-  return {
-    ok,
-    limit: config.maxCount,
-    remaining,
-    used,
-    resetAt,
-    resource,
-    incremented: true,
-  };
+  const explanation = ok
+    ? `Used ${used} of ${config.maxCount} (${policy} ${config.windowSize} quota). ${remaining} remaining.`
+    : `Quota exceeded: used ${used} of ${config.maxCount} (${policy} ${config.windowSize} quota). Resets at ${new Date(boundaries.resetAt).toISOString()}.`;
+
+  return { ok, limit: config.maxCount, remaining, used, resetAt: boundaries.resetAt, resource, windowSize: config.windowSize, policy, explanation, incremented: true };
+}
+
+/** Read bounded per-scope usage for the current window without incrementing. */
+export async function readQuotaUsageBreakdown(
+  db: Db,
+  talosId: string,
+  resource: QuotaResource,
+): Promise<Record<QuotaScope, number>> {
+  const config = await resolveQuotaConfig(db, talosId, resource);
+  const windowStart = floorToWindow(new Date(), config.windowSize);
+  let rows: Array<{ scope: string; count: number }> = [];
+  try {
+    rows = await db
+      .select({ scope: tlsQuotaScopeUsage.scope, count: tlsQuotaScopeUsage.count })
+      .from(tlsQuotaScopeUsage)
+      .where(
+        and(
+          eq(tlsQuotaScopeUsage.talosId, talosId),
+          eq(tlsQuotaScopeUsage.resource, resource),
+          eq(tlsQuotaScopeUsage.windowStart, windowStart),
+        ),
+      );
+  } catch {
+    // The breakdown table may be added after the existing quota migration.
+  }
+
+  const breakdown = Object.fromEntries(
+    QUOTA_SCOPES.map((scope) => [scope, 0]),
+  ) as Record<QuotaScope, number>;
+  for (const row of rows) {
+    if (Object.prototype.hasOwnProperty.call(breakdown, row.scope)) {
+      breakdown[row.scope as QuotaScope] = row.count;
+    }
+  }
+  return breakdown;
 }
 
 /**
@@ -448,10 +489,7 @@ export async function readQuotaUsage(
   clock?: Date | number,
 ): Promise<QuotaResult> {
   const config = await resolveQuotaConfig(db, talosId, resource);
-
-  const now = new Date();
-  const windowStart = floorToWindow(now, config.windowSize);
-  const resetAt = nextWindowStart(windowStart, config.windowSize).getTime();
+  const boundaries = computeQuotaWindow(clock ?? new Date(), config.windowSize);
   const policy = config.talosId === talosId ? "agent" : "platform";
 
   const row = await db
@@ -472,15 +510,13 @@ export async function readQuotaUsage(
   const ok = used <= config.maxCount;
 
   // Read-only: usage is never incremented by this helper.
-  return {
-    ok,
-    limit: config.maxCount,
-    remaining,
-    used,
-    resetAt,
-    resource,
-    incremented: false,
-  };
+  const explanation = !config.enabled
+    ? `Quota disabled (${policy} default). No enforcement applied.`
+    : ok
+    ? `Used ${used} of ${config.maxCount} (${policy} ${config.windowSize} quota). ${remaining} remaining.`
+    : `Quota exceeded: used ${used} of ${config.maxCount} (${policy} ${config.windowSize} quota). Resets at ${new Date(boundaries.resetAt).toISOString()}.`;
+
+  return { ok, limit: config.maxCount, remaining, used, resetAt: boundaries.resetAt, resource, windowSize: config.windowSize, policy, explanation, incremented: false };
 }
 
 // ─── Response helpers ────────────────────────────────────────────────────────
@@ -499,9 +535,9 @@ export function quotaExceededResponse(
   return new Response(
     JSON.stringify({
       error: "Quota exceeded",
-      resource: result.resource,
-      limit: result.limit,
-      resetAt: new Date(result.resetAt).toISOString(),
+      ...buildQuotaExplanation(result),
+      // Unknown or invalid reset timestamps serialize as null (#1570).
+      resetAt: resetIso,
       incremented: result.incremented,
     }),
     {
@@ -518,6 +554,7 @@ export function quotaExceededResponse(
 /**
  * Return the X-Quota-* header set for a given QuotaResult.
  * Attach these to 200/201 responses so clients can monitor their usage.
+ * Omits `X-Quota-Reset` when the reset timestamp is unknown or invalid.
  * X-Quota-Incremented reports whether the paired decision consumed a unit.
  */
 export function buildQuotaHeaders(result: QuotaHeaderInput): Record<string, string> {
@@ -526,6 +563,8 @@ export function buildQuotaHeaders(result: QuotaHeaderInput): Record<string, stri
     "X-Quota-Remaining": String(result.remaining),
     "X-Quota-Used": String(result.used),
     "X-Quota-Resource": result.resource,
+    "X-Quota-Window": result.windowSize,
+    "X-Quota-Policy": result.policy,
     "X-Quota-Incremented": String(result.incremented),
   };
   const resetSeconds = formatResetEpochSeconds(result.resetAt);
@@ -541,13 +580,13 @@ export function buildQuotaHeaders(result: QuotaHeaderInput): Record<string, stri
  * Safe to include in responses to authenticated owners — excludes other agents
  * and internal administrative secrets.
  */
-export function buildQuotaExplanation(result: QuotaResult): QuotaExplanation {
+export function buildQuotaExplanation(result: QuotaHeaderInput): QuotaExplanation {
   return {
     resource: result.resource,
     limit: result.limit,
     remaining: result.remaining,
     used: result.used,
-    resetAt: new Date(result.resetAt).toISOString(),
+    resetAt: formatResetIsoString(result.resetAt),
     windowSize: result.windowSize,
     policy: result.policy,
     explanation: result.explanation,
@@ -561,7 +600,7 @@ export interface QuotaExplanation {
   limit: number;
   remaining: number;
   used: number;
-  resetAt: string; // ISO-8601
+  resetAt: string | null; // ISO-8601, null when unknown
   windowSize: WindowSize;
   policy: "agent" | "platform";
   explanation: string;
@@ -590,6 +629,218 @@ export const ALL_QUOTA_RESOURCES: QuotaResource[] = [
   "revenue_writes",
   "sse_connections",
 ];
+
+// ─── Reservation / Commit / Release ──────────────────────────────────────────
+//
+// Reserve-commit-release semantics let callers pre-claim capacity before doing
+// billable work, then either commit (charge) or release (refund) the reservation.
+//
+// In-flight reservations are tracked in a module-level Map so no additional
+// DB columns or migrations are required.  The map is keyed by reservationId
+// (a UUID) and stores enough metadata to validate the commit/release, detect
+// window expiry, and account for concurrent reservations when checking headroom.
+//
+// Concurrency contract:
+//   • reserveQuota reads committed usage + all pending reservations for the
+//     same (talosId, resource, windowStart) before granting, so two parallel
+//     callers cannot both succeed if only one slot remains.
+//   • commitReservation calls checkAndIncrementQuota which performs an atomic
+//     DB upsert — the increment is durable even if the in-process map is lost.
+//   • releaseReservation simply removes the in-flight entry; the committed
+//     counter in the DB is unaffected.
+//
+// Limitations:
+//   • The map is process-local, so reservations made on one instance are
+//     invisible to another.  For multi-region deployments, replace the map
+//     with a Redis SETNX reservation key.
+//   • A reservation that is never committed or released is an orphan.  Call
+//     _pruneExpiredReservations() on a periodic tick (or in tests via
+//     _resetReservationsForTests()) to reclaim stale headroom.
+
+import { randomUUID } from "crypto";
+
+/** An in-flight (uncommitted, unreleased) reservation. */
+export interface ReservationEntry {
+  reservationId: string;
+  talosId: string;
+  resource: QuotaResource;
+  count: number;
+  windowStart: Date;
+  createdAt: Date;
+}
+
+/** Result returned by reserveQuota. */
+export interface ReservationResult {
+  /** false when the limit would be exceeded by this reservation. */
+  ok: boolean;
+  reservationId: string;
+  limit: number;
+  remaining: number;
+  resetAt: number;
+  resource: QuotaResource;
+}
+
+/** Result returned by commitReservation and releaseReservation. */
+export interface ReservationActionResult {
+  /** false when the reservationId was not found (already committed/released). */
+  ok: boolean;
+  reservationId: string;
+}
+
+// Module-level store for in-flight reservations.
+const _reservations = new Map<string, ReservationEntry>();
+
+/**
+ * Reserve `count` units of capacity for (talosId, resource) in the current
+ * window.  Returns ok:false without modifying the DB if the reservation would
+ * push committed + reserved usage over the configured limit.
+ *
+ * @param db       Drizzle DB instance (used to read config and committed usage)
+ * @param talosId  Agent requesting the reservation
+ * @param resource Resource being reserved
+ * @param count    Number of units to reserve (default 1)
+ */
+export async function reserveQuota(
+  db: Db,
+  talosId: string,
+  resource: QuotaResource,
+  count = 1,
+): Promise<ReservationResult> {
+  const config = await resolveQuotaConfig(db, talosId, resource);
+
+  const now = new Date();
+  const windowStart = floorToWindow(now, config.windowSize);
+  const resetAt = nextWindowStart(windowStart, config.windowSize).getTime();
+
+  // When enforcement is off, every reservation succeeds without DB work.
+  if (!config.enabled) {
+    const reservationId = randomUUID();
+    _reservations.set(reservationId, { reservationId, talosId, resource, count, windowStart, createdAt: now });
+    return { ok: true, reservationId, limit: config.maxCount, remaining: config.maxCount, resetAt, resource };
+  }
+
+  // Read committed usage for the current window.
+  const usageRow = await db
+    .select({ count: tlsQuotaUsage.count })
+    .from(tlsQuotaUsage)
+    .where(
+      and(
+        eq(tlsQuotaUsage.talosId, talosId),
+        eq(tlsQuotaUsage.resource, resource),
+        eq(tlsQuotaUsage.windowStart, windowStart),
+      ),
+    )
+    .limit(1)
+    .then((r: { count: number }[]) => r[0] ?? null);
+
+  const committed = usageRow?.count ?? 0;
+
+  // Sum up all in-flight reservations for this (talosId, resource, window).
+  const windowKey = windowStart.toISOString();
+  let pending = 0;
+  for (const r of _reservations.values()) {
+    if (
+      r.talosId === talosId &&
+      r.resource === resource &&
+      r.windowStart.toISOString() === windowKey
+    ) {
+      pending += r.count;
+    }
+  }
+
+  const projected = committed + pending + count;
+  if (projected > config.maxCount) {
+    return {
+      ok: false,
+      reservationId: "",
+      limit: config.maxCount,
+      remaining: Math.max(0, config.maxCount - committed - pending),
+      resetAt,
+      resource,
+    };
+  }
+
+  const reservationId = randomUUID();
+  _reservations.set(reservationId, { reservationId, talosId, resource, count, windowStart, createdAt: now });
+
+  return {
+    ok: true,
+    reservationId,
+    limit: config.maxCount,
+    remaining: Math.max(0, config.maxCount - projected),
+    resetAt,
+    resource,
+  };
+}
+
+/**
+ * Commit a previously reserved reservation, converting it to actual (durable)
+ * usage by calling checkAndIncrementQuota.  Returns ok:false when the
+ * reservationId is unknown (already committed or released).
+ */
+export async function commitReservation(
+  db: Db,
+  talosId: string,
+  resource: QuotaResource,
+  reservationId: string,
+): Promise<ReservationActionResult> {
+  const entry = _reservations.get(reservationId);
+  if (!entry || entry.talosId !== talosId || entry.resource !== resource) {
+    return { ok: false, reservationId };
+  }
+
+  // Remove the reservation before committing so a concurrent caller cannot
+  // double-count this slot if checkAndIncrementQuota is slow.
+  _reservations.delete(reservationId);
+
+  // Persist the usage increment for each unit reserved.
+  for (let i = 0; i < entry.count; i++) {
+    await checkAndIncrementQuota(db, talosId, resource);
+  }
+
+  return { ok: true, reservationId };
+}
+
+/**
+ * Release (cancel) a previously reserved reservation without recording any
+ * usage.  Idempotent: returns ok:true whether or not the entry existed.
+ */
+export async function releaseReservation(
+  talosId: string,
+  resource: QuotaResource,
+  reservationId: string,
+): Promise<ReservationActionResult> {
+  const entry = _reservations.get(reservationId);
+  if (!entry || entry.talosId !== talosId || entry.resource !== resource) {
+    // Already released or committed — treat as success (idempotent).
+    return { ok: true, reservationId };
+  }
+  _reservations.delete(reservationId);
+  return { ok: true, reservationId };
+}
+
+/**
+ * Remove reservations created in a window that has since expired.
+ * Call on a periodic tick in long-running services to prevent orphaned
+ * entries from blocking capacity in the next window.
+ */
+export function _pruneExpiredReservations(): number {
+  const now = new Date();
+  let pruned = 0;
+  for (const [id, entry] of _reservations) {
+    const windowEnd = nextWindowStart(entry.windowStart, "hourly"); // conservative 1-hour TTL
+    if (windowEnd < now) {
+      _reservations.delete(id);
+      pruned++;
+    }
+  }
+  return pruned;
+}
+
+/** Test-only: clear all in-flight reservations between test cases. */
+export function _resetReservationsForTests(): void {
+  _reservations.clear();
+}
 
 // ─── Reproducible Quota-Window Usage Statement ───────────────────────────────
 
