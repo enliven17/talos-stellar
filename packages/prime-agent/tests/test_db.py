@@ -100,6 +100,16 @@ class TestCommerceLifecycle:
 
         assert mock_db.count_pending_commerce_jobs() == 1
 
+    def test_get_commerce_jobs_is_bounded_and_excludes_payload(self, mock_db: LocalDB):
+        mock_db.add_commerce_job("job-1", "seller-a", "research", {"private": "payload"})
+        mock_db.add_commerce_job("job-2", "seller-b", "design", {"private": "payload"})
+
+        jobs = mock_db.get_commerce_jobs(limit=1)
+
+        assert len(jobs) == 1
+        assert jobs[0]["job_id"] == "job-2"
+        assert "payload" not in jobs[0]
+
     def test_prune_completed_payloads_keeps_financial_record(self, mock_db: LocalDB):
         mock_db.add_commerce_job("job-old", "seller", "research", {"private": "output"})
         mock_db.update_commerce_status("job-old", "completed")
