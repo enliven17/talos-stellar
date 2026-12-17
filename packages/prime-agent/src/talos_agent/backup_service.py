@@ -1127,6 +1127,7 @@ class BackupVerifier:
 __all__ = [
     "BACKUP_ENCRYPTION_LABEL",
     "BACKUP_FORMAT_VERSION",
+    "MAX_DECOMPRESSED_RESTORE_BYTES",
     "MAX_PLAINTEXT_BYTES",
     "BackupBusyError",
     "BackupError",
