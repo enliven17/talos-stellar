@@ -53,7 +53,7 @@
     "test": "vitest run",
     "test:examples": "vitest run tests/examples.smoke.test.ts",
     "typecheck:examples": "tsc --project tsconfig.examples.json",
-    "generate:types": "openapi-typescript \"../../web/tests/fixtures/openapi.snapshot.json\" -o \"src/generated-types.ts\"",
+    "generate:types": "openapi-typescript \"../../web/tests/fixtures/openapi.snapshot.json\" -o \"src/generated-types.ts\" && node scripts/add-provenance-header.mjs",
     "compat:exports": "node scripts/smoke-export-map.mjs",
     "compat:edge": "node scripts/smoke-edge.mjs",
     "compat:node-esm": "node scripts/smoke-node-esm.mjs",
