@@ -324,5 +324,26 @@ export interface ListJobsFilter {
 }
 
 export async function listJobs(filter: ListJobsFilter = {}): Promise<{ jobs: JobRecord[]; nextCursor: string | null }> {
-  const limit = Math.min(Math.max(filter.limit ?? jobsConfig.batchSize, 1), 100);
+  const limit = Math.min(Math.max(filter.limit ?? 50, 1), 200);
+  const conditions = [];
+  if (filter.status) conditions.push(eq(tlsJobs.status, filter.status));
+  if (filter.queue) conditions.push(eq(tlsJobs.queue, filter.queue));
+  if (filter.cursor) conditions.push(lt(tlsJobs.createdAt, new Date(filter.cursor)));
+
+  const rows = await db
+    .select()
+    .from(tlsJobs)
+    .where(conditions.length ? and(...conditions) : undefined)
+    .orderBy(desc(tlsJobs.createdAt))
+    .limit(limit + 1);
+
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  const nextCursor = hasMore ? page[page.length - 1]?.createdAt.toISOString() ?? null : null;
+  return { jobs: page.map(toRecord), nextCursor };
+}
+
+export async function getJob(jobId: string): Promise<JobRecord | null> {
+  const row = await db.select().from(tlsJobs).where(eq(tlsJobs.id, jobId)).limit(1).then((r) => r[0] ?? null);
+  return row ? toRecord(row) : null;
 }
