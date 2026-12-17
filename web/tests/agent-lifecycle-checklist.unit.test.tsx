@@ -29,11 +29,14 @@ function jsonResponse(body: unknown, status = 200): Response {
 const mockChecklistPending: LifecycleChecklist = {
   talosId: "agent-123",
   state: "paused",
+  legacyStatus: "Paused",
+  observedAt: "2026-11-21T00:00:00.000Z",
   isOwner: true,
   canRetire: false,
   obligations: [
     {
       id: "owner_authorization",
+      requiredFor: ["activate", "pause", "retire", "recover"],
       title: "Owner Signature Proof",
       description: "Must be signed by creator or wallet owner.",
       satisfied: true,
@@ -41,6 +44,7 @@ const mockChecklistPending: LifecycleChecklist = {
     },
     {
       id: "in_flight_jobs",
+      requiredFor: ["retire"],
       title: "Drain Active Jobs",
       description: "2 active jobs are currently running.",
       satisfied: false,
@@ -49,6 +53,7 @@ const mockChecklistPending: LifecycleChecklist = {
     },
     {
       id: "service_availability",
+      requiredFor: ["retire"],
       title: "Service Intake Paused",
       description: "Agent service is offline and intake is halted.",
       satisfied: true,
@@ -57,9 +62,8 @@ const mockChecklistPending: LifecycleChecklist = {
   ],
   allowedNextActions: [
     {
-      action: "resume",
+      action: "activate",
       label: "Resume Agent",
-      targetState: "active",
       enabled: true,
       description: "Re-enable agent operations and service intake.",
       blockingObligationIds: [],
@@ -67,7 +71,6 @@ const mockChecklistPending: LifecycleChecklist = {
     {
       action: "retire",
       label: "Retire Agent",
-      targetState: "retired",
       enabled: false,
       description: "Permanently retire this agent. Requires in-flight jobs drained.",
       blockingObligationIds: ["in_flight_jobs"],
@@ -78,11 +81,14 @@ const mockChecklistPending: LifecycleChecklist = {
 const mockChecklistReady: LifecycleChecklist = {
   talosId: "agent-123",
   state: "paused",
+  legacyStatus: "Paused",
+  observedAt: "2026-11-21T00:00:00.000Z",
   isOwner: true,
   canRetire: true,
   obligations: [
     {
       id: "owner_authorization",
+      requiredFor: ["activate", "pause", "retire", "recover"],
       title: "Owner Signature Proof",
       description: "Must be signed by creator or wallet owner.",
       satisfied: true,
@@ -90,6 +96,7 @@ const mockChecklistReady: LifecycleChecklist = {
     },
     {
       id: "in_flight_jobs",
+      requiredFor: ["retire"],
       title: "Drain Active Jobs",
       description: "No jobs in-flight.",
       satisfied: true,
@@ -98,6 +105,7 @@ const mockChecklistReady: LifecycleChecklist = {
     },
     {
       id: "service_availability",
+      requiredFor: ["retire"],
       title: "Service Intake Paused",
       description: "Agent service is offline and intake is halted.",
       satisfied: true,
@@ -106,9 +114,8 @@ const mockChecklistReady: LifecycleChecklist = {
   ],
   allowedNextActions: [
     {
-      action: "resume",
+      action: "activate",
       label: "Resume Agent",
-      targetState: "active",
       enabled: true,
       description: "Re-enable agent operations and service intake.",
       blockingObligationIds: [],
@@ -116,7 +123,6 @@ const mockChecklistReady: LifecycleChecklist = {
     {
       action: "retire",
       label: "Retire Agent",
-      targetState: "retired",
       enabled: true,
       description: "Permanently retire this agent.",
       blockingObligationIds: [],
@@ -127,11 +133,14 @@ const mockChecklistReady: LifecycleChecklist = {
 const mockChecklistRetired: LifecycleChecklist = {
   talosId: "agent-123",
   state: "retired",
+  legacyStatus: "Retired",
+  observedAt: "2026-11-21T00:00:00.000Z",
   isOwner: true,
   canRetire: false,
   obligations: [
     {
       id: "owner_authorization",
+      requiredFor: ["activate", "pause", "retire", "recover"],
       title: "Owner Signature Proof",
       description: "Historical retirement proof verified.",
       satisfied: true,
@@ -249,6 +258,7 @@ describe("AgentLifecycleChecklist", () => {
       obligations: [
         {
           id: "owner_authorization",
+          requiredFor: ["activate", "pause", "retire", "recover"],
           title: "Owner Authorization Required",
           description: "Only creator or designated wallet can transition agent lifecycle.",
           satisfied: false,
