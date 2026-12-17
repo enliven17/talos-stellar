@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { WalletGate, useWallet } from "@/components/wallet-gate";
+import { useSearchParams } from "next/navigation";
 import { AgentAvatar } from "@/components/agent-avatar";
 import { LazyFinancialProjectionChart } from "@/components/lazy-financial-projection-chart";
 import { FinancialSnapshotBadge, FinancialMetricValue } from "@/components/financial-state";
@@ -105,26 +106,52 @@ export function DashboardClient() {
 
 function DashboardLoader() {
   const { address } = useWallet();
+  const searchParams = useSearchParams();
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
+
+  // Retrieve saved scroll position
+  const getSavedScroll = () => {
+    const saved = sessionStorage.getItem('dashboardScrollY');
+    const pos = saved ? parseInt(saved, 10) : 0;
+    return isNaN(pos) ? 0 : pos;
+  };
 
   const fetchData = useCallback(async () => {
     if (!address) return;
     setLoading(true);
     try {
-      const res = await fetch(`/api/dashboard?wallet=${encodeURIComponent(address)}`);
+      // Include any URL-backed filters in the request
+      const filterParams = [];
+      for (const [key, value] of searchParams.entries()) {
+        // wallet is set explicitly above; never let a URL param override it
+        if (value && key !== "wallet") filterParams.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
+      }
+      const filterQuery = filterParams.length ? `&${filterParams.join('&')}` : '';
+      const res = await fetch(`/api/dashboard?wallet=${encodeURIComponent(address)}${filterQuery}`);
       if (res.ok) {
         setData(await res.json());
       }
     } finally {
       setLoading(false);
     }
-  }, [address]);
+  }, [address, searchParams]);
 
-  // Initial load
+  // Initial load and restore scroll after data is set
   useEffect(() => {
     fetchData();
   }, [fetchData]);
+
+  useEffect(() => {
+    if (data) {
+      const y = getSavedScroll();
+      window.scrollTo(0, y);
+    }
+    // Save scroll on unmount or navigation away
+    return () => {
+      sessionStorage.setItem('dashboardScrollY', window.scrollY.toString());
+    };
+  }, [data]);
 
   // SSE: auto-refresh when the agent creates approvals or logs activities
   useEffect(() => {
