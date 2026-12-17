@@ -35,6 +35,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from talos_agent.policy.actions import KNOWN_ACTIONS
+from talos_agent.policy.patterns import PolicyPatternError, compile_glob
 from talos_agent.policy.schema import (
     ActionDigestMismatchError,
     ActionSpec,
@@ -150,7 +151,10 @@ def _evaluate_condition(condition: MatchCondition, spec: ActionSpec) -> bool:
 
 def _match_glob(pattern: str, text: str) -> bool:
     """Match text against a validated policy glob pattern."""
-    return compile_glob(pattern).fullmatch(text) is not None
+    try:
+        return compile_glob(pattern).fullmatch(text) is not None
+    except PolicyPatternError:
+        return False
 
 
 def _trace_condition(condition: MatchCondition, spec: ActionSpec) -> ConditionTrace:

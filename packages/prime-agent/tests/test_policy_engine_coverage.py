@@ -10,6 +10,11 @@ from __future__ import annotations
 import pytest
 
 from talos_agent.policy.engine import PolicyEngine, _evaluate_condition, _match_glob
+from talos_agent.policy.patterns import (
+    PolicyPatternError,
+    _compile_glob_cached,
+    compile_glob,
+)
 from talos_agent.policy.schema import ActionSpec, MatchCondition
 
 
@@ -74,6 +79,24 @@ class TestRegexAndUnknownOperators:
 
 
 class TestGlobMatching:
+    @pytest.mark.parametrize("pattern", [["purchase_*"], "["])
+    def test_invalid_glob_patterns_are_rejected(self, pattern):
+        with pytest.raises(PolicyPatternError, match="Invalid glob pattern"):
+            MatchCondition("action", "glob", pattern)
+
+    def test_compiled_patterns_are_reused_and_cache_is_bounded(self):
+        _compile_glob_cached.cache_clear()
+        try:
+            assert compile_glob("reuse-*") is compile_glob("reuse-*")
+
+            for index in range(_compile_glob_cached.cache_info().maxsize + 1):
+                _compile_glob_cached(f"pattern-{index}")
+
+            cache_info = _compile_glob_cached.cache_info()
+            assert cache_info.currsize == cache_info.maxsize
+        finally:
+            _compile_glob_cached.cache_clear()
+
     def test_star_does_not_cross_path_separators(self):
         assert _match_glob("a/*", "a/b") is True
         assert _match_glob("a/*", "a/b/c") is False
