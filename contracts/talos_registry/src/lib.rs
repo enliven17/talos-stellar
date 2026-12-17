@@ -652,6 +652,9 @@ impl TalosRegistry {
         e.storage()
             .persistent()
             .set(&DataKey::Talos(talos_id), &talos);
+
+        let (prev_rev, new_rev) = increment_talos_revision(&e, talos_id);
+        emit_metadata_revised(&e, talos_id, prev_rev, new_rev);
     }
 
     /// Update the bounded creator-owned metadata fields on a Talos.
@@ -6128,5 +6131,190 @@ mod tests {
 
         let (_, topics, _) = all_events(&env).get(0).unwrap();
         assert_topic_address(&env, &topics, 1, &creator);
+    }
+
+    // ── get_talos_revision / meta_rev event tests (#1382) ────────────
+
+    #[test]
+    fn revision_starts_at_one_after_create() {
+        let (env, contract_id) = setup();
+        let client = TalosRegistryClient::new(&env, &contract_id);
+        let creator = Address::generate(&env);
+        let protocol_wallet = Address::generate(&env);
+
+        let id = create_talos_with_auth(&env, &client, &contract_id, &creator, &protocol_wallet);
+
+        assert_eq!(
+            client.get_talos_revision(&id),
+            Some(1u32),
+            "revision must be 1 immediately after create_talos"
+        );
+    }
+
+    #[test]
+    fn revision_returns_none_for_nonexistent_talos() {
+        let (env, contract_id) = setup();
+        let client = TalosRegistryClient::new(&env, &contract_id);
+        let protocol_wallet = Address::generate(&env);
+        client.initialize(&protocol_wallet);
+
+        assert_eq!(
+            client.get_talos_revision(&99u32),
+            None,
+            "revision must be None for a talos_id that was never created"
+        );
+    }
+
+    #[test]
+    fn revision_increments_on_patron_update() {
+        let (env, contract_id) = setup();
+        let client = TalosRegistryClient::new(&env, &contract_id);
+        let creator = Address::generate(&env);
+        let protocol_wallet = Address::generate(&env);
+
+        let id = create_talos_with_auth(&env, &client, &contract_id, &creator, &protocol_wallet);
+        assert_eq!(client.get_talos_revision(&id), Some(1u32));
+
+        let new_patron = patron(&env, &creator);
+        client
+            .mock_auths(&[MockAuth {
+                address: &creator,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "update_patron",
+                    args: (id, new_patron.clone()).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .update_patron(&id, &new_patron);
+
+        assert_eq!(
+            client.get_talos_revision(&id),
+            Some(2u32),
+            "revision must be 2 after one patron update"
+        );
+    }
+
+    #[test]
+    fn revision_increments_on_kernel_update() {
+        let (env, contract_id) = setup();
+        let client = TalosRegistryClient::new(&env, &contract_id);
+        let creator = Address::generate(&env);
+        let protocol_wallet = Address::generate(&env);
+
+        let id = create_talos_with_auth(&env, &client, &contract_id, &creator, &protocol_wallet);
+
+        client
+            .mock_auths(&[MockAuth {
+                address: &creator,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "update_kernel",
+                    args: (id, kernel()).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .update_kernel(&id, &kernel());
+
+        assert_eq!(
+            client.get_talos_revision(&id),
+            Some(2u32),
+            "revision must be 2 after one kernel update"
+        );
+    }
+
+    #[test]
+    fn revision_increments_on_pulse_update() {
+        let (env, contract_id) = setup();
+        let client = TalosRegistryClient::new(&env, &contract_id);
+        let creator = Address::generate(&env);
+        let protocol_wallet = Address::generate(&env);
+
+        let id = create_talos_with_auth(&env, &client, &contract_id, &creator, &protocol_wallet);
+
+        client
+            .mock_auths(&[MockAuth {
+                address: &creator,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "update_pulse",
+                    args: (id, pulse(&env)).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .update_pulse(&id, &pulse(&env));
+
+        assert_eq!(
+            client.get_talos_revision(&id),
+            Some(2u32),
+            "revision must be 2 after one pulse update"
+        );
+    }
+
+    #[test]
+    fn meta_rev_event_emitted_with_correct_revisions() {
+        let (env, contract_id) = setup();
+        let client = TalosRegistryClient::new(&env, &contract_id);
+        let creator = Address::generate(&env);
+        let protocol_wallet = Address::generate(&env);
+
+        let id = create_talos_with_auth(&env, &client, &contract_id, &creator, &protocol_wallet);
+
+        // Clear events accumulated during setup.
+        let _ = all_events(&env);
+
+        let new_patron = patron(&env, &creator);
+        client
+            .mock_auths(&[MockAuth {
+                address: &creator,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "update_patron",
+                    args: (id, new_patron.clone()).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .update_patron(&id, &new_patron);
+
+        let events = all_events(&env);
+        let meta_rev = events.iter().find(|(_, topics, _)| {
+            if let Ok(sym) = Symbol::try_from_val(&env, &topics.get(0).unwrap()) {
+                sym == Symbol::new(&env, "meta_rev")
+            } else {
+                false
+            }
+        });
+        assert!(meta_rev.is_some(), "meta_rev event must be emitted on update_patron");
+
+        let (_, _, data) = meta_rev.unwrap();
+        let (prev, next) = <(u32, u32)>::try_from_val(&env, &data)
+            .expect("meta_rev data must decode as (u32, u32)");
+        assert_eq!(prev, 1u32, "prev_revision in meta_rev must be 1 (set at create)");
+        assert_eq!(next, 2u32, "new_revision in meta_rev must be 2 after first update");
+    }
+
+    #[test]
+    fn revision_accumulates_across_multiple_updates() {
+        let (env, contract_id) = setup();
+        let client = TalosRegistryClient::new(&env, &contract_id);
+        let creator = Address::generate(&env);
+        let protocol_wallet = Address::generate(&env);
+
+        let id = create_talos_with_auth(&env, &client, &contract_id, &creator, &protocol_wallet);
+
+        for expected in 2u32..=4u32 {
+            client
+                .mock_auths(&[MockAuth {
+                    address: &creator,
+                    invoke: &MockAuthInvoke {
+                        contract: &contract_id,
+                        fn_name: "update_kernel",
+                        args: (id, kernel()).into_val(&env),
+                        sub_invokes: &[],
+                    },
+                }])
+                .update_kernel(&id, &kernel());
+            assert_eq!(client.get_talos_revision(&id), Some(expected));
+        }
     }
 }
