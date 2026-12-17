@@ -10,7 +10,12 @@ import sqlite3
 from typing import TYPE_CHECKING, Any
 
 from talos_agent.adapters.base import BaseSocialAdapter, ChannelCapabilities
-from talos_agent.adapters.diagnostics import CapabilityReport, CapabilityReporter
+from talos_agent.adapters.diagnostics import (
+    AdapterPauseController,
+    CapabilityReport,
+    CapabilityReporter,
+    PauseReport,
+)
 
 if TYPE_CHECKING:
     from talos_agent.adapters.capability import AdapterSandbox
@@ -375,6 +380,12 @@ class AdapterReloadPreview:
 class AdapterRegistry:
     """Holds all registered channel adapters and routes publishing calls.
 
+    A :class:`~talos_agent.adapters.diagnostics.AdapterPauseController` is
+    embedded so that callers can pause a single adapter's publications without
+    affecting any other adapter.  In-flight sends that were started before the
+    pause was issued are tracked via the controller and can be resolved once
+    their outcome is known.
+
     A :class:`~talos_agent.adapters.diagnostics.CapabilityReporter` is
     embedded so callers can retrieve a full capability negotiation report and
     keep unavailable adapters out of autonomous tool selection.
@@ -416,6 +427,7 @@ class AdapterRegistry:
         # ``publish()`` writes the intent before the adapter runs and updates it
         # after; when absent, ``publish()`` is a thin adapter lookup.
         self._intent_store = intent_store
+        self.pause_controller: AdapterPauseController = AdapterPauseController()
 
     @property
     def recovery_queue(self) -> AdapterRecoveryQueue | None:
@@ -564,6 +576,33 @@ class AdapterRegistry:
         before passing adapter capabilities to the agent's tool chooser.
         """
         return CapabilityReporter(self).report()
+
+    # ── Pause helpers ─────────────────────────────────────────────────────────
+
+    def pause(self, channel: str) -> None:
+        """Stop new publications for *channel*.
+
+        The pause is adapter-specific: all other registered adapters continue
+        to operate normally.  Calling pause on an already-paused adapter is a
+        no-op.
+        """
+        self.pause_controller.pause(channel)
+
+    def resume(self, channel: str) -> None:
+        """Resume publications for *channel*."""
+        self.pause_controller.resume(channel)
+
+    def is_paused(self, channel: str) -> bool:
+        """Return ``True`` if *channel* is currently paused."""
+        return self.pause_controller.is_paused(channel)
+
+    def pause_report(self, channel: str) -> PauseReport:
+        """Return the in-flight outcome report for *channel*.
+
+        The report lists every send recorded while the adapter was pausing and
+        its resolved outcome (if known), plus the current pause state.
+        """
+        return self.pause_controller.in_flight_report(channel)
 
     def __len__(self) -> int:
         return len(self._adapters)
