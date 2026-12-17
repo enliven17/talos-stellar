@@ -38,7 +38,7 @@ export function registerConsumer<TPayload = unknown>(
 
   // Infer ID from function name if meaningful (exclude anonymous/spy/mock names)
   const inferredId =
-    consumer.name && !["", "anonymous", "spy", "mockConstructor"].includes(consumer.name)
+    consumer.name && !["", "anonymous", "spy", "mockConstructor", "Mock"].includes(consumer.name)
       ? consumer.name
       : undefined;
 
