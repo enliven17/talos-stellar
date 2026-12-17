@@ -391,7 +391,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
   private readonly queueOverflow: "drop-oldest" | "drop-newest" | "error";
   private readonly pauseResolvers: Array<() => void> = [];
   private paused = false;
-  private droppedEventCount = 0;
+  private droppedEvents = 0;
   private readonly waitingResolvers: Array<
     (entry: QueueEntry<TrackJobEvent, CommerceJob>) => void
   > = [];
@@ -549,7 +549,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
   }
 
   get droppedEventCount(): number {
-    return this.droppedEventCount;
+    return this.droppedEvents;
   }
 
   // ── Queue Management ────────────────────────────────────────────────────────
@@ -561,11 +561,11 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     if (entry.kind === "value") {
       if (this.queue.filter((queued) => queued.kind === "value").length >= this.queueMaxSize) {
         if (this.queueOverflow === "drop-newest") {
-          this.droppedEventCount += 1;
+          this.droppedEvents += 1;
           return;
         }
         if (this.queueOverflow === "error") {
-          this.droppedEventCount += 1;
+          this.droppedEvents += 1;
           this.handleAbort(
             new JobTrackAbortedError(
               this.jobId,
@@ -577,7 +577,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
         const oldest = this.queue.findIndex((queued) => queued.kind === "value");
         if (oldest >= 0) {
           this.queue.splice(oldest, 1);
-          this.droppedEventCount += 1;
+          this.droppedEvents += 1;
         }
       }
     }
