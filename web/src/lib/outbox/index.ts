@@ -9,7 +9,8 @@
  *
  * See web/OUTBOX.md for configuration, operational signals, and rollback.
  */
-export { writeOutboxEvent, getEvent, getConsumerDeliveries, listEvents, requeue, summarizeDeadLetters } from "./store";
+export { writeOutboxEvent, getEvent, getConsumerDeliveries, listEvents, requeue, summarizeDeadLetters, getLagDiagnostics, quarantine } from "./store";
+export type { ConsumerLagStats, LagDiagnostics } from "./store";
 export {
   toDeadLetterView,
   sanitizeOutboxError,
@@ -19,7 +20,10 @@ export {
 } from "./dead-letter";
 export type { DeadLetterView, DeadLetterSummary, DeadLetterQuery } from "./dead-letter";
 export { registerConsumer, getRegisteredConsumers } from "./registry";
-export { dispatchOnce } from "./dispatcher";
+export type { ConsumerRegistrationOptions } from "./registry";
+export { registerPayloadSchema, validatePayload, MAX_VALIDATION_ISSUES } from "./payload-schema";
+export type { PayloadSchemaDeclaration, PayloadValidationResult } from "./payload-schema";
+export { dispatchOnce, extractAndValidatePayloadVersion, UnsupportedPayloadVersionError } from "./dispatcher";
 export { runOutboxReplay } from "./replay-harness";
 export type {
   DuplicateEffectReport,
@@ -29,7 +33,7 @@ export type {
   ReplayOptions,
   ReplayReport,
 } from "./replay-harness";
-export { outboxConfig, OUTBOX_ENABLED } from "./config";
+export { outboxConfig, OUTBOX_ENABLED, DEFAULT_OUTBOX_PAYLOAD_VERSION, DEFAULT_SUPPORTED_PAYLOAD_VERSIONS } from "./config";
 export type {
   Consumer,
   DispatchSummary,
@@ -37,6 +41,8 @@ export type {
   OutboxConsumerStatus,
   OutboxEvent,
   OutboxStatus,
+  PayloadValidationIssue,
+  PayloadValidationSummary,
   RegisterConsumerOptions,
   RegisteredConsumer,
   WriteEventInput,

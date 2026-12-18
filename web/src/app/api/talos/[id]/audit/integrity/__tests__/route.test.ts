@@ -37,7 +37,8 @@ function makeRequest(id: string) {
   );
 }
 
-const NOW = new Date("2025-06-01T12:00:00.000Z");
+// The route reads the real clock, so fixtures are relative to it.
+const NOW = new Date();
 const FRESH_TS = new Date(NOW.getTime() - 10 * 60 * 1_000); // 10 min ago
 const STALE_TS = new Date(NOW.getTime() - 2 * 60 * 60 * 1_000); // 2 hours ago
 

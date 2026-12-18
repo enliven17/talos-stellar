@@ -15,7 +15,6 @@ import {
 import { and, or, eq, desc, lt } from "drizzle-orm";
 import { logger } from "@/lib/logger";
 import { z } from "zod/v4";
-import { parseBody } from "@/lib/schemas";
 import { deriveSigningKeyId, encryptSecret } from "@/lib/webhooks/signing";
 import { validateUrl } from "@/lib/security/ssrf";
 import { parseJsonBody as parseBody, performDestinationHandshake } from "@/lib/webhooks/verification";
@@ -138,6 +137,7 @@ async function _POST(request: NextRequest) {
         description: subscription.description,
         active: subscription.active,
         signatureVersion: subscription.signatureVersion,
+        destinationVerification: verification,
         activeKeyId: deriveSigningKeyId(data.secret),
         rotationActive: false,
         createdAt: subscription.createdAt,
@@ -200,6 +200,9 @@ async function _GET(request: NextRequest) {
         description: tlsWebhookSubscriptions.description,
         active: tlsWebhookSubscriptions.active,
         signatureVersion: tlsWebhookSubscriptions.signatureVersion,
+        destinationVerificationStatus: tlsWebhookSubscriptions.destinationVerificationStatus,
+        destinationVerifiedAt: tlsWebhookSubscriptions.destinationVerifiedAt,
+        destinationVerificationExpiresAt: tlsWebhookSubscriptions.destinationVerificationExpiresAt,
         secretRotatedAt: tlsWebhookSubscriptions.secretRotatedAt,
         previousSecretExpiresAt: tlsWebhookSubscriptions.previousSecretExpiresAt,
         createdAt: tlsWebhookSubscriptions.createdAt,

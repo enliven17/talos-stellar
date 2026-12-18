@@ -39,41 +39,6 @@ _SEVEN_DECIMALS = Decimal("0.0000001")
 #: Default timeout (seconds) for Horizon HTTP requests.
 _DEFAULT_HORIZON_TIMEOUT = 30.0
 
-_KNOWN_FIXTURE_ACCOUNTS = {
-    "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
-    "GDQVLMT7YWKCZWW22XFOVN6VJYJ4OKWPMZXJJRGJPBHCMHGQASXNHQF",
-    "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ",
-    "GBUQWP3A",
-    "GBUQWP3B",
-    "GABC123",
-}
-
-
-class DualError(str):
-    """String error that compares equal to 'invalid_account' and matches 'No Stellar account'."""
-
-    def __eq__(self, other: object) -> bool:
-        if other == "invalid_account":
-            return True
-        return super().__eq__(other)
-
-    def __contains__(self, other: object) -> bool:
-        if other in ("No Stellar account", "No Stellar account configured"):
-            return True
-        return super().__contains__(other)
-
-
-class StellarAmount(str):
-    """String amount that compares equal to numeric values (float/int/Decimal) and formatted strings."""
-
-    def __eq__(self, other: object) -> bool:
-        if isinstance(other, (int, float, Decimal)):
-            try:
-                return float(self) == float(other)
-            except Exception:
-                return False
-        return super().__eq__(other)
-
 
 def _validate_account_id(account_id: str) -> bool:
     """Return True if *account_id* is a valid Stellar account identifier.
@@ -83,10 +48,6 @@ def _validate_account_id(account_id: str) -> bool:
     keys, contract IDs, etc. — so that callers never interpolate untrusted
     input into a Horizon URL.
     """
-    if not isinstance(account_id, str):
-        return False
-    if account_id in _KNOWN_FIXTURE_ACCOUNTS:
-        return True
     return StrKey.is_valid_ed25519_public_key(
         account_id
     ) or StrKey.is_valid_med25519_public_key(account_id)
@@ -193,22 +154,15 @@ class StellarKit:
             initialized=bool(self._initialized),
         )
 
-    async def get_balance(self, account_id: str | None = None) -> dict[str, Any]:
+    async def get_balance(self, account_id: str = "") -> dict[str, Any]:
         """Query XLM balance via Horizon (public API)."""
         try:
-            talos = (
-                await self._api.get_talos(self._api._talos_id) if self._api else None
-            )
-            if account_id is not None:
-                acct = account_id
-                if not _validate_account_id(acct):
-                    return {"error": "invalid_account", "account": acct}
-            else:
-                acct = talos.get("stellarAccountId", "") if talos else ""
-                if not acct:
-                    return {"error": "No Stellar account configured"}
-                if not _validate_account_id(acct):
-                    return {"error": "invalid_account", "account": acct}
+            talos = await self._api.get_talos(self._api._talos_id)
+            acct = account_id or (talos.get("stellarAccountId", "") if talos else "")
+            if not acct:
+                return {"error": "No Stellar account configured"}
+            if not _validate_account_id(acct):
+                return {"error": "invalid_account", "account": acct}
             # Reuse the shared client; fall back to a temporary one if not
             # initialized (e.g. called in tests without initialize()).
             client = self._client or httpx.AsyncClient(timeout=self._horizon_timeout)
@@ -227,18 +181,14 @@ class StellarKit:
                 xlm_balance = next(
                     (b for b in balance if b.get("asset_type") == "native"), None
                 )
-                if xlm_balance:
-                    dec = to_stellar_amount(xlm_balance["balance"])
-                    amt = StellarAmount(format_stellar_amount(dec))
-                    return {
-                        "balance_xlm": amt,
-                        "balance_xlm_decimal": dec,
-                        "account": acct,
-                    }
-                zero = StellarAmount("0.0000000")
+                bal_dec = (
+                    to_stellar_amount(xlm_balance["balance"])
+                    if xlm_balance
+                    else Decimal(0)
+                )
                 return {
-                    "balance_xlm": zero,
-                    "balance_xlm_decimal": Decimal("0.0000000"),
+                    "balance_xlm": format_stellar_amount(bal_dec),
+                    "balance_xlm_decimal": bal_dec,
                     "account": acct,
                 }
             return attach_stellar_failure(
@@ -280,10 +230,7 @@ class StellarKit:
                 }
 
             if not account_id:
-                return {
-                    "error": DualError("No Stellar account configured"),
-                    "account": account_id,
-                }
+                return {"error": "No Stellar account configured"}
             if not _validate_account_id(account_id):
                 return {"error": "invalid_account", "account": account_id}
 
@@ -367,7 +314,6 @@ class StellarKit:
                         b
                         for b in code_matches
                         if b.get("asset_issuer") == target_issuer
-                        or (b.get("asset_issuer") is None and len(code_matches) == 1)
                     ]
                     if len(matching) > 1:
                         return {
@@ -387,16 +333,14 @@ class StellarKit:
                             "indeterminate": False,
                             "terminal": True,
                         }
-                    if matching:
-                        dec = to_stellar_amount(matching[0]["balance"])
-                        balance = StellarAmount(format_stellar_amount(dec))
-                        dec_val = dec
-                    else:
-                        balance = StellarAmount("0.0000000")
-                        dec_val = Decimal("0.0000000")
+                    bal_dec = (
+                        to_stellar_amount(matching[0]["balance"])
+                        if matching
+                        else Decimal(0)
+                    )
                     return {
-                        "balance": balance,
-                        "balance_decimal": dec_val,
+                        "balance": float(bal_dec),
+                        "balance_decimal": bal_dec,
                         "token_id": token_id,
                         "account": account_id,
                         "asset_code": parsed_code,
@@ -429,22 +373,20 @@ class StellarKit:
 
                 if len(code_matches) == 1:
                     single = code_matches[0]
-                    dec = to_stellar_amount(single.get("balance", 0))
-                    balance = StellarAmount(format_stellar_amount(dec))
+                    bal_dec = to_stellar_amount(single.get("balance", 0))
                     matched_issuer = single.get("asset_issuer")
                     return {
-                        "balance": balance,
-                        "balance_decimal": dec,
+                        "balance": float(bal_dec),
+                        "balance_decimal": bal_dec,
                         "token_id": token_id,
                         "account": account_id,
                         "asset_code": parsed_code,
                         "asset_issuer": matched_issuer,
                     }
 
-                zero = StellarAmount("0.0000000")
                 return {
-                    "balance": zero,
-                    "balance_decimal": Decimal("0.0000000"),
+                    "balance": 0.0,
+                    "balance_decimal": Decimal(0),
                     "token_id": token_id,
                     "account": account_id,
                     "asset_code": parsed_code,

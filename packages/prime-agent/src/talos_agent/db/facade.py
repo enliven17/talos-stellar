@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from talos_agent.db.migrations import DB_PATH, run_migrations
+from talos_agent.db.redacted_export import RedactedStateExport, build_redacted_export
 from talos_agent.db.repos import (
     ActivityRepo,
     CommerceRepo,
@@ -45,7 +46,8 @@ class LocalDB:
     a verification call through to it.
     """
 
-    def __init__(self, path: Path = DB_PATH, *, timeout_ms: int = 5000):
+    def __init__(self, path: Path | str = DB_PATH, *, timeout_ms: int = 5000):
+        path = Path(path)
         self._path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(path))
@@ -93,7 +95,9 @@ class LocalDB:
 
     # ── Scheduler execution identities ───────────────────────────────────
 
-    def reserve_task_execution(self, task_name: str, owner_id: str | None = None) -> dict | None:
+    def reserve_task_execution(
+        self, task_name: str, owner_id: str | None = None
+    ) -> dict | None:
         return self._executions.reserve(task_name, owner_id)
 
     def finish_task_execution(self, execution_id: str, status: str) -> None:
@@ -586,11 +590,18 @@ class LocalDB:
         Separates private content from financial and audit records.
         """
         from talos_agent.db.retention import preview_state_retention
+
         return preview_state_retention(
             self._conn,
             record_class_filter=record_class,
             cutoff_iso=cutoff_iso,
         )
+
+    # ── Redacted State Export ─────────────────────────────────────────────
+
+    def redacted_export(self) -> RedactedStateExport:
+        """Allow-listed, secret-free snapshot of local state for support (#1568)."""
+        return build_redacted_export(self._conn)
 
     # ── Cleanup ───────────────────────────────────────────────────────────
 
@@ -634,3 +645,13 @@ class LocalDB:
         limit: int = 20,
     ) -> list[sqlite3.Row]:
         return self._replay.list_replay_sessions(talos_id, limit)
+
+
+class DbFacade:
+    """Read-only support view over an existing :class:`LocalDB` (#1568)."""
+
+    def __init__(self, db: LocalDB) -> None:
+        self._db = db
+
+    def redacted_export(self) -> RedactedStateExport:
+        return self._db.redacted_export()

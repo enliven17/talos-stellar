@@ -26,16 +26,24 @@ def _deps():
     return _context.resolve(globals())
 
 
-_TIMEOUT = 90  # seconds
-_DEFAULT_TIMEOUT = 90.0
-_publish_timeout = _DEFAULT_TIMEOUT
-_MAX_ERROR_CHARS = LOG_TEXT_MAX_CHARS
+# Default timeout in seconds; overridden at runtime by the
+# ``publish_timeout_seconds`` setting (env ``TALOS_PUBLISH_TIMEOUT``).
+_DEFAULT_TIMEOUT = 90
+_TIMEOUT = _DEFAULT_TIMEOUT  # kept for callers that import the old name
+
+# Resolved at build_all_tools() time from Settings.publish_timeout_seconds.
+_publish_timeout: float = _DEFAULT_TIMEOUT
 
 
 def set_publish_timeout(timeout: float) -> None:
-    """Set the module-level publishing timeout."""
+    """Set the publishing tool timeout, validated via http.validate_tool_timeout."""
+    from talos_agent.http import validate_tool_timeout
+
     global _publish_timeout
-    _publish_timeout = float(timeout)
+    _publish_timeout = validate_tool_timeout(timeout)
+
+
+_MAX_ERROR_CHARS = LOG_TEXT_MAX_CHARS
 
 
 def _publish_safe(fn: Callable) -> Callable:

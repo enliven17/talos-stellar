@@ -1155,3 +1155,18 @@ class TestMiddlewareSingleton:
         engine = PolicyEngine()
         m = init_policy_middleware(engine)
         assert get_policy_middleware() is m
+
+
+def test_every_registered_tool_is_a_known_policy_action():
+    """Deny-unknown must not silently block a registered tool."""
+    import importlib
+    import pkgutil
+
+    import talos_agent.tools as tools_pkg
+    from talos_agent.policy.actions import KNOWN_ACTIONS
+    from talos_agent.tools.registry import registry
+
+    for module in pkgutil.iter_modules(tools_pkg.__path__):
+        importlib.import_module(f"talos_agent.tools.{module.name}")
+    names = {tool.name for tool in registry.all_tools()}
+    assert names - KNOWN_ACTIONS == set()

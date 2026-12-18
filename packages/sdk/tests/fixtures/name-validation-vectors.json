@@ -31,7 +31,7 @@
       "description": "Minimum length (3 chars)"
     },
     {
-      "name": "a".repeat(32),
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "description": "Maximum length (32 chars)"
     },
     {
@@ -51,8 +51,8 @@
       "description": "All digits"
     },
     {
-      "name": "x0",
-      "description": "Single letter and digit"
+      "name": "x0y",
+      "description": "Letters around a digit (2-char names are below the 3-char minimum)"
     }
   ],
   "invalid_names": [
@@ -72,7 +72,7 @@
       "description": "Empty string"
     },
     {
-      "name": "a".repeat(33),
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "reason": "too_long",
       "description": "Exceeds maximum length (33 chars)"
     },

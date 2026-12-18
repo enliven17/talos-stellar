@@ -63,3 +63,8 @@ export function buildOwnerTransferPreview(
     previewedAt: now.toISOString(),
   };
 }
+
+/** Canonical message the current owner signs to authorise a transfer. */
+export function ownerTransferMessage(id: string, expectedOwner: string, newOwner: string): string {
+  return `owner-transfer:${id}:${expectedOwner}:${newOwner}`;
+}
