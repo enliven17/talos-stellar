@@ -174,14 +174,17 @@ describe("Subpath exports — esbuild metafile bundles", () => {
   );
 
   it(
-    "keeps every subpath bundle a small fraction of the client bundle",
+    "keeps every subpath bundle a small fraction of the root barrel bundle",
     async () => {
       const client = await bundle("src/client.ts");
       expect(client.inputs.filter((input) => input.includes("stellar-sdk"))).not.toEqual([]);
+      // @stellar/stellar-sdk 17 tree-shakes client.ts down to ~130 kB, so the
+      // size control is the root barrel the subpaths exist to avoid.
+      const barrel = await bundle("src/index.ts");
 
       for (const subpath of REQUIRED_SUBPATHS) {
         const meta = await bundle(`src/${ENTRY_MODULES.get(subpath) as string}`);
-        expect(meta.bytes).toBeLessThan(client.bytes / 10);
+        expect(meta.bytes).toBeLessThan(barrel.bytes / 10);
       }
     },
     BUNDLE_TIMEOUT_MS,

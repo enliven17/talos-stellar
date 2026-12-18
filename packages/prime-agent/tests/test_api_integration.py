@@ -26,7 +26,7 @@ class TestTalosAPIClientRetry:
         mock_response = {
             "id": "test-talos",
             "name": "Test Agent",
-            "stellarAccountId": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            "stellarAccountId": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
         }
         respx.get("http://test.local/api/talos/test-talos").mock(
             return_value=Response(200, json=mock_response)
@@ -312,7 +312,7 @@ class TestWalletOperations:
         """GET wallet returns wallet ID and address."""
         mock_response = {
             "walletId": "circle-wallet-789",
-            "publicKey": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            "publicKey": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             "address": "0x742d35Cc6634C0532925a3b844Bc9e7595f42bE",
         }
         respx.get("http://test.local/api/talos/test-talos-id/wallet").mock(
@@ -330,7 +330,7 @@ class TestWalletOperations:
         """POST wallet creates new wallet if none exists."""
         mock_response = {
             "walletId": "circle-wallet-new",
-            "publicKey": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            "publicKey": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
         }
         respx.post("http://test.local/api/talos/test-talos-id/wallet").mock(
             return_value=Response(201, json=mock_response)
@@ -350,7 +350,7 @@ class TestPaymentSigning:
         """POST sign returns payment header for x402 transfer."""
         mock_response = {
             "paymentHeader": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
-            "from": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            "from": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
         }
         respx.post("http://test.local/api/talos/test-talos-id/sign").mock(
             return_value=Response(200, json=mock_response)
@@ -363,7 +363,7 @@ class TestPaymentSigning:
         )
         assert result is not None
         assert "paymentHeader" in result
-        assert result["from"] == "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV"
+        assert result["from"] == "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
 
     @pytest.mark.asyncio
     @respx.mock
@@ -394,7 +394,7 @@ class TestCommerceFlow:
         """GET service returns 402 Payment Required with payment details."""
         mock_response = {
             "price": 10.50,
-            "payee": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            "payee": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             "token": "GBBD47UZQ5PBC4MUE4BBQWBW6IM5I46UYOWMUSFA67YPPY権",
             "chainId": 280,
         }
@@ -721,7 +721,7 @@ class TestServiceRegistration:
             service_name="Playbook Generation",
             description="Generate custom GTM playbooks",
             price=20.0,
-            wallet_address="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            wallet_address="GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
         )
         assert result is not None
         assert result["serviceName"] == "Playbook Generation"

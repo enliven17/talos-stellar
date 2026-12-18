@@ -50,11 +50,28 @@ Administrators can inspect attempt history via:
 `leaseBatch()` (`src/lib/jobs/store.ts`) atomically claims up to
 `JOBS_BATCH_SIZE` due jobs with `UPDATE ... WHERE id IN (SELECT ... FOR
 UPDATE SKIP LOCKED)`. A lease has an expiry (`JOBS_LEASE_DURATION_MS`); a
-running handler extends it by calling `ctx.heartbeat()`, which also reports
-back whether cancellation was requested. Heartbeats arriving after the lease
-deadline has elapsed (`leaseExpiresAt <= now()`) are rejected (`ok: false`)
-without modifying the row, leaving expired ownership eligible for the normal
-reaper.
+running handler refreshes it by calling `ctx.heartbeat()` or additively
+extends it for long-running work via `ctx.extendLease(extensionMs)`, both of
+which also report back whether cancellation was requested. Heartbeats arriving
+after the lease deadline has elapsed (`leaseExpiresAt <= now()`) are rejected
+(`ok: false`) without modifying the row, leaving expired ownership eligible for
+the normal reaper.
+
+Lease extension requests are validated against extension limits, current
+expiry, and job state before writing:
+
+- Non-positive, non-finite, or oversized extensions (`> JOBS_MAX_LEASE_EXTENSION_MS`)
+  and extensions that would push `leaseExpiresAt` past the absolute future
+  horizon (`now + JOBS_MAX_LEASE_HORIZON_MS`) are rejected.
+- Extensions against non-leased jobs, mismatched `leaseId`, missing or
+  already-expired `leaseExpiresAt`, or jobs with `cancelRequested = true` are
+  rejected.
+- `heartbeat()` preserves any longer existing `leaseExpiresAt` (never
+  shrinking an already-extended lease) and rejects explicit duration overrides
+  that would shorten the held lease or exceed extension limits.
+- When an extension request is invalid (e.g. out-of-range duration or past the
+  horizon), the held lease is preserved unmodified so the in-flight worker can
+  continue or finish cleanly.
 
 If a worker process dies mid-job (crash, OOM, deploy), it simply stops
 heartbeating and the lease expires. There is no separate crash-recovery
@@ -172,13 +189,16 @@ All under `Authorization: Bearer <ADMIN_API_KEY>`:
 ## Observability
 
 Every state transition is a structured `pino` log line via `src/lib/jobs/metrics.ts`
-(`job_enqueued`, `job_leased`, `job_heartbeat`, `job_completed`,
-`job_retry_scheduled`, `job_dead_letter`, `job_cancelled`,
-`job_lease_reaped`, `job_lease_fenced`) with `jobId`, `queue`, `attempts`, `leaseGeneration`, `durationMs`, etc.
-**Never** `payload`, `result`, or a raw error object — `lastError` on the
-row (and in logs) is `truncateError()`'d down to the error's `message`
-only, capped at 500 characters, no stack, no cause chain. If a job's
-payload might itself carry something sensitive, that's a property of the
+(`job_enqueued`, `job_leased`, `job_heartbeat`, `job_lease_extended`,
+`job_lease_extension_rejected`, `job_completed`, `job_retry_scheduled`,
+`job_dead_letter`, `job_cancelled`, `job_lease_reaped`, `job_result_truncated`,
+`job_error_truncated`, `job_lease_fenced`) with `jobId`, `queue`, `attempts`, `leaseGeneration`, `durationMs`, `reason`, etc.
+**Never** `payload`, `result`, or a raw error object — `lastError` and `result` on the
+row are bounded independently before persistence so neither field can trigger unbounded database writes:
+- `lastError` is bounded via `boundError()` / `truncateError()` down to the error's `message` only (no stack, no cause chain), capped at `JOBS_MAX_ERROR_BYTES` UTF-8 bytes (default 500) without splitting multi-byte UTF-8 code points, emitting `job_error_truncated` (`actualBytes`, `maxBytes`) when truncated.
+- `result` is bounded via `boundResult()` / `truncateResult()` against `JOBS_MAX_RESULT_BYTES` (default 65536 UTF-8 bytes of serialized JSON). Oversized or unserializable handler results are replaced with a stable diagnostic envelope (`{ truncated: true, reason, maxBytes, actualBytes, diagnostic }`) and emit `job_result_truncated` without failing the completed job.
+
+If a job's payload might itself carry something sensitive, that's a property of the
 specific handler/queue, not the framework — keep secrets out of job
 payloads the same way you'd keep them out of any other DB row a
 Bearer-token-gated endpoint (`/api/admin/jobs/:id`) can return.

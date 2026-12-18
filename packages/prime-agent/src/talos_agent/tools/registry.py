@@ -12,7 +12,11 @@ from typing import Any, Callable, Mapping, get_type_hints
 
 from talos_agent import metrics
 from talos_agent.config import Settings, resolve_setting_secret
-from talos_agent.http import ToolTimeoutError
+from talos_agent.http import (
+    ToolTimeoutError,
+    call_with_tool_timeout,
+    validate_tool_timeout,
+)
 from talos_agent.redact import redact_text
 from talos_agent.tracing import traced_span
 from talos_agent.tools import context as _context
@@ -36,17 +40,8 @@ MAX_VALUE_REPR_LEN = 100
 CODE_INVALID_ARGUMENTS = "INVALID_TOOL_ARGUMENTS"
 
 
-def _validate_tool_timeout(timeout: float | None) -> float:
-    """Normalize a per-tool timeout, applying the safe default and bound."""
-    if timeout is None:
-        return DEFAULT_TOOL_TIMEOUT_SECONDS
-    timeout = float(timeout)
-    if not math.isfinite(timeout) or timeout <= 0 or timeout > MAX_TOOL_TIMEOUT_SECONDS:
-        raise ValueError(
-            "tool timeout must be finite, greater than 0, and at most "
-            f"{MAX_TOOL_TIMEOUT_SECONDS}; got {timeout}"
-        )
-    return timeout
+class _ToolTimeoutError(Exception):
+    """Raised when a tool itself raises TimeoutError, distinct from wait_for expiry."""
 
 
 @dataclass(frozen=True)
@@ -322,7 +317,7 @@ class Tool:
     timeout: float = DEFAULT_TOOL_TIMEOUT_SECONDS
 
     def __post_init__(self) -> None:
-        self.timeout = _validate_tool_timeout(self.timeout)
+        self.timeout = validate_tool_timeout(self.timeout)
 
     def to_openai_schema(self) -> dict:
         return {
@@ -392,7 +387,7 @@ class ToolRegistry:
     ) -> None:
         # Raises ManifestValidationError for a declared-but-unenforceable
         # manifest, so the problem surfaces at import rather than first call.
-        timeout = _validate_tool_timeout(timeout)
+        timeout = validate_tool_timeout(timeout)
         self._enforcer.register(name, permissions)
 
         # Fallback to function signature schema if empty parameters provided
@@ -536,8 +531,9 @@ class ToolRegistry:
                 from talos_agent.policy.middleware import (
                     _GATED_ACTIONS,
                 )
+                from talos_agent.policy.actions import KNOWN_ACTIONS
 
-                if name in _GATED_ACTIONS:
+                if name in _GATED_ACTIONS or name not in KNOWN_ACTIONS:
                     result = self._middleware.evaluate_action(name, validated_arguments)
                     if result.decision.value == "deny":
                         return {
@@ -573,21 +569,23 @@ class ToolRegistry:
             ):
 
                 async def _invoke_tool() -> Any:
-                    if inspect.iscoroutinefunction(tool.fn):
-                        result = await tool.fn(**validated_arguments)
-                    else:
-                        result = await asyncio.to_thread(tool.fn, **validated_arguments)
-                    if inspect.isawaitable(result):
-                        result = await result
-                    return result
+                    try:
+                        if inspect.iscoroutinefunction(tool.fn):
+                            result = await tool.fn(**validated_arguments)
+                        else:
+                            result = await asyncio.to_thread(
+                                tool.fn, **validated_arguments
+                            )
+                        if inspect.isawaitable(result):
+                            result = await result
+                        return result
+                    except asyncio.TimeoutError as exc:
+                        raise _ToolTimeoutError(str(exc)) from exc
 
-                try:
-                    result = await asyncio.wait_for(
-                        _invoke_tool(), timeout=tool.timeout
-                    )
-                    return result
-                except (asyncio.TimeoutError, TimeoutError) as exc:
-                    raise ToolTimeoutError(name, tool.timeout) from exc
+                result = await call_with_tool_timeout(
+                    _invoke_tool, tool_name=name, timeout=tool.timeout
+                )
+                return result
         except asyncio.CancelledError:
             outcome = "cancelled"
             raise
@@ -595,6 +593,8 @@ class ToolRegistry:
             outcome = "timeout"
             raise
         except Exception as e:
+            if isinstance(e, _ToolTimeoutError) and e.__cause__ is not None:
+                e = e.__cause__
             outcome = "error"
             return {"error": f"{type(e).__name__}: {e}"}
         finally:

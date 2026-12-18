@@ -40,9 +40,11 @@ type ServiceRow = {
   agentLastSeen: Date | null;
 };
 
-type ServiceResult = Omit<ServiceRow, "price" | "createdAt" | "id" | "agentOnline" | "agentLastSeen"> & {
+// availability is #1523's heartbeat evidence; acceptsNewWork keeps #1638's lifecycle (draining) signal.
+type ServiceResult = Omit<ServiceRow, "price" | "createdAt" | "id" | "talosStatus" | "agentOnline" | "agentLastSeen"> & {
   price: number;
   availability: ServiceAvailabilityEvidence;
+  acceptsNewWork: boolean;
 };
 
 export function encodeServiceCursor(cursor: ServiceCursor): string {
@@ -364,7 +366,6 @@ function toServiceResult(service: ServiceRow): ServiceResult {
     talosId: service.talosId,
     talosName: service.talosName,
     talosCategory: service.talosCategory,
-    availability: service.talosStatus === "Draining" ? "draining" : "available",
     acceptsNewWork: service.talosStatus === "Active",
     serviceName: service.serviceName,
     description: service.description,

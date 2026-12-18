@@ -109,6 +109,10 @@ Execution timelock and delayed cancellation (#1373). These reuse the shared `adm
 | (`name_cnl`, source_talos_id: u32) | (name: String,) |
 | (`reg_upd`,) | (old_registry: Address, new_registry: Address) |
 | (`tl_sch`/`tl_exec`/`tl_cnl`/`tl_cfg`) | same shape as registry timelock events |
+| (`nm_prp`, proposal_id: u64) | (action_kind: Symbol, subject: Address, actor: Address, recorded_at: u64) |
+| (`nm_acc`, proposal_id: u64) | (action_kind: Symbol, subject: Address, actor: Address, recorded_at: u64) |
+| (`nm_cnl`, proposal_id: u64) | (action_kind: Symbol, subject: Address, actor: Address, recorded_at: u64) |
+| (`nm_exp`, proposal_id: u64) | (action_kind: Symbol, subject: Address, actor: Address, recorded_at: u64) |
 | (`pause_on`, domain: PauseDomain) | (actor: Address, expires_at: u64) |
 | (`pause_off`, domain: PauseDomain) | (actor: Address,) |
 | (`guard_add`,) | (guardian: Address,) |
@@ -120,6 +124,13 @@ Name transfer proposals expire at `expires_at` (Unix timestamp), seven days
 after proposal. `name_trf` is emitted when a proposal is recorded, `name_acc`
 when the recipient accepts and the name mappings move, and `name_cnl` when
 the source creator cancels.
+
+The `nm_*` events are the bounded name-transfer history: `action_kind` is
+`set_admin` or `set_registry`, `subject` is the transfer target, and
+`actor` is the proposer/canceller. They mirror a bounded on-chain log
+(`transfer_history_len` / `transfer_record_at`), FIFO-capped at
+`MAX_TRANSFER_HISTORY`. Historical agent identifiers (`talos_id`) are never
+mutated by these transfers, so name ownership stays stable across them.
 
 **`pause_on` semantics:**
 - `domain` identifies the paused write path (`NameRegistration`).

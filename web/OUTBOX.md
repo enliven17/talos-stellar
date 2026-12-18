@@ -38,10 +38,14 @@ await db.transaction(async (tx) => {
 ## Dispatch
 
 `dispatchOnce()` (`src/lib/outbox/dispatcher.ts`) leases a bounded batch,
-runs each unacknowledged consumer registered for the event's `eventType`
+validates that each event's payload version is supported, runs each
+unacknowledged consumer registered for the event's `eventType`
 (`registerConsumer`, `src/lib/outbox/registry.ts`), and persists per-consumer
 acknowledgement and retry state in `tls_outbox_deliveries` keyed by
-`(eventId, consumerId)`. When one consumer succeeds and another fails, the
+`(eventId, consumerId)`. Events whose payload versions are unsupported (or
+unparseable/invalid) are immediately routed to `dead_letter` without consumer
+invocation or retries. Unversioned payloads default to version `1` for
+backward compatibility. When one consumer succeeds and another fails, the
 successful consumer is marked `acked` and skipped on subsequent retries —
 only the failing consumer is retried according to its own backoff schedule.
 The event transitions to `dispatched` once all registered consumers are
