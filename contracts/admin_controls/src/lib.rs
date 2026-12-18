@@ -21,7 +21,7 @@
 //! | Guardian helpers | [`add_guardian`], [`remove_guardian`], [`is_guardian`], [`list_guardians`] |
 //! | Pause events | [`emit_pause_set`], [`emit_pause_cleared`] |
 //! | Pause helpers | [`validate_pause_duration`], [`compute_expires_at`] |
-//! | Constants | [`DEFAULT_GRACE_PERIOD`], [`MAX_MIN_DELAY`], [`MAX_GUARDIAN_PAUSE_SECS`], [`MAX_ADMIN_PAUSE_SECS`], [`MAX_GUARDIANS`] |
+//! | Constants | [`DEFAULT_GRACE_PERIOD`], [`MAX_MIN_DELAY`], [`MAX_GRACE_PERIOD`], [`MAX_DELAY`], [`MAX_GUARDIAN_PAUSE_SECS`], [`MAX_ADMIN_PAUSE_SECS`], [`MAX_GUARDIANS`] |
 //!
 //! ## What stays contract-specific
 //!
@@ -93,6 +93,16 @@ pub const DEFAULT_GRACE_PERIOD: u64 = 604_800;
 
 /// Maximum allowed `min_delay` for a timelock config.
 pub const MAX_MIN_DELAY: u64 = 2_592_000; // 30 days
+
+/// Maximum allowed `grace_period` for a timelock config (30 days).
+/// Bounds how long a scheduled action stays executable after its ETA,
+/// in line with [`MAX_MIN_DELAY`] and [`MAX_ADMIN_PAUSE_SECS`].
+pub const MAX_GRACE_PERIOD: u64 = 2_592_000;
+
+/// Maximum allowed scheduling `delay` for a timelock proposal (30 days).
+/// Equal to [`MAX_MIN_DELAY`] so a config at the maximum minimum delay
+/// can still schedule an action.
+pub const MAX_DELAY: u64 = 2_592_000;
 
 /// Maximum duration a guardian may impose in a single `pause` call (7 days).
 /// Guardians cannot impose indefinite pauses.
@@ -196,23 +206,31 @@ pub fn emit_timelock_config_changed(
 ///
 /// # Panics
 /// - `"Grace period must be positive"` — `grace_period == 0`
+/// - `"Grace period exceeds maximum limit"` — `grace_period > MAX_GRACE_PERIOD`
 /// - `"Min delay exceeds maximum limit"` — `min_delay > MAX_MIN_DELAY`
 pub fn validate_timelock_config(min_delay: u64, grace_period: u64) {
     if grace_period == 0 {
         panic!("Grace period must be positive");
+    }
+    if grace_period > MAX_GRACE_PERIOD {
+        panic!("Grace period exceeds maximum limit");
     }
     if min_delay > MAX_MIN_DELAY {
         panic!("Min delay exceeds maximum limit");
     }
 }
 
-/// Validate that `delay >= config.min_delay`.
+/// Validate that `config.min_delay <= delay <= MAX_DELAY`.
 ///
 /// # Panics
 /// - `"Delay less than minimum required delay"` — `delay < config.min_delay`
+/// - `"Delay exceeds maximum limit"` — `delay > MAX_DELAY`
 pub fn validate_delay(delay: u64, config: &TimelockConfig) {
     if delay < config.min_delay {
         panic!("Delay less than minimum required delay");
+    }
+    if delay > MAX_DELAY {
+        panic!("Delay exceeds maximum limit");
     }
 }
 
@@ -526,6 +544,13 @@ mod tests {
         validate_timelock_config(0, 1);
         validate_timelock_config(3_600, 86_400);
         validate_timelock_config(MAX_MIN_DELAY, DEFAULT_GRACE_PERIOD);
+        validate_timelock_config(MAX_MIN_DELAY, MAX_GRACE_PERIOD);
+    }
+
+    #[test]
+    #[should_panic(expected = "Grace period exceeds maximum limit")]
+    fn validate_timelock_config_rejects_grace_period_above_max() {
+        validate_timelock_config(0, MAX_GRACE_PERIOD + 1);
     }
 
     #[test]
@@ -550,6 +575,26 @@ mod tests {
         };
         validate_delay(3_600, &config); // exactly minimum
         validate_delay(7_200, &config); // above minimum
+        validate_delay(MAX_DELAY, &config); // exactly maximum
+    }
+
+    #[test]
+    fn validate_delay_accepts_max_delay_at_max_min_delay() {
+        let config = TimelockConfig {
+            min_delay: MAX_MIN_DELAY,
+            grace_period: MAX_GRACE_PERIOD,
+        };
+        validate_delay(MAX_DELAY, &config);
+    }
+
+    #[test]
+    #[should_panic(expected = "Delay exceeds maximum limit")]
+    fn validate_delay_rejects_delay_above_max() {
+        let config = TimelockConfig {
+            min_delay: 3_600,
+            grace_period: DEFAULT_GRACE_PERIOD,
+        };
+        validate_delay(MAX_DELAY + 1, &config);
     }
 
     #[test]
