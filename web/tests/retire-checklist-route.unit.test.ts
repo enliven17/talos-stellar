@@ -200,6 +200,11 @@ describe("Retire and Lifecycle Checklist Routes", () => {
   });
 
   describe("POST /api/talos/:id/retire", () => {
+    beforeEach(() => {
+      // Readiness check (#1605): no pending jobs, payments, or undistributed revenue.
+      mocks.mockSelect.mockReturnValue(selectChain([]));
+    });
+
     it("returns 409 Conflict when retiring an agent with in-flight jobs and drainJobs is default", async () => {
       const { POST } = await import("../src/app/api/talos/[id]/retire/route");
 
