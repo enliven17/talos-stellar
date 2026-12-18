@@ -31,7 +31,7 @@ describe("synthetic event-stream fault fixtures", () => {
     const stream = new TalosEventStream("http://synthetic.invalid", {
       fetch: transport.fetch,
       heartbeatIntervalMs: 0,
-      maxReconnectAttempts: 0,
+      maxReconnectAttempts: 1,
       baseReconnectDelayMs: 0,
       jitter: false,
     });

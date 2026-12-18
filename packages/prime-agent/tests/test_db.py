@@ -100,6 +100,16 @@ class TestCommerceLifecycle:
 
         assert mock_db.count_pending_commerce_jobs() == 1
 
+    def test_get_commerce_jobs_is_bounded_and_excludes_payload(self, mock_db: LocalDB):
+        mock_db.add_commerce_job("job-1", "seller-a", "research", {"private": "payload"})
+        mock_db.add_commerce_job("job-2", "seller-b", "design", {"private": "payload"})
+
+        jobs = mock_db.get_commerce_jobs(limit=1)
+
+        assert len(jobs) == 1
+        assert jobs[0]["job_id"] == "job-2"
+        assert "payload" not in jobs[0]
+
     def test_prune_completed_payloads_keeps_financial_record(self, mock_db: LocalDB):
         mock_db.add_commerce_job("job-old", "seller", "research", {"private": "output"})
         mock_db.update_commerce_status("job-old", "completed")
@@ -366,3 +376,23 @@ class TestContentHistoryLifecycle:
         assert mock_db.content_exists(cid) is True
         assert mock_db.content_exists(9999) is False
 
+
+
+def test_find_unknown_commerce_job_matches_stored_canonical_digest(mock_db: LocalDB):
+    canonical = '{"payload": {"q": "a_b%"}, "service_type": "s", "talos_id": "t"}'
+    mock_db.add_commerce_job(
+        job_id="unknown-k1",
+        talos_id="t",
+        service_type="s",
+        payload={"_canonical": canonical, "_idempotency_key": "k1", "_status": "payment_outcome_unknown"},
+    )
+    mock_db.add_commerce_job(job_id="other", talos_id="t", service_type="s", payload={"_canonical": canonical})
+
+    found = mock_db.find_unknown_commerce_job(canonical)
+    assert found is not None
+    assert found["job_id"] == "unknown-k1"
+    assert found["idempotency_key"] == "k1"
+    assert mock_db.find_unknown_commerce_job(canonical.replace("a_b", "axb")) is None
+
+    mock_db.update_commerce_status("unknown-k1", "completed")
+    assert mock_db.find_unknown_commerce_job(canonical) is None

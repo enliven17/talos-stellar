@@ -238,6 +238,7 @@ class TestPurchaseServiceSignPayment:
         mock_db.get_spending_period.return_value = 0.0
         mock_db.add_commerce_job.return_value = None
         mock_db.record_spending.return_value = None
+        mock_db.find_unknown_commerce_job.return_value = None
 
         mock_settings = MagicMock()
         mock_settings.approval_threshold = "50"
@@ -277,6 +278,7 @@ class TestPurchaseServiceSignPayment:
         mock_db.get_spending_period.return_value = 0.0
         mock_db.add_commerce_job.return_value = None
         mock_db.record_spending.return_value = None
+        mock_db.find_unknown_commerce_job.return_value = None
 
         mock_settings = MagicMock()
         mock_settings.approval_threshold = "50"
@@ -584,6 +586,43 @@ class TestApplyPlaybook:
         mock_db.apply_playbook.assert_not_called()
 
 
+class TestCommerceBudgetReservations:
+    @pytest.mark.asyncio
+    async def test_concurrent_reservations_do_not_aggregate_overspend(self):
+        from talos_agent.tools import commerce
+
+        mock_db = MagicMock()
+        mock_db.get_talos_config.return_value = {"gtmBudget": 1}
+        mock_db.get_spending_period.return_value = 0.0
+
+        with patch("talos_agent.tools.commerce._db", mock_db):
+            commerce._budget_reserved_units = 0
+            commerce._budget_reservation_lock = asyncio.Lock()
+            first, second = await asyncio.gather(
+                commerce._reserve_budget_units(1_000_000),
+                commerce._reserve_budget_units(1_000_000),
+            )
+
+        assert sum(reserved for reserved, _, _ in (first, second)) == 1
+
+    @pytest.mark.asyncio
+    async def test_failed_reservation_is_released(self):
+        from talos_agent.tools import commerce
+
+        mock_db = MagicMock()
+        mock_db.get_talos_config.return_value = {"gtmBudget": 2}
+        mock_db.get_spending_period.return_value = 1.0
+
+        with patch("talos_agent.tools.commerce._db", mock_db):
+            commerce._budget_reserved_units = 0
+            commerce._budget_reservation_lock = asyncio.Lock()
+            await commerce._reserve_budget_units(500_000)
+            await commerce._release_budget_units(500_000)
+            reserved, _, _ = await commerce._reserve_budget_units(500_000)
+
+        assert reserved
+
+
 class TestPurchaseServiceSellerAllowlist:
     """Issue #1443 — seller allowlist gate before paid request dispatch."""
 
@@ -607,6 +646,7 @@ class TestPurchaseServiceSellerAllowlist:
         mock_db.get_spending_period.return_value = 0.0
         mock_db.add_commerce_job.return_value = None
         mock_db.record_spending.return_value = None
+        mock_db.find_unknown_commerce_job.return_value = None
         return mock_api, mock_signer, mock_db
 
     @pytest.mark.asyncio

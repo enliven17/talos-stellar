@@ -306,7 +306,7 @@ class TestReportRevenue:
             from talos_agent.tools.web_api import report_revenue
 
             result = await report_revenue(
-                amount=50.0, source="playbook_sale", tx_hash="tx-2024-001"
+                amount=50.0, source="playbook_sale", tx_hash="a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
             )
 
             assert result == {
@@ -318,7 +318,7 @@ class TestReportRevenue:
                 mock_web_api_env["settings"].talos_id,
                 amount=50.0,
                 source="playbook_sale",
-                tx_hash="tx-2024-001",
+                tx_hash="a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
             )
 
     @pytest.mark.asyncio
@@ -332,7 +332,7 @@ class TestReportRevenue:
             from talos_agent.tools.web_api import report_revenue
 
             result = await report_revenue(
-                amount=25.0, source="service_fee", tx_hash="tx-456"
+                amount=25.0, source="service_fee", tx_hash="b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
             )
 
             assert result == {"status": "reported"}
@@ -378,7 +378,7 @@ class TestReportRevenue:
 
     @pytest.mark.asyncio
     async def test_report_revenue_zero_amount(self, mock_web_api_env: dict):
-        """report_revenue handles zero amount."""
+        """report_revenue rejects a zero amount without calling the API (#1169)."""
         mock_web_api_env["api"].report_revenue = AsyncMock(
             return_value={"id": "revenue-999"}
         )
@@ -390,10 +390,5 @@ class TestReportRevenue:
 
             result = await report_revenue(amount=0.0, source="test")
 
-            assert result == {"id": "revenue-999"}
-            mock_web_api_env["api"].report_revenue.assert_called_once_with(
-                mock_web_api_env["settings"].talos_id,
-                amount=0.0,
-                source="test",
-                tx_hash=None,
-            )
+            assert result == {"error": "Revenue amount must be greater than zero"}
+            mock_web_api_env["api"].report_revenue.assert_not_called()

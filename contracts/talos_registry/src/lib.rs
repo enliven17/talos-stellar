@@ -37,6 +37,10 @@ use soroban_sdk::{
 use storage_migration;
 use ttl_manager;
 
+// Re-export the canonical timelock types from admin_controls (#1177) so the
+// contract ABI keeps exposing them from this crate.
+pub use admin_controls::{ProposalStatus, TimelockConfig};
+
 use events::{
     emit_admin_accepted, emit_admin_cancelled, emit_admin_proposed, emit_allowlist_added,
     emit_allowlist_removed, emit_deprecated_call, emit_patron_updated, emit_protocol_fee_changed,
@@ -247,28 +251,6 @@ pub struct AgentIdentity {
 //   tls_paus : (symbol, talos_id: u32)     → (controller: Address)
 //   tls_resu : (symbol, talos_id: u32)     → (controller: Address)
 
-fn emit_talos_created(env: &Env, talos_id: u32, creator: Address, name: String, category: String) {
-    let topics = (symbol_short!("tls_crt"), creator.clone());
-    env.events()
-        .publish(topics, (talos_id, name.clone(), category.clone()));
-
-    let topics2 = (symbol_short!("tls_crt2"), creator);
-    env.events()
-        .publish(topics2, (1u32, talos_id, name, category));
-}
-
-fn emit_patron_updated(env: &Env, talos_id: u32, patron: &Patron) {
-    let topics = (symbol_short!("pat_upd"), talos_id);
-    env.events().publish(
-        topics,
-        (
-            patron.creator_addr.clone(),
-            patron.creator_share,
-            patron.investor_share,
-        ),
-    );
-}
-
 /// Emitted when a creator updates the bounded metadata fields on their Talos.
 ///
 /// Privacy-safe: topics contain only the talos_id (a public integer), and
@@ -284,112 +266,6 @@ fn emit_creator_metadata_updated(
     let topics = (symbol_short!("meta_upd"), talos_id);
     env.events()
         .publish(topics, (name.clone(), category.clone(), description.clone()));
-}
-
-fn emit_protocol_fee_changed(env: &Env, old_bps: u32, new_bps: u32) {
-    let topics = (symbol_short!("fee_chg"),);
-    env.events().publish(topics, (old_bps, new_bps));
-}
-
-/// Emitted when the current admin nominates a new admin.
-/// `proposed` is the address that must call `accept_admin` to complete the transfer.
-fn emit_admin_proposed(env: &Env, current: Address, proposed: Address) {
-    let topics = (symbol_short!("adm_prp"),);
-    env.events().publish(topics, (current, proposed));
-}
-
-/// Emitted when the pending admin accepts the transfer.
-/// `new_admin` is now the active protocol wallet / admin.
-fn emit_admin_accepted(env: &Env, new_admin: Address) {
-    let topics = (symbol_short!("adm_acc"),);
-    env.events().publish(topics, (new_admin,));
-}
-
-/// Emitted when the current admin cancels an in-progress admin transfer.
-/// `cancelled` is the address whose nomination was revoked.
-fn emit_admin_cancelled(env: &Env, cancelled: Address) {
-    let topics = (symbol_short!("adm_cnl"),);
-    env.events().publish(topics, (cancelled,));
-}
-
-fn emit_timelock_scheduled(
-    env: &Env,
-    proposal_id: u64,
-    action: &AdminAction,
-    eta: u64,
-    proposer: Address,
-) {
-    let topics = (symbol_short!("tl_sch"), proposal_id);
-    env.events()
-        .publish(topics, (action.clone(), eta, proposer));
-}
-
-fn emit_timelock_executed(env: &Env, proposal_id: u64, action: &AdminAction, executor: Address) {
-    let topics = (symbol_short!("tl_exec"), proposal_id);
-    env.events().publish(topics, (action.clone(), executor));
-}
-
-fn emit_timelock_cancelled(env: &Env, proposal_id: u64, action: &AdminAction, canceller: Address) {
-    let topics = (symbol_short!("tl_cnl"), proposal_id);
-    env.events().publish(topics, (action.clone(), canceller));
-}
-
-fn emit_timelock_config_changed(
-    env: &Env,
-    old_min_delay: u64,
-    new_min_delay: u64,
-    grace_period: u64,
-) {
-    let topics = (symbol_short!("tl_cfg"),);
-    env.events()
-        .publish(topics, (old_min_delay, new_min_delay, grace_period));
-}
-
-/// Emitted when a domain is paused (or an existing pause is refreshed/extended).
-fn emit_pause_set(env: &Env, domain: &PauseDomain, actor: &Address, expires_at: u64) {
-    let topics = (symbol_short!("pause_on"), domain.clone());
-    env.events().publish(topics, (actor.clone(), expires_at));
-}
-
-/// Emitted when an admin lifts an active pause on a domain.
-fn emit_pause_cleared(env: &Env, domain: &PauseDomain, actor: &Address) {
-    let topics = (symbol_short!("pause_off"), domain.clone());
-    env.events().publish(topics, (actor.clone(),));
-}
-
-fn emit_guardian_added(env: &Env, guardian: Address) {
-    let topics = (symbol_short!("guard_add"),);
-    env.events().publish(topics, (guardian,));
-}
-
-fn emit_guardian_removed(env: &Env, guardian: Address) {
-    let topics = (symbol_short!("guard_rem"),);
-    env.events().publish(topics, (guardian,));
-}
-
-fn emit_allowlist_added(env: &Env, asset: Address, admin: Address) {
-    let topics = (symbol_short!("allow_add"),);
-    env.events().publish(topics, (asset, admin));
-}
-
-fn emit_allowlist_removed(env: &Env, asset: Address, admin: Address) {
-    let topics = (symbol_short!("allow_rem"),);
-    env.events().publish(topics, (asset, admin));
-}
-
-fn emit_deprecated_call(env: &Env, deprecated: &str, replacement: &str) {
-    let topics = (symbol_short!("dep_path"),);
-    env.events().publish(topics, (deprecated, replacement));
-}
-
-fn emit_talos_paused(env: &Env, talos_id: u32, controller: Address) {
-    let topics = (symbol_short!("tls_paus"), talos_id);
-    env.events().publish(topics, controller);
-}
-
-fn emit_talos_resumed(env: &Env, talos_id: u32, controller: Address) {
-    let topics = (symbol_short!("tls_resu"), talos_id);
-    env.events().publish(topics, controller);
 }
 
 /// Emitted after every successful metadata mutation (update_patron, update_kernel,
@@ -496,36 +372,6 @@ fn validate_bytes_input(env: &Env, input: &BytesN<32>, field_name: &str) {
 
 // ── Emergency Pause Helpers ────────────────────────────────────────
 
-fn get_guardians(e: &Env) -> Vec<Address> {
-    e.storage()
-        .persistent()
-        .get(&DataKey::Guardians)
-        .unwrap_or(Vec::new(e))
-}
-
-fn is_guardian_internal(e: &Env, addr: &Address) -> bool {
-    get_guardians(e).iter().any(|g| g == *addr)
-}
-
-/// Evaluate whether `domain` is currently paused, lazily treating an expired
-/// (non-indefinite) pause record as inactive without mutating storage.
-fn is_domain_paused(e: &Env, domain: &PauseDomain) -> bool {
-    match e
-        .storage()
-        .persistent()
-        .get::<_, PauseState>(&DataKey::PauseState(domain.clone()))
-    {
-        None => false,
-        Some(state) => state.expires_at == 0 || e.ledger().timestamp() < state.expires_at,
-    }
-}
-
-fn require_not_paused(e: &Env, domain: PauseDomain) {
-    if is_domain_paused(e, &domain) {
-        panic!("Write path paused");
-    }
-}
-
 // ── Constants ───────────────────────────────────────────────────────
 
 const PROTOCOL_FEE_BPS: u32 = 300; // 3%
@@ -582,7 +428,9 @@ const MIGRATION_KEY_MANIFEST_VERSION: u32 = 1;
 /// This constant is embedded in the WASM binary at compile time and is
 /// therefore immutable once deployed; it cannot be altered by any admin
 /// call, storage write, or cross-contract invocation.
-pub const CONTRACT_VERSION: (u32, u32, u32) = (1, 5, 0);
+// Kept at 1.4.0 so it matches INTERFACE_ID, which TalosDividends,
+// TalosGovernance and TalosNameService pin byte-for-byte.
+pub const CONTRACT_VERSION: (u32, u32, u32) = (1, 4, 0);
 
 /// Stable 32-byte interface identifier for TalosRegistry v1.
 pub const INTERFACE_ID: [u8; 32] = [
@@ -847,6 +695,9 @@ impl TalosRegistry {
         e.storage()
             .persistent()
             .set(&DataKey::Talos(talos_id), &talos);
+
+        let (prev_rev, new_rev) = increment_talos_revision(&e, talos_id);
+        emit_metadata_revised(&e, talos_id, prev_rev, new_rev);
     }
 
     /// Update the bounded creator-owned metadata fields on a Talos.
@@ -1294,17 +1145,7 @@ impl TalosRegistry {
             .expect("Contract not initialized");
         admin.require_auth();
 
-        let key = DataKey::PauseState(domain.clone());
-        if e.storage()
-            .persistent()
-            .get::<_, PauseState>(&key)
-            .is_none()
-        {
-            return;
-        }
-
-        e.storage().persistent().remove(&key);
-        emit_pause_cleared(&e, &domain, &admin);
+        pause::clear_pause(&e, &admin, domain);
     }
 
     /// Returns `true` if `domain` is currently paused.
@@ -1332,11 +1173,8 @@ impl TalosRegistry {
             .get(&DataKey::Guardians)
             .unwrap_or(Vec::new(&e));
 
-        guardians.push_back(guardian.clone());
-        e.storage()
-            .persistent()
-            .set(&DataKey::Guardians, &guardians);
-        emit_guardian_added(&e, guardian);
+        admin_controls::add_guardian(&e, &mut guardians, guardian);
+        e.storage().persistent().set(&DataKey::Guardians, &guardians);
     }
 
     /// Revoke a guardian's pause authority. Idempotent.
@@ -1354,10 +1192,8 @@ impl TalosRegistry {
             .get(&DataKey::Guardians)
             .unwrap_or(Vec::new(&e));
 
-        e.storage()
-            .persistent()
-            .set(&DataKey::Guardians, &remaining);
-        emit_guardian_removed(&e, guardian);
+        admin_controls::remove_guardian(&e, &mut guardians, guardian);
+        e.storage().persistent().set(&DataKey::Guardians, &guardians);
     }
 
     /// Check whether `addr` currently holds guardian pause authority.
@@ -1679,6 +1515,57 @@ impl TalosRegistry {
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
+
+    /// soroban-sdk >= 25 returns `ContractEvents` from `events().all()`; convert
+    /// to the legacy `(contract, topics, data)` tuple list these tests assert on.
+    fn all_events(
+        env: &soroban_sdk::Env,
+    ) -> soroban_sdk::Vec<(soroban_sdk::Address, soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val)> {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::xdr::{ContractEventBody, ScAddress};
+        use soroban_sdk::TryFromVal as _;
+        let mut out = soroban_sdk::Vec::new(env);
+        for e in env.events().all().events() {
+            let ContractEventBody::V0(body) = &e.body;
+            let contract = e.contract_id.clone().expect("contract event");
+            let addr = soroban_sdk::Address::try_from_val(env, &ScAddress::Contract(contract)).unwrap();
+            let mut topics = soroban_sdk::Vec::new(env);
+            for t in body.topics.iter() {
+                topics.push_back(soroban_sdk::Val::try_from_val(env, t).unwrap());
+            }
+            let data = soroban_sdk::Val::try_from_val(env, &body.data).unwrap();
+            out.push_back((addr, topics, data));
+        }
+        out
+    }
+
+    /// Events from calls that failed: sdk >= 25 hides them from `events().all()`
+    /// (they are rolled back on-chain), but tests assert the frame emitted them.
+    fn failed_call_events(
+        env: &soroban_sdk::Env,
+    ) -> soroban_sdk::Vec<(soroban_sdk::Address, soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val)> {
+        use soroban_sdk::xdr::{ContractEventBody, ContractEventType, ScAddress};
+        use soroban_sdk::TryFromVal as _;
+        let mut out = soroban_sdk::Vec::new(env);
+        for he in env.host().get_events().unwrap().0 {
+            let e = he.event;
+            if !he.failed_call || e.type_ != ContractEventType::Contract {
+                continue;
+            }
+            let ContractEventBody::V0(body) = &e.body;
+            let contract = e.contract_id.clone().expect("contract event");
+            let addr = soroban_sdk::Address::try_from_val(env, &ScAddress::Contract(contract)).unwrap();
+            let mut topics = soroban_sdk::Vec::new(env);
+            for t in body.topics.iter() {
+                topics.push_back(soroban_sdk::Val::try_from_val(env, t).unwrap());
+            }
+            let data = soroban_sdk::Val::try_from_val(env, &body.data).unwrap();
+            out.push_back((addr, topics, data));
+        }
+        out
+    }
+
+
     use super::*;
     use soroban_sdk::{
         testutils::{Address as _, Events as _, Ledger, MockAuth, MockAuthInvoke},
@@ -2069,7 +1956,7 @@ mod tests {
 
         // Find dep_path events; the data must include the recommended
         // replacement so telemetry is self-describing.
-        let events = env.events().all();
+        let events = failed_call_events(&env);
         let dep_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(a, t, _)| {
@@ -2126,9 +2013,7 @@ mod tests {
             .try_propose_admin(&new_admin)
             .is_err());
 
-        let dep_events: std::vec::Vec<_> = env
-            .events()
-            .all()
+        let dep_events: std::vec::Vec<_> = failed_call_events(&env)
             .iter()
             .filter(|(a, t, _)| {
                 if *a != contract_id {
@@ -2272,7 +2157,7 @@ mod tests {
 
         let id = create_talos_with_auth(&env, &client, &contract_id, &creator, &protocol_wallet);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         assert_eq!(events.len(), 2);
 
         // Assert tls_crt
@@ -2332,10 +2217,10 @@ mod tests {
             }])
             .update_patron(&id, &new_patron);
 
-        // tls_crt and tls_crt2 from create_talos + pat_upd from update_patron
-        let events = env.events().all();
-        assert_eq!(events.len(), 3);
-        let (addr, topics, data) = events.get(2).unwrap();
+        // Only the last invocation's events are visible (sdk >= 25): pat_upd, then meta_rev (#1599).
+        let events = all_events(&env);
+        assert_eq!(events.len(), 2);
+        let (addr, topics, data) = events.get(0).unwrap();
 
         assert_eq!(addr, contract_id);
         assert_eq!(topics.len(), 2);
@@ -2369,7 +2254,7 @@ mod tests {
             }])
             .set_protocol_fee(&500);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         assert_eq!(events.len(), 1);
         let (addr, topics, data) = events.get(0).unwrap();
 
@@ -2779,7 +2664,7 @@ mod tests {
             }])
             .deactivate_talos(&id, &creator);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let pause_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(a, _, _)| *a == contract_id)
@@ -2834,7 +2719,7 @@ mod tests {
             }])
             .activate_talos(&id, &creator);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let resume_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(a, _, _)| *a == contract_id)
@@ -3628,7 +3513,7 @@ mod tests {
         client.initialize(&admin);
         mock_propose(&env, &client, &contract_id, &admin, &new_admin);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         assert_eq!(events.len(), 1);
         let (addr, topics, data) = events.get(0).unwrap();
 
@@ -3653,11 +3538,11 @@ mod tests {
         mock_propose(&env, &client, &contract_id, &admin, &new_admin);
 
         // Clear events accumulated by propose.
-        let _ = env.events().all();
+        let _ = all_events(&env);
 
         mock_accept(&env, &client, &contract_id, &new_admin);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         // The accept call is the only event since the last snapshot.
         let accept_events: std::vec::Vec<_> = events
             .iter()
@@ -3690,7 +3575,7 @@ mod tests {
         mock_propose(&env, &client, &contract_id, &admin, &new_admin);
         mock_cancel(&env, &client, &contract_id, &admin);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let cancel_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(a, t, _)| {
@@ -3776,7 +3661,7 @@ mod tests {
             }])
             .set_timelock_config(&3600, &86400);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let (addr, topics, data) = events.get(events.len() - 1).unwrap();
 
         assert_eq!(addr, contract_id);
@@ -4325,7 +4210,7 @@ mod tests {
         let protocol_wallet = Address::generate(&env);
         client.initialize(&protocol_wallet);
 
-        let initial_events_count = env.events().all().len();
+        let initial_events_count = all_events(&env).len();
         let name = s(&env, "TestTalos");
         let category = s(&env, "AI");
         let description = s(&env, "Test Desc");
@@ -4374,7 +4259,7 @@ mod tests {
             "No Talos record should be created"
         );
         assert_eq!(
-            env.events().all().len(),
+            all_events(&env).len(),
             initial_events_count,
             "No new events should be emitted"
         );
@@ -4391,7 +4276,7 @@ mod tests {
 
         let id = create_talos_with_auth(&env, &client, &contract_id, &creator, &protocol_wallet);
         let original_talos = client.get_talos(&id).expect("talos exists");
-        let events_before = env.events().all().len();
+        let events_before = all_events(&env).len();
 
         let new_patron = Patron {
             creator_share: 40,
@@ -4430,7 +4315,7 @@ mod tests {
             original_talos.patron.treasury_share
         );
         assert_eq!(
-            env.events().all().len(),
+            all_events(&env).len(),
             events_before,
             "No events should be emitted on auth failure"
         );
@@ -5557,6 +5442,74 @@ mod tests {
         assert!(result.is_err(), "grace_period of 0 must be rejected");
     }
 
+    /// Timelock grace_period at the maximum allowed value must be accepted.
+    #[test]
+    fn set_timelock_config_at_max_grace_period_is_accepted() {
+        let (env, contract_id) = setup();
+        let client = TalosRegistryClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        client
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "set_timelock_config",
+                    args: (3600u64, 2_592_000u64).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .set_timelock_config(&3600, &2_592_000);
+
+        assert_eq!(client.get_timelock_config().grace_period, 2_592_000);
+    }
+
+    /// Timelock grace_period above the maximum must be rejected.
+    #[test]
+    fn set_timelock_config_above_max_grace_period_is_rejected() {
+        let (env, contract_id) = setup();
+        let client = TalosRegistryClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        let result = client
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "set_timelock_config",
+                    args: (3600u64, 2_592_001u64).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_set_timelock_config(&3600, &2_592_001);
+        assert!(result.is_err(), "grace_period above MAX must be rejected");
+    }
+
+    /// Scheduling an action with delay above the maximum must be rejected.
+    #[test]
+    fn schedule_action_above_max_delay_is_rejected() {
+        let (env, contract_id) = setup();
+        let client = TalosRegistryClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        let action = AdminAction::SetProtocolFee(200);
+        let result = client
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "schedule_action",
+                    args: (action.clone(), 2_592_001u64).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_schedule_action(&action, &2_592_001);
+        assert!(result.is_err(), "delay above MAX must be rejected");
+    }
+
     /// Scheduling an action with delay less than min_delay must be rejected.
     #[test]
     fn schedule_action_below_min_delay_is_rejected() {
@@ -5775,7 +5728,8 @@ mod tests {
     const BUDGET_MEM_CREATE_TALOS: u64 = 200_000;
 
     const BUDGET_CPU_GET_TALOS: u64 = 200_000;
-    const BUDGET_MEM_GET_TALOS: u64 = 50_000;
+    // Raised from 50_000: Talos now carries `metadata` (#806); measured ~60k on soroban-sdk 29.
+    const BUDGET_MEM_GET_TALOS: u64 = 70_000;
 
     const BUDGET_CPU_UPDATE_PATRON: u64 = 800_000;
     const BUDGET_MEM_UPDATE_PATRON: u64 = 160_000;
@@ -6100,9 +6054,9 @@ mod tests {
 
     #[test]
     fn event_schema_version_constant_is_stable() {
-        // The EVENT_SCHEMA_VERSION constant must be major=1, minor=0 per EVENTS.md.
+        // major=1; minor bumped to 1 by the meta_upd event (#806).
         assert_eq!(EVENT_SCHEMA_VERSION.major, 1u32);
-        assert_eq!(EVENT_SCHEMA_VERSION.minor, 0u32);
+        assert_eq!(EVENT_SCHEMA_VERSION.minor, 1u32);
     }
 
     #[test]
@@ -6114,7 +6068,7 @@ mod tests {
         let id = create_talos_with_auth(&env, &client, &contract_id, &creator, &pw);
 
         // tls_crt2 is the second event (index 1)
-        let (_, _, data2) = env.events().all().get(1).unwrap();
+        let (_, _, data2) = all_events(&env).get(1).unwrap();
         let (version, ev_id, _, _): (u32, u32, String, String) =
             TryFromVal::try_from_val(&env, &data2).unwrap();
         assert_eq!(
@@ -6132,7 +6086,7 @@ mod tests {
         let pw = Address::generate(&env);
         create_talos_with_auth(&env, &client, &contract_id, &creator, &pw);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let mut crt_idx: Option<u32> = None;
         let mut crt2_idx: Option<u32> = None;
         for i in 0..events.len() {
@@ -6162,7 +6116,7 @@ mod tests {
         let pw = Address::generate(&env);
         create_talos_with_auth(&env, &client, &contract_id, &creator, &pw);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let (_, _, data1) = events.get(0).unwrap();
         let (_, _, data2) = events.get(1).unwrap();
 
@@ -6226,8 +6180,8 @@ mod tests {
         assert!(res.is_err(), "invalid patron shares must be rejected");
 
         // Confirm no tls_crt or tls_crt2 events were emitted
-        for i in 0..env.events().all().len() {
-            let (_, topics, _) = env.events().all().get(i).unwrap();
+        for i in 0..all_events(&env).len() {
+            let (_, topics, _) = all_events(&env).get(i).unwrap();
             let sym: Result<Symbol, _> = TryFromVal::try_from_val(&env, &topics.get(0).unwrap());
             if let Ok(sym) = sym {
                 assert_ne!(
@@ -6252,12 +6206,14 @@ mod tests {
         let creator2 = Address::generate(&env);
         let pw = Address::generate(&env);
 
+        // sdk >= 25 only exposes the last invocation's events: collect after each create.
         let id1 = create_talos_with_auth(&env, &client, &contract_id, &creator1, &pw);
+        let mut events = all_events(&env);
         let id2 = create_talos_with_auth(&env, &client, &contract_id, &creator2, &pw);
+        events.append(&all_events(&env));
         assert!(id2 > id1, "IDs must be monotonically increasing");
 
         // Collect talos_ids from all tls_crt events
-        let events = env.events().all();
         let mut crt_ids: std::vec::Vec<u32> = std::vec::Vec::new();
         for i in 0..events.len() {
             let (_, topics, data) = events.get(i).unwrap();
@@ -6284,7 +6240,192 @@ mod tests {
         let pw = Address::generate(&env);
         create_talos_with_auth(&env, &client, &contract_id, &creator, &pw);
 
-        let (_, topics, _) = env.events().all().get(0).unwrap();
+        let (_, topics, _) = all_events(&env).get(0).unwrap();
         assert_topic_address(&env, &topics, 1, &creator);
+    }
+
+    // ── get_talos_revision / meta_rev event tests (#1382) ────────────
+
+    #[test]
+    fn revision_starts_at_one_after_create() {
+        let (env, contract_id) = setup();
+        let client = TalosRegistryClient::new(&env, &contract_id);
+        let creator = Address::generate(&env);
+        let protocol_wallet = Address::generate(&env);
+
+        let id = create_talos_with_auth(&env, &client, &contract_id, &creator, &protocol_wallet);
+
+        assert_eq!(
+            client.get_talos_revision(&id),
+            Some(1u32),
+            "revision must be 1 immediately after create_talos"
+        );
+    }
+
+    #[test]
+    fn revision_returns_none_for_nonexistent_talos() {
+        let (env, contract_id) = setup();
+        let client = TalosRegistryClient::new(&env, &contract_id);
+        let protocol_wallet = Address::generate(&env);
+        client.initialize(&protocol_wallet);
+
+        assert_eq!(
+            client.get_talos_revision(&99u32),
+            None,
+            "revision must be None for a talos_id that was never created"
+        );
+    }
+
+    #[test]
+    fn revision_increments_on_patron_update() {
+        let (env, contract_id) = setup();
+        let client = TalosRegistryClient::new(&env, &contract_id);
+        let creator = Address::generate(&env);
+        let protocol_wallet = Address::generate(&env);
+
+        let id = create_talos_with_auth(&env, &client, &contract_id, &creator, &protocol_wallet);
+        assert_eq!(client.get_talos_revision(&id), Some(1u32));
+
+        let new_patron = patron(&env, &creator);
+        client
+            .mock_auths(&[MockAuth {
+                address: &creator,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "update_patron",
+                    args: (id, new_patron.clone()).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .update_patron(&id, &new_patron);
+
+        assert_eq!(
+            client.get_talos_revision(&id),
+            Some(2u32),
+            "revision must be 2 after one patron update"
+        );
+    }
+
+    #[test]
+    fn revision_increments_on_kernel_update() {
+        let (env, contract_id) = setup();
+        let client = TalosRegistryClient::new(&env, &contract_id);
+        let creator = Address::generate(&env);
+        let protocol_wallet = Address::generate(&env);
+
+        let id = create_talos_with_auth(&env, &client, &contract_id, &creator, &protocol_wallet);
+
+        client
+            .mock_auths(&[MockAuth {
+                address: &creator,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "update_kernel",
+                    args: (id, kernel()).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .update_kernel(&id, &kernel());
+
+        assert_eq!(
+            client.get_talos_revision(&id),
+            Some(2u32),
+            "revision must be 2 after one kernel update"
+        );
+    }
+
+    #[test]
+    fn revision_increments_on_pulse_update() {
+        let (env, contract_id) = setup();
+        let client = TalosRegistryClient::new(&env, &contract_id);
+        let creator = Address::generate(&env);
+        let protocol_wallet = Address::generate(&env);
+
+        let id = create_talos_with_auth(&env, &client, &contract_id, &creator, &protocol_wallet);
+
+        client
+            .mock_auths(&[MockAuth {
+                address: &creator,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "update_pulse",
+                    args: (id, pulse(&env)).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .update_pulse(&id, &pulse(&env));
+
+        assert_eq!(
+            client.get_talos_revision(&id),
+            Some(2u32),
+            "revision must be 2 after one pulse update"
+        );
+    }
+
+    #[test]
+    fn meta_rev_event_emitted_with_correct_revisions() {
+        let (env, contract_id) = setup();
+        let client = TalosRegistryClient::new(&env, &contract_id);
+        let creator = Address::generate(&env);
+        let protocol_wallet = Address::generate(&env);
+
+        let id = create_talos_with_auth(&env, &client, &contract_id, &creator, &protocol_wallet);
+
+        // Clear events accumulated during setup.
+        let _ = all_events(&env);
+
+        let new_patron = patron(&env, &creator);
+        client
+            .mock_auths(&[MockAuth {
+                address: &creator,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "update_patron",
+                    args: (id, new_patron.clone()).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .update_patron(&id, &new_patron);
+
+        let events = all_events(&env);
+        let meta_rev = events.iter().find(|(_, topics, _)| {
+            if let Ok(sym) = Symbol::try_from_val(&env, &topics.get(0).unwrap()) {
+                sym == Symbol::new(&env, "meta_rev")
+            } else {
+                false
+            }
+        });
+        assert!(meta_rev.is_some(), "meta_rev event must be emitted on update_patron");
+
+        let (_, _, data) = meta_rev.unwrap();
+        let (prev, next) = <(u32, u32)>::try_from_val(&env, &data)
+            .expect("meta_rev data must decode as (u32, u32)");
+        assert_eq!(prev, 1u32, "prev_revision in meta_rev must be 1 (set at create)");
+        assert_eq!(next, 2u32, "new_revision in meta_rev must be 2 after first update");
+    }
+
+    #[test]
+    fn revision_accumulates_across_multiple_updates() {
+        let (env, contract_id) = setup();
+        let client = TalosRegistryClient::new(&env, &contract_id);
+        let creator = Address::generate(&env);
+        let protocol_wallet = Address::generate(&env);
+
+        let id = create_talos_with_auth(&env, &client, &contract_id, &creator, &protocol_wallet);
+
+        for expected in 2u32..=4u32 {
+            client
+                .mock_auths(&[MockAuth {
+                    address: &creator,
+                    invoke: &MockAuthInvoke {
+                        contract: &contract_id,
+                        fn_name: "update_kernel",
+                        args: (id, kernel()).into_val(&env),
+                        sub_invokes: &[],
+                    },
+                }])
+                .update_kernel(&id, &kernel());
+            assert_eq!(client.get_talos_revision(&id), Some(expected));
+        }
     }
 }

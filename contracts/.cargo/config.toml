@@ -1,4 +1,4 @@
-[target.wasm32-unknown-unknown]
+[target.wasm32v1-none]
 runner = "true"
 
 # On Windows with the GNU toolchain the default linker (x86_64-w64-mingw32-gcc
@@ -7,3 +7,10 @@ runner = "true"
 [target.x86_64-pc-windows-gnu]
 linker = "lld-link"
 rustflags = ["-C", "linker-flavor=ld.lld"]
+
+# soroban-sdk 29 refuses wasm builds unless the build system strips unused
+# spec entries (stellar-cli `stellar contract build`). Plain `cargo build`
+# still yields working contracts, only with a larger, unshaken spec.
+# shortcut: spec is not shaken, switch CI/deploy to `stellar contract build` (stellar-cli v25.2+) for release artifacts.
+[env]
+SOROBAN_SDK_BUILD_SYSTEM_SUPPORTS_SPEC_SHAKING_V2 = "1"

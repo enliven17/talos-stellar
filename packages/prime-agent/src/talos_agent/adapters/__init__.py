@@ -29,7 +29,16 @@ from talos_agent.adapters.health import (
     XProbe,
 )
 from talos_agent.adapters.mastodon import MastodonAdapter, MastodonAdapterConfig
-from talos_agent.adapters.registry import AdapterCapabilityConflictError, AdapterRegistry
+from talos_agent.adapters.registry import (
+    AdapterCapabilityConflictError,
+    AdapterRecoveryQueue,
+    AdapterRegistry,
+    AdapterReloadPreview,
+    CapabilityChange,
+    DispositionResult,
+    OperatorDisposition,
+    UncertainPublication,
+)
 from talos_agent.adapters.snapshots import (
     AdapterHealthSnapshot,
     DiscordHealthSnapshot,
@@ -57,6 +66,12 @@ __all__ = [
     "PublishResult",
     "AdapterCapabilityConflictError",
     "AdapterRegistry",
+    "AdapterRecoveryQueue",
+    "AdapterReloadPreview",
+    "CapabilityChange",
+    "DispositionResult",
+    "OperatorDisposition",
+    "UncertainPublication",
     "AdapterHTTPClient",
     "AdapterCapabilityManifest",
     "AdapterResourceLimits",

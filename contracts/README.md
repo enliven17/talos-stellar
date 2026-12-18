@@ -92,7 +92,7 @@ See [EVENTS.md](./EVENTS.md) for the full contract event indexing specification.
   - `vote(voter, proposal_id, choice)`: Cast an `Approve` or `Reject` vote weighted by snapshot balance (voter auth; rejects double voting, zero balance, or ended voting period).
   - `finalize_proposal(proposal_id)`: Finalize status to `Approved` or `Rejected` after voting period ends (permissionless).
   - `execute_proposal(proposal_id)`: Mark an approved proposal as `Executed` (permissionless). When an execution timelock is configured, a proposal that carries an action must first be queued and can execute only in `[eta, eta + grace_period]`.
-  - `set_execution_timelock(admin, config: TimelockConfig)` / `remove_execution_timelock(admin)` / `get_execution_timelock() -> Option<TimelockConfig>`: Opt-in execution delay for proposals that carry an action (admin auth; `min_delay` must be `1..=2_592_000` seconds, `grace_period > 0`). New settings apply to proposals queued afterwards.
+  - `set_execution_timelock(admin, config: TimelockConfig)` / `remove_execution_timelock(admin)` / `get_execution_timelock() -> Option<TimelockConfig>`: Opt-in execution delay for proposals that carry an action (admin auth; `min_delay` must be `1..=2_592_000` seconds, `grace_period` must be `1..=2_592_000` seconds). New settings apply to proposals queued afterwards.
   - `queue_proposal(proposal_id) -> QueuedActionRecord`: Queue an `Approved` proposal that carries an action behind the timelock (permissionless). Writes an immutable record `{ action_digest, queued_at, eta, grace_period }` and moves the proposal to `Queued`.
   - `cancel_queued_proposal(admin, proposal_id) -> CancellationRecord`: Cancel a `Queued` proposal during its delay (admin auth; only while `now < eta`, rejected with `Cancellation window closed` from the ETA on; not blocked by a governance pause). Writes an immutable record `{ cancelled_by, cancelled_at, eta }`, keeps the queue record, and moves the proposal to `Cancelled`. The proposer's `cancel_proposal` is unchanged (active proposals with no votes only).
   - `get_queued_action(proposal_id) -> Option<QueuedActionRecord>` / `get_queue_cancellation(proposal_id) -> Option<CancellationRecord>`: The retained, verifiable record of queued and cancelled intent.
@@ -123,7 +123,7 @@ See [EVENTS.md](./EVENTS.md) for the full contract event indexing specification.
   - `interface_id() -> BytesN<32>`: Stable 32-byte interface identifier.
   - `deployment_manifest_digest() -> BytesN<32>`: Manifest digest.
   - `supports_version(major, minor, patch) -> bool`: SemVer compatibility check.
-  - `interface_features() -> Vec<Symbol>`: Returns `["proposal_lifecycle", "vote_weighting", "config_admin", "interface_query", "quorum_state", "execution_receipts"]`.
+  - `interface_features() -> Vec<Symbol>`: Returns `["proposal_lifecycle", "vote_weighting", "config_admin", "interface_query", "quorum_state", "execution_receipts", "role_capabilities"]`.
 - **Events**:
   - `prop_crt`: `(symbol_short!("prop_crt"), proposal_id: u32)` → `EventProposalCreated { proposal_id, talos_id, proposer, snapshot_ledger, end_ledger }`.
   - `vote`: `(symbol_short!("vote"), proposal_id: u32)` → `EventVoteCast { proposal_id, voter, choice, weight }`.
@@ -173,6 +173,7 @@ See [EVENTS.md](./EVENTS.md) for the full contract event indexing specification.
 - **Entry Points**:
   - `initialize(admin, registry_contract) -> Result<(), ContractError>`: Initialize contract admin and registry contract address.
   - `commit_epoch(admin, talos_id, total_amount, expiry_secs) -> Result<u64, ContractError>`: Commit a new dividend epoch with total funds and expiry window (admin auth).
+  - `commit_epoch_manifest(admin, talos_id, funded_amount, entitlement_digest, expiry_secs) -> Result<u64, ContractError>`: Commit a round with an immutable funding amount and recipient entitlement digest.
   - `commit_epoch_idempotent(admin, idempotency_key, talos_id, total_amount, expiry_secs) -> Result<u64, ContractError>`: Commit a new dividend epoch bound to an administrator-supplied 32-byte key; returns the original epoch ID on identical replay and rejects conflicting key reuse with `IdempotencyConflict` (admin auth).
   - `claim_dividend(claimant, talos_id, epoch_id, patron_creator, patron_investor, patron_treasury, creator_share, investor_share, treasury_share) -> Result<i128, ContractError>`: Claim dividend allocation for a patron role (claimant auth).
   - `recover_expired(admin, talos_id, epoch_id) -> Result<i128, ContractError>`: Sweep unclaimed funds after epoch expiration (admin auth).
@@ -294,7 +295,7 @@ To add a new domain to an existing contract:
 ```bash
 # Install Rust
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 
 # Install Soroban CLI
 cargo install --locked soroban-cli
@@ -312,8 +313,8 @@ pnpm build
 # Build individual contracts
 pnpm build:registry
 pnpm build:name-service
-cargo build --target wasm32-unknown-unknown --release -p talos-governance
-cargo build --target wasm32-unknown-unknown --release -p talos-dividends
+cargo build --target wasm32v1-none --release -p talos-governance
+cargo build --target wasm32v1-none --release -p talos-dividends
 ```
 
 ## Deployment Guide
@@ -325,7 +326,7 @@ Before deploying, ensure all prerequisites are installed and configured:
 ```bash
 # 1. Install/update Rust and WASM target
 rustup update
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 
 # 2. Install Stellar CLI (replaces soroban-cli)
 cargo install --locked stellar-cli --features opt
@@ -351,13 +352,13 @@ From the `contracts/` directory:
 cd contracts
 
 # Build all contracts in release mode (optimized for WASM)
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 
 # Output location:
-# - target/wasm32-unknown-unknown/release/talos_registry.wasm
-# - target/wasm32-unknown-unknown/release/talos_name_service.wasm
-# - target/wasm32-unknown-unknown/release/talos_governance.wasm
-# - target/wasm32-unknown-unknown/release/talos_dividends.wasm
+# - target/wasm32v1-none/release/talos_registry.wasm
+# - target/wasm32v1-none/release/talos_name_service.wasm
+# - target/wasm32v1-none/release/talos_governance.wasm
+# - target/wasm32v1-none/release/talos_dividends.wasm
 ```
 
 **Testnet vs Mainnet**: The `--network` flag in deployment commands switches targets:
@@ -371,14 +372,14 @@ Option A: Manual Deployment (full control)
 ```bash
 # Deploy TalosRegistry
 REGISTRY_CONTRACT=$(stellar contract deploy \
-  --wasm target/wasm32-unknown-unknown/release/talos_registry.wasm \
+  --wasm target/wasm32v1-none/release/talos_registry.wasm \
   --network testnet \
   --source deployer)
 echo "TalosRegistry: $REGISTRY_CONTRACT"
 
 # Deploy TalosNameService
 NAME_SERVICE_CONTRACT=$(stellar contract deploy \
-  --wasm target/wasm32-unknown-unknown/release/talos_name_service.wasm \
+  --wasm target/wasm32v1-none/release/talos_name_service.wasm \
   --network testnet \
   --source deployer)
 echo "TalosNameService: $NAME_SERVICE_CONTRACT"
@@ -557,8 +558,8 @@ stellar contract invoke --id "$GOVERNANCE_CONTRACT" --network testnet -- version
 - [ ] Stellar CLI installed: `stellar --version`
 - [ ] Deployer keypair created: `stellar keys ls`
 - [ ] Deployer account has XLM: `stellar account info --source deployer --network testnet`
-- [ ] Contracts build successfully: `cargo build --target wasm32-unknown-unknown --release`
-- [ ] WASM files exist: `ls target/wasm32-unknown-unknown/release/*.wasm`
+- [ ] Contracts build successfully: `cargo build --target wasm32v1-none --release`
+- [ ] WASM files exist: `ls target/wasm32v1-none/release/*.wasm`
 - [ ] TalosRegistry deployed and `version()` returns `[1, 1, 0]`
 - [ ] TalosNameService initialized: `stellar contract invoke --id <NAME_SERVICE_ID> -- is_name_available --name test`
 - [ ] TalosGovernance deployed (initialized if `GOVERNANCE_ADMIN` + `GOVERNANCE_PULSE_TOKEN` env vars set)
@@ -572,7 +573,7 @@ stellar contract invoke --id "$GOVERNANCE_CONTRACT" --network testnet -- version
 |-------|-------|----------|
 | "Signature verification failed" | Wrong network | Verify `--network testnet\|mainnet` matches keypair |
 | "Account not found" | Deployer unfunded | Fund via lab.stellar.org or friendbot |
-| "Build failed" | Missing WASM target | Run `rustup target add wasm32-unknown-unknown` |
+| "Build failed" | Missing WASM target | Run `rustup target add wasm32v1-none` |
 | "Contract not initialized" | TalosNameService init skipped | Run initialize command with registry_id |
 | "WASM too large" | Optimization issue | Run release build only: `--release` flag |
 | "Timelock enabled: action must be scheduled" | min_delay > 0 | Use `schedule_action` then `execute_action` |
@@ -1049,10 +1050,10 @@ cargo test -p talos-name-service
 
 | Entry-point | Auth | Description |
 |-------------|------|-------------|
-| `schedule_action(action, delay)` | Admin (`ProtocolWallet`) | Queues an `AdminAction` with `eta = now + delay`. `delay` must be ≥ `min_delay`. Returns `proposal_id`. |
+| `schedule_action(action, delay)` | Admin (`ProtocolWallet`) | Queues an `AdminAction` with `eta = now + delay`. `delay` must be ≥ `min_delay` and ≤ 30 days. Returns `proposal_id`. |
 | `execute_action(proposal_id)` | None (permissionless) | Executes a `Scheduled` proposal once `now ≥ eta` and `now ≤ eta + grace_period`. |
 | `cancel_action(proposal_id)` | Admin (`ProtocolWallet`) | Marks a `Scheduled` proposal as `Cancelled`. |
-| `set_timelock_config(min_delay, grace_period)` | Admin (`ProtocolWallet`) | Updates timelock parameters. `min_delay` ≤ 30 days; `grace_period` > 0. |
+| `set_timelock_config(min_delay, grace_period)` | Admin (`ProtocolWallet`) | Updates timelock parameters. `min_delay` ≤ 30 days; `grace_period` must be > 0 and ≤ 30 days. |
 | `get_timelock_config()` | None | Returns current `TimelockConfig`. |
 | `get_timelock_proposal(proposal_id)` | None | Returns `Option<TimelockProposal>` by ID. |
 
@@ -1067,10 +1068,10 @@ cargo test -p talos-name-service
 
 | Entry-point | Auth | Description |
 |-------------|------|-------------|
-| `schedule_action(action, delay)` | Admin | Queues an `AdminAction`. Returns `proposal_id`. |
+| `schedule_action(action, delay)` | Admin | Queues an `AdminAction`. `delay` must be ≥ `min_delay` and ≤ 30 days. Returns `proposal_id`. |
 | `execute_action(proposal_id)` | None (permissionless) | Executes after ETA, within grace window. |
 | `cancel_action(proposal_id)` | Admin | Cancels a pending proposal. |
-| `set_timelock_config(min_delay, grace_period)` | Admin | Updates timelock parameters. |
+| `set_timelock_config(min_delay, grace_period)` | Admin | Updates timelock parameters. `min_delay` ≤ 30 days; `grace_period` must be > 0 and ≤ 30 days. |
 | `get_timelock_config()` | None | Returns current `TimelockConfig`. |
 | `get_timelock_proposal(proposal_id)` | None | Returns `Option<TimelockProposal>` by ID. |
 | `set_admin(new_admin)` | Admin (or open on first call) | Sets/transfers the admin role. Blocked when `min_delay > 0` — use `schedule_action(SetAdmin(...))`. |
@@ -1088,7 +1089,8 @@ cargo test -p talos-name-service
 | Parameter | Default | Maximum | Notes |
 |-----------|---------|---------|-------|
 | `min_delay` | `0` (disabled) | `2,592,000` (30 days) | Minimum number of seconds between scheduling and execution |
-| `grace_period` | `604,800` (7 days) | None | Window after ETA during which execution is valid. Must be > 0. |
+| `grace_period` | `604,800` (7 days) | `2,592,000` (30 days) | Window after ETA during which execution is valid. Must be > 0. |
+| `delay` (per proposal) | n/a | `2,592,000` (30 days) | Seconds between scheduling and ETA. Must also be ≥ `min_delay`. |
 
 ### Proposal storage
 
@@ -1424,13 +1426,13 @@ From the `contracts/` workspace:
 
 ```bash
 cd contracts
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 
 # Run all contract unit tests on the host test runtime
 cargo test
 
 # Build optimized WASM artifacts for deployment
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 
 # Run with output when debugging
 cargo test -- --nocapture

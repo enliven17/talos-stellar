@@ -108,16 +108,6 @@ const SIGNATURE_HEADERS = new Set([
   "x-talos-timestamp",
 ]);
 
-/** Encode a raw signature as standard base64 for the `X-Talos-Signature` header. */
-export function encodeSignature(signature: Uint8Array): string {
-  let binary = "";
-  for (const byte of signature) binary += String.fromCharCode(byte);
-  return typeof btoa === "function"
-    ? btoa(binary)
-    : Buffer.from(signature).toString("base64");
-}
-
-/** Encode a byte array as base64url (used for body digest in canonicalization). */
 function base64Url(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -414,6 +404,10 @@ export class StellarKeypairSigner implements RequestSigner {
   }
 }
 
+export function encodeSignature(bytes: Uint8Array): string {
+  return base64Url(bytes);
+}
+
 export interface WalletSignMessageResult {
   signature: string | Uint8Array;
   signerAddress?: string;
@@ -533,4 +527,17 @@ export class WalletMessageSigner implements RequestSigner {
         : undefined;
     return { algorithm: this.algorithm, keyId: this.keyId, signature, metadata };
   }
+}
+
+/**
+ * Canonicalize an HTTP request and sign it with a browser wallet signer.
+ * Wallet errors surface as {@link SigningError} (e.g. `REJECTED`).
+ */
+export async function signRequestWithWallet(
+  signer: WalletMessageSigner,
+  request: CanonicalRequest,
+  options?: SignOptions,
+): Promise<SignatureResult> {
+  const bytes = await canonicalizeRequest(request);
+  return signer.sign({ kind: "http-request-v1", bytes }, options);
 }

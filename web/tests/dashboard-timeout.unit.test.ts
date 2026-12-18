@@ -49,7 +49,7 @@ describe("GET /api/dashboard timeout handling", () => {
       }),
     }));
 
-    const req = new NextRequest("http://localhost/api/dashboard?wallet=GABC1234567890", {
+    const req = new NextRequest("http://localhost/api/dashboard?wallet=GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5", {
       headers: { "x-request-id": "req-timeout-patron" },
     });
 
@@ -83,7 +83,7 @@ describe("GET /api/dashboard timeout handling", () => {
     // Main query never resolves
     mocks.dbFindMany.mockImplementation(() => new Promise(() => {}));
 
-    const req = new NextRequest("http://localhost/api/dashboard?wallet=GABC1234567890", {
+    const req = new NextRequest("http://localhost/api/dashboard?wallet=GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5", {
       headers: { "x-request-id": "req-timeout-main" },
     });
 
@@ -135,7 +135,7 @@ describe("GET /api/dashboard timeout handling", () => {
       },
     ]);
 
-    const req = new NextRequest("http://localhost/api/dashboard?wallet=GABC1234567890");
+    const req = new NextRequest("http://localhost/api/dashboard?wallet=GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5");
     const res = await GET(req);
 
     expect(res.status).toBe(200);

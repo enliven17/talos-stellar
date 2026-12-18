@@ -138,13 +138,14 @@ def _wrap_key(raw_key: bytes, master_password: str) -> str:
 def _unwrap_key(blob: str, master_password: str) -> bytes:
     """Decrypt an ``ENC::`` blob produced by :func:`_wrap_key`.
 
-    Raises :class:`MasterKeyError` if decryption fails (wrong password or
-    corrupted blob).
+    Validates base64 strictly (rejecting non-alphabet characters) and raises
+    :class:`MasterKeyError` if decoding or decryption fails (wrong password,
+    malformed base64, or corrupted blob).
     """
     if not blob.startswith("ENC::"):
         raise MasterKeyError("Key material is not in wrapped ENC:: format")
     try:
-        raw = base64.b64decode(blob[len("ENC::") :])
+        raw = base64.b64decode(blob[len("ENC::") :], validate=True)
         if len(raw) < 16 + 12 + 16:
             raise ValueError("Blob too short")
         salt, nonce, ct = raw[:16], raw[16:28], raw[28:]
@@ -478,7 +479,7 @@ class CheckpointStore:
         IdentityError
             If *expected_agent_id* is supplied and does not match.
         TamperError
-            If HMAC verification fails.
+            If HMAC verification or ciphertext decoding/decryption fails.
         MasterKeyError
             If the master password cannot unwrap the key.
         SchemaError
@@ -568,8 +569,8 @@ class CheckpointStore:
 
         # Decrypt ciphertext
         try:
-            ct = base64.b64decode(env["ct"])
-            ct_nonce = base64.b64decode(env["ct_nonce"])
+            ct = base64.b64decode(env["ct"], validate=True)
+            ct_nonce = base64.b64decode(env["ct_nonce"], validate=True)
             plaintext = AESGCM(enc_key).decrypt(ct_nonce, ct, None)
         except Exception as exc:
             raise TamperError(f"Ciphertext decryption failed: {exc}") from exc

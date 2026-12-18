@@ -47,7 +47,19 @@ export interface RateLimitStore {
     key: string,
     windowMs: number,
     options?: RateLimitStoreIncrementOptions,
-  ): Promise<{ count: number; resetAt: number }>;
+  ): Promise<{ count: number; resetAt: number | null }>;
+}
+
+/**
+ * Compute a valid future window reset timestamp (Unix ms) or `null` if
+ * `windowMs` is non-positive, non-finite, or produces an out-of-range Date.
+ */
+function resolveWindowResetAt(now: number, windowMs: number): number | null {
+  if (typeof windowMs !== "number" || !Number.isFinite(windowMs) || windowMs <= 0) {
+    return null;
+  }
+  const candidate = now + windowMs;
+  return isValidResetAt(candidate) ? candidate : null;
 }
 
 // ─── In-memory store (process-local) ─────────────────────────────
@@ -75,7 +87,7 @@ export class MemoryRateLimitStore implements RateLimitStore {
     key: string,
     windowMs: number,
     _options?: RateLimitStoreIncrementOptions,
-  ): Promise<{ count: number; resetAt: number }> {
+  ): Promise<{ count: number; resetAt: number | null }> {
     const now = Date.now();
     const validResetAt = resolveWindowResetAt(now, windowMs);
     const expiresAt =
@@ -294,9 +306,12 @@ export class RedisRateLimitStore implements RateLimitStore {
     key: string,
     windowMs: number,
     options?: RateLimitStoreIncrementOptions,
-  ): Promise<{ count: number; resetAt: number }> {
+  ): Promise<{ count: number; resetAt: number | null }> {
     const now = Date.now();
-    const resetAt = now + windowMs;
+    const validResetAt = resolveWindowResetAt(now, windowMs);
+    const expireAtMs = Math.ceil(
+      validResetAt ?? now + DEFAULT_UNKNOWN_RESET_RETRY_AFTER_SECONDS * 1_000,
+    );
     const opClass: OperationClass = options?.operationClass ?? "standard";
     const graceTtlMs = options?.graceTtlMs ?? this.defaultGraceTtlMs;
 
@@ -364,12 +379,13 @@ export class RedisRateLimitStore implements RateLimitStore {
           { key, opClass, outageDurationMs },
           "rate-limit: fail-closed enforced for payment/privileged operation during store outage",
         );
-        return { count: Number.MAX_SAFE_INTEGER, resetAt };
+        return { count: Number.MAX_SAFE_INTEGER, resetAt: null };
       }
 
       // If global strict failClosed is configured, fail closed for all paths
       if (this.failClosed) {
-        return { count: Number.MAX_SAFE_INTEGER, resetAt };
+        // Deny all traffic when Redis is down (strict mode); reset time is genuinely unknown.
+        return { count: Number.MAX_SAFE_INTEGER, resetAt: null };
       }
 
       // Bounded grace window check: if outage duration exceeds graceTtlMs, fail closed
@@ -378,7 +394,7 @@ export class RedisRateLimitStore implements RateLimitStore {
           { key, opClass, outageDurationMs, graceTtlMs },
           "rate-limit: outage exceeded bounded grace period, failing closed",
         );
-        return { count: Number.MAX_SAFE_INTEGER, resetAt };
+        return { count: Number.MAX_SAFE_INTEGER, resetAt: null };
       }
 
       // Within bounded grace period: fallback to memory store for standard / read operations

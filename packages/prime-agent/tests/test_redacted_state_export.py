@@ -34,7 +34,7 @@ import json
 import pytest
 
 from talos_agent.db import LocalDB
-from talos_agent.db.facade import DbFacade, RedactedStateExport
+from talos_agent.db.facade import DbFacade
 
 
 # ─── Fixtures ─────────────────────────────────────────────────────────────────
