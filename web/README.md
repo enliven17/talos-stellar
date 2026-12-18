@@ -176,6 +176,13 @@ All public REST endpoints are available at both unversioned (`/api/...`) and ver
 
 The `X-API-Version` response header indicates the effective API version serving the request. When a version is deprecated, the `Deprecation: true` header is added to every response for that version — including `429` rate-limit rejections, so a retried request still carries the signal. `Sunset` is optional metadata set alongside `Deprecation` only when a removal date has been decided; omitting it does not suppress `Deprecation`.
 
+Unversioned requests without an `Accept-Version` header use the default version (v1). A supported path version takes precedence over `Accept-Version`. An explicit request for an unknown version is rejected with a structured error instead of falling back to the default:
+
+- Unknown path version (for example `/api/v2/...`): `404` with code `UNSUPPORTED_API_VERSION`.
+- Unknown `Accept-Version` header (for example `Accept-Version: 2` on an unversioned path): `400` with code `UNSUPPORTED_API_VERSION`.
+
+Both errors use the standard error envelope (`code`, `message`, `requestId`) and name the supported versions in `message` and `supportedVersions`.
+
 ### Adding a new API version
 
 1. Add the version entry to `SUPPORTED_VERSIONS` in `src/lib/api-versioning.ts`.

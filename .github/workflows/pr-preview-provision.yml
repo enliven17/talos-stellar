@@ -8,6 +8,10 @@ jobs:
   provision:
     runs-on: ubuntu-latest
     environment: preview
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
     
     steps:
       - name: Checkout repository
@@ -45,6 +49,7 @@ jobs:
         run: pnpm env:cleanup ${{ github.event.pull_request.number }}
 
       - name: Comment on PR
+        if: github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/github-script@v9
         with:
           script: |
