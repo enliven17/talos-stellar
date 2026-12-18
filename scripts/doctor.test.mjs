@@ -3,7 +3,9 @@ import { mkdtempSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { diagnose, formatReport, runCommand } from "./doctor.mjs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { diagnose, formatJsonReport, formatReport, runCommand } from "./doctor.mjs";
 
 function tools(outputs) {
   return (command, args) => {
@@ -253,4 +255,57 @@ test("treats an empty version probe as an execution failure", () => {
   assert.equal(report.exitCode, 1);
   assert.equal(docker.reason, "execution-failure");
   assert.match(docker.message, /Docker could not be executed.*produced no output/);
+});
+
+test("reports mismatched and unrecognized versions as sanitized structured findings", () => {
+  const report = diagnose({
+    run: tools({
+      ...healthyTools,
+      "pnpm --version": "pnpm 8.15.0 from C:\\Users\\contributor\\private-cache",
+      "python3 --version": "python version unavailable at C:\\Users\\contributor\\private-cache",
+    }),
+    nodeVersion: "v20.0.0",
+    platform: "linux",
+  });
+  const pnpm = report.results.find((result) => result.id === "pnpm");
+  const python = report.results.find((result) => result.id === "python");
+
+  assert.equal(pnpm.code, "version_mismatch");
+  assert.equal(pnpm.expected, ">=9.0.0");
+  assert.equal(pnpm.observed, "8.15.0");
+  assert.equal(python.code, "version_unrecognized");
+  assert.equal(python.expected, ">=3.11.0");
+  assert.equal(python.observed, null);
+  assert.doesNotMatch(formatReport(report), /private-cache/);
+  assert.doesNotMatch(formatJsonReport(report), /private-cache/);
+});
+
+test("JSON report includes structured findings and the stable process exit code", () => {
+  const report = diagnose({
+    run: tools(healthyTools),
+    nodeVersion: "v18.19.0",
+    platform: "linux",
+  });
+  const json = JSON.parse(formatJsonReport(report));
+
+  assert.equal(json.exitCode, 1);
+  assert.ok(Array.isArray(json.findings));
+  assert.equal(json.findings.find((finding) => finding.id === "node").expected, ">=20.0.0");
+  assert.equal(json.findings.find((finding) => finding.id === "node").observed, "18.19.0");
+});
+
+test("doctor --json emits parseable JSON and keeps its exit code in sync", () => {
+  const result = spawnSync(
+    process.execPath,
+    [fileURLToPath(new URL("./doctor.mjs", import.meta.url)), "--json"],
+    { encoding: "utf8" },
+  );
+  const report = JSON.parse(result.stdout);
+
+  assert.equal(result.status, report.exitCode);
+  assert.ok(Array.isArray(report.findings));
+  assert.ok(report.findings.every((finding) =>
+    typeof finding.expected === "string" &&
+    (finding.observed === null || typeof finding.observed === "string"),
+  ));
 });
