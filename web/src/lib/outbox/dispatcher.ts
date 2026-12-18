@@ -1,5 +1,5 @@
 import * as store from "./store";
-import { getConsumers } from "./registry";
+import { getRegisteredConsumers } from "./registry";
 import { validatePayload } from "./payload-schema";
 import { DEFAULT_OUTBOX_PAYLOAD_VERSION, DEFAULT_SUPPORTED_PAYLOAD_VERSIONS, outboxConfig } from "./config";
 import { boundRetryDelayMs } from "./retry";
@@ -103,11 +103,16 @@ export interface DispatchOnceOptions {
  * a serverless function's execution budget (see /api/internal/outbox/drain
  * and scripts/outbox-worker.ts).
  *
- * All consumers registered for an event's type run before it's ack'd; if
- * any throws, the whole event is retried (all consumers run again) or
- * dead-lettered per the retry policy — so consumers must be idempotent.
- * An event type with zero registered consumers dead-letters immediately
- * (nothing to retry against).
+ * Delivery state is tracked independently per registered consumer:
+ * - Each consumer that succeeds is persisted as `acked` and skipped on
+ *   subsequent retries if another consumer fails.
+ * - A failing consumer records its own retry backoff (`nextRetryAt`) or
+ *   transitions to `dead_letter` when its retry budget is exhausted.
+ * - The event itself is marked `dispatched` only once all registered
+ *   consumers are `acked`, rescheduled to the earliest pending consumer's
+ *   `nextRetryAt` while retries remain, or marked `dead_letter` once no
+ *   pending consumers remain and at least one consumer dead-lettered.
+ * - An event type with zero registered consumers dead-letters immediately.
  *
  * If a payload schema is declared for the event type (registerPayloadSchema)
  * and the payload violates it, the event is quarantined before any consumer
@@ -172,17 +177,100 @@ export async function dispatchOnce(opts: DispatchOnceOptions = {}): Promise<Disp
         retryNotBeforeMonotonicMs.delete(event.id);
       }
 
-      const handlers = getConsumers(event.eventType);
+      const consumers = getRegisteredConsumers(event.eventType);
 
-      if (handlers.length === 0) {
+      if (consumers.length === 0) {
         await store.fail(event.id, leaseId, new Error(`No consumer registered for event type "${event.eventType}"`));
         retryNotBeforeMonotonicMs.delete(event.id);
         summary.deadLettered += 1;
         return;
       }
 
-      try {
-        for (const handler of handlers) await handler(event);
+      const deliveries = await store.getConsumerDeliveries(event.id);
+      const deliveryByConsumer = new Map(deliveries.map((d) => [d.consumerId, d]));
+
+      const now = Date.now();
+      let earliestRetryAt: Date | null = null;
+      let earliestRetryDelayMs = 0;
+      let hasDeadLetter = false;
+      let lastError: unknown = null;
+      let leaseLost = false;
+
+      // Relative delay comes from the delivery row's own timestamps (as with the
+      // event-level runAt - updatedAt) so a wall-clock jump can't shorten it.
+      const trackRetryAt = (delivery: { nextRetryAt: Date; updatedAt?: Date }) => {
+        const candidate = delivery.nextRetryAt;
+        if (earliestRetryAt === null || candidate.getTime() < earliestRetryAt.getTime()) {
+          earliestRetryAt = candidate;
+          const runAtMs = candidate.getTime();
+          const updatedAtMs = delivery.updatedAt instanceof Date ? delivery.updatedAt.getTime() : NaN;
+          earliestRetryDelayMs = Number.isFinite(updatedAtMs) ? runAtMs - updatedAtMs : runAtMs - Date.now();
+        }
+      };
+
+      for (const { id: consumerId, handler } of consumers) {
+        const existing = deliveryByConsumer.get(consumerId);
+
+        if (existing?.status === "acked") {
+          continue;
+        }
+
+        if (existing?.status === "dead_letter") {
+          hasDeadLetter = true;
+          if (lastError === null && existing.lastError) lastError = existing.lastError;
+          continue;
+        }
+
+        if (existing?.status === "pending" && existing.nextRetryAt.getTime() > now) {
+          trackRetryAt(existing);
+          if (lastError === null && existing.lastError) lastError = existing.lastError;
+          continue;
+        }
+
+        try {
+          await handler(event);
+          const ackedDelivery = await store.ackConsumer(event.id, consumerId, leaseId);
+          if (!ackedDelivery) {
+            leaseLost = true;
+            break;
+          }
+        } catch (err) {
+          const failedDelivery = await store.failConsumer(event.id, consumerId, leaseId, err);
+          if (!failedDelivery) {
+            leaseLost = true;
+            break;
+          }
+          lastError = err;
+          if (failedDelivery.status === "dead_letter") {
+            hasDeadLetter = true;
+          } else {
+            trackRetryAt(failedDelivery);
+          }
+        }
+      }
+
+      if (leaseLost) return;
+
+      // Assigned inside trackRetryAt, so TS narrows the binding to null here.
+      const retryAt = earliestRetryAt as Date | null;
+      if (retryAt !== null) {
+        const rescheduled = await store.rescheduleForRetry(
+          event.id,
+          leaseId,
+          retryAt,
+          lastError ?? "consumer delivery failed",
+        );
+        if (rescheduled) {
+          recordRetryCooldown(event.id, monotonicNow(), earliestRetryDelayMs);
+          summary.retried += 1;
+        }
+      } else if (hasDeadLetter) {
+        const deadLettered = await store.deadLetter(event.id, leaseId, lastError ?? "consumer retries exhausted");
+        if (deadLettered) {
+          retryNotBeforeMonotonicMs.delete(event.id);
+          summary.deadLettered += 1;
+        }
+      } else {
         const acked =
           validation.schemaVersion === null
             ? await store.ack(event.id, leaseId)
@@ -190,22 +278,6 @@ export async function dispatchOnce(opts: DispatchOnceOptions = {}): Promise<Disp
         if (acked) {
           retryNotBeforeMonotonicMs.delete(event.id);
           summary.dispatched += 1;
-        }
-      } catch (err) {
-        const failed = await store.fail(event.id, leaseId, err);
-        if (failed?.status === "dead_letter") {
-          retryNotBeforeMonotonicMs.delete(event.id);
-          summary.deadLettered += 1;
-        } else if (failed?.status === "pending") {
-          const runAtMs = failed.runAt instanceof Date ? failed.runAt.getTime() : NaN;
-          const updatedAtMs = failed.updatedAt instanceof Date ? failed.updatedAt.getTime() : NaN;
-          const relativeDelayMs = Number.isFinite(runAtMs) && Number.isFinite(updatedAtMs)
-            ? runAtMs - updatedAtMs
-            : Number.isFinite(runAtMs)
-              ? runAtMs - Date.now()
-              : 0;
-          recordRetryCooldown(event.id, monotonicNow(), relativeDelayMs);
-          summary.retried += 1;
         }
       }
     }),

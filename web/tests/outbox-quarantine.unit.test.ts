@@ -9,6 +9,11 @@ const mocks = vi.hoisted(() => ({
     ack: vi.fn(),
     fail: vi.fn(),
     quarantine: vi.fn(),
+    getConsumerDeliveries: vi.fn(),
+    ackConsumer: vi.fn(),
+    failConsumer: vi.fn(),
+    rescheduleForRetry: vi.fn(),
+    deadLetter: vi.fn(),
   },
 }));
 vi.mock("../src/lib/outbox/store", () => mocks.store);
@@ -55,6 +60,20 @@ beforeEach(() => {
   __resetPayloadSchemasForTests();
   mocks.store.reapExpiredLeases.mockResolvedValue({ requeued: 0, deadLettered: 0 });
   mocks.store.pruneDispatched.mockResolvedValue(0);
+  mocks.store.getConsumerDeliveries.mockResolvedValue([]);
+  mocks.store.ackConsumer.mockImplementation(async (eventId: string, consumerId: string) => ({
+    id: "del_1",
+    eventId,
+    consumerId,
+    status: "acked",
+    attempts: 1,
+    maxAttempts: 8,
+    nextRetryAt: new Date(),
+    lastError: null,
+    ackedAt: new Date(),
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  }));
 });
 
 describe("outbox/payload-schema — validatePayload", () => {
