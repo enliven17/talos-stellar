@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
-from talos_agent.payments import USDC_TESTNET_ISSUER
 from talos_agent.tools.commerce import purchase_service
 
 

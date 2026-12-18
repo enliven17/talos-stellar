@@ -11,10 +11,12 @@ import enum
 import hashlib
 import json
 import re
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
-import uuid
+
+from talos_agent.policy.patterns import PolicyPatternError, compile_glob
 
 
 # ── Canonical hashing helpers ─────────────────────────────────────────────────
@@ -117,8 +119,6 @@ class ApprovalStatusError(ApprovalBindingError):
             or f"Approval '{approval_id}' cannot be executed with status '{status}' (expected 'approved')."
         )
         super().__init__(msg)
-
-from talos_agent.policy.patterns import PolicyPatternError, compile_glob
 
 
 # ── Enums ─────────────────────────────────────────────────────────────────────

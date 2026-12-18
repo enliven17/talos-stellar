@@ -266,6 +266,7 @@ def _mock_purchase_env(payment_details: dict):
     mock_db.get_spending_period.return_value = 0.0
     mock_db.add_commerce_job.return_value = None
     mock_db.record_spending.return_value = None
+    mock_db.find_unknown_commerce_job.return_value = None
 
     mock_settings = MagicMock()
     mock_settings.approval_threshold = "50"

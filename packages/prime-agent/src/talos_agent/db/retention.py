@@ -172,7 +172,7 @@ def preview_table_retention(
             f'SELECT MIN("{actual_date_col}"), MAX("{actual_date_col}") FROM ('
             f'  SELECT "{actual_date_col}" FROM "{table}" '
             f'  ORDER BY "{actual_date_col}" ASC LIMIT ?'
-            f')',
+            f")",
             (excess,),
         ).fetchone()
         oldest_candidate = str(res[0]) if res and res[0] is not None else None
@@ -250,7 +250,11 @@ def preview_state_retention(
             rc, date_col, policy = TABLE_RECORD_CLASSES[tbl]
         else:
             # Fallback default for dynamic or extension tables
-            rc, date_col, policy = (RecordClass.OPERATIONAL, "created_at", "unclassified")
+            rc, date_col, policy = (
+                RecordClass.OPERATIONAL,
+                "created_at",
+                "unclassified",
+            )
 
         if target_class and rc != target_class:
             continue
@@ -272,10 +276,16 @@ def preview_state_retention(
         s["candidate_records"] += preview.candidate_count
 
         if preview.oldest_candidate:
-            if s["oldest_boundary"] is None or preview.oldest_candidate < s["oldest_boundary"]:
+            if (
+                s["oldest_boundary"] is None
+                or preview.oldest_candidate < s["oldest_boundary"]
+            ):
                 s["oldest_boundary"] = preview.oldest_candidate
         if preview.newest_candidate:
-            if s["newest_boundary"] is None or preview.newest_candidate > s["newest_boundary"]:
+            if (
+                s["newest_boundary"] is None
+                or preview.newest_candidate > s["newest_boundary"]
+            ):
                 s["newest_boundary"] = preview.newest_candidate
 
     return StateRetentionPreviewReport(

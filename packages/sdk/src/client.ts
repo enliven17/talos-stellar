@@ -45,6 +45,20 @@ import type {
   WebhookDelivery,
   ListWebhookDeliveriesParams,
   WebhookDeliveryPage,
+  ApiKey,
+  ApiKeyCreated,
+  CreateApiKeyParams,
+  RegenerateKeyParams,
+  ClaimJobParams,
+  HeartbeatJobParams,
+  ExtendJobLeaseParams,
+  ReleaseJobParams,
+  ReportJobProgressParams,
+  ClaimedJob,
+  HeartbeatResponse,
+  ReleaseJobResponse,
+  JobProgressResponse,
+  RequiredCapabilities,
 } from "./types.js";
 
 import {
@@ -60,6 +74,7 @@ import {
 } from "./pagination.js";
 import {
   TalosAPIError,
+  TalosDeadlineExceededError,
   TalosTransportError,
   TalosPaymentError,
   TalosTimeoutError,
@@ -72,6 +87,10 @@ import {
   diagnoseBuyerProof,
   SENSITIVE_FIELD_PATTERN,
   type RateLimitInfo,
+  parseEndpointCapabilities,
+  describeCapabilityMismatch,
+  snapshotHeaders,
+  TalosCapabilityError,
 } from "./errors.js";
 import {
   TranscriptRecorder,
@@ -244,6 +263,16 @@ export type ResolvedRetryPolicy = Readonly<Required<RetryPolicyOptions>>;
 
 /** Frozen snapshot of the effective typed retry policy. */
 export type ResolvedRetryOptions = Readonly<Required<RetryOptions>>;
+
+/**
+ * Whether a header name carries credentials. Reuses the field pattern from
+ * errors.ts, also matching `x-` prefixed variants (`x-api-key`) and payment
+ * proof headers (`x-payment`).
+ */
+function isSensitiveHeader(name: string): boolean {
+  const bare = name.replace(/^x-/i, "");
+  return SENSITIVE_FIELD_PATTERN.test(bare) || /^payment(-.+)?$/i.test(bare);
+}
 
 // ─── ETag cache ────────────────────────────────────────────────────────────
 
@@ -1094,6 +1123,15 @@ export class TalosClient {
     return this.etagStore;
   }
 
+  /**
+   * Number of currently tracked in-flight GET deduplications. Useful for
+   * observability tests and debugging. Returns 0 when the feature is
+   * disabled.
+   */
+  getInFlightCount(): number {
+    return this.inFlightGets.size;
+  }
+
   private etagCacheKey(method: string, url: string): string | null {
     if (method.toUpperCase() !== "GET" || !this.etagStore) return null;
     // Include the origin (baseUrl) explicitly in the cache key to prevent
@@ -1170,7 +1208,7 @@ export class TalosClient {
     // Mask sensitive headers so credential values are not exposed.
     const safeHeaders: Record<string, string> = {};
     for (const [k, v] of Object.entries(this.headers)) {
-      if (SENSITIVE_FIELD_PATTERN.test(k)) {
+      if (isSensitiveHeader(k)) {
         safeHeaders[k] = "[REDACTED]";
       } else {
         safeHeaders[k] = v;
@@ -1430,18 +1468,6 @@ export class TalosClient {
       }
     }
 
-    if (this.typedRetryEnabled) {
-      const delay = Math.min(
-        this.retryOptions.baseDelayMs * Math.pow(2, attempt - 1),
-        this.retryOptions.maxDelayMs,
-      );
-      const jitter = this.retryOptions.jitter;
-      return Math.max(
-        0,
-        Math.round(delay * (1 - jitter + 2 * jitter * Math.random())),
-      );
-    }
-
     const exponent = Math.pow(2, attempt - 1);
     const delay = Math.min(
       this.retryPolicy.baseDelayMs * exponent,
@@ -1648,7 +1674,41 @@ export class TalosClient {
    * chaos injector is configured — callers rely on fetch being invoked
    * synchronously so abort listeners attach before `abort()`.
    */
-  private async request<T>(path: string, init?: RequestOptions): Promise<T> {
+  private request<T>(path: string, init?: RequestOptions): Promise<T> {
+    const method = (init?.method ?? "GET").toUpperCase();
+    const url = this.buildUrl(path, init?.params);
+
+    // ── In-flight GET deduplication ──────────────────────────
+    // A call with capability requirements must see its own response headers.
+    const dedupKey = init?.requireCapabilities ? null : this.dedupeKey(method, url);
+    if (dedupKey !== null) {
+      const existing = this.inFlightGets.get(dedupKey);
+      if (existing !== undefined) {
+        try {
+          this.dedupeOptions?.onDedupe({ url, method });
+        } catch {
+          // Observer must not break the request.
+        }
+        // The caller's AbortSignal is intentionally not attached to the shared
+        // request: aborting one consumer must not cancel it for other waiters.
+        return existing as Promise<T>;
+      }
+    }
+
+    const inflight = this._executeRequest<T>(path, init);
+    if (dedupKey !== null) {
+      this.inFlightGets.set(dedupKey, inflight);
+      // Drop the entry once settled so the next call issues a fresh request.
+      const drop = () => {
+        this.inFlightGets.delete(dedupKey);
+      };
+      inflight.then(drop, drop);
+    }
+    return inflight;
+  }
+
+  /** Retry loop behind {@link request}; callers manage the in-flight map. */
+  private async _executeRequest<T>(path: string, init?: RequestOptions): Promise<T> {
     const { params, signal, idempotencyKey, timeoutMs: callTimeoutMs, requireCapabilities, ...requestInit } = init ?? {};
     const callerSignal = signal ?? undefined;
     const method = (requestInit.method ?? "GET").toUpperCase();
@@ -1687,6 +1747,7 @@ export class TalosClient {
     const typedMaxAttempts = this.computeMaxAttempts(idempotent);
     const maxAttempts = Math.max(this.retryPolicy.maxAttempts, typedMaxAttempts);
     const startedAt = Date.now();
+
     const timeout = this.acquireTimeoutController(callerSignal, callTimeoutMs);
     const effectiveSignal = timeout?.signal ?? callerSignal;
 
@@ -1713,17 +1774,31 @@ export class TalosClient {
           let res: Response;
           try {
             res = await this.awaitRequestStage(
-              () => this.resolveFetch()(url, {
-                ...requestInit,
-                method,
-                headers,
-                ...(effectiveSignal ? { signal: effectiveSignal } : {}),
-              }),
+              () =>
+                this.resolveFetch()(url, {
+                  ...requestInit,
+                  method,
+                  headers,
+                  ...(effectiveSignal ? { signal: effectiveSignal } : {}),
+                }),
               effectiveSignal,
               path,
             );
           } catch (cause) {
             if (cause instanceof TalosAPIError) throw cause;
+            if (this.recorder) {
+              const entry = this.recorder.record({
+                method,
+                path: url,
+                status: 0,
+                statusText: "Transport Failure",
+                durationMs: Date.now() - attemptStartedAt,
+                startedAt: new Date(attemptStartedAt).toISOString(),
+                attempt,
+                requestHeaders: headers,
+              });
+              this.onTranscriptEntry?.(entry);
+            }
             throw classifyTransportError(cause, path);
           }
 
@@ -1731,12 +1806,61 @@ export class TalosClient {
           // attempts that are about to fail and be retried.
           this.observeResponse(path, method, res.status, attempt, Date.now() - attemptStartedAt, res.headers);
 
+          if (this.recorder) {
+            let responsePayload: unknown;
+            try {
+              const clone = res.clone();
+              const text = await clone.text().catch(() => "");
+              if (text) {
+                try {
+                  responsePayload = JSON.parse(text);
+                } catch {
+                  responsePayload = text;
+                }
+              }
+            } catch {
+              // body stream already locked or not cloneable
+            }
+            const entry = this.recorder.record({
+              method,
+              path: url,
+              status: res.status,
+              statusText: res.statusText,
+              durationMs: Date.now() - attemptStartedAt,
+              startedAt: new Date(attemptStartedAt).toISOString(),
+              attempt,
+              requestHeaders: headers,
+              responseHeaders: res.headers,
+              responseBody: responsePayload,
+            });
+            this.onTranscriptEntry?.(entry);
+          }
+
+          // Per-request endpoint capability negotiation: read a bounded
+          // capability snapshot (`x-talos-api-version` / `x-talos-features`)
+          // off the response and fail explicitly when a required API version
+          // or feature flag is not advertised. Runs before the body (or a
+          // cached body on 304) is used so a caller never acts on a response
+          // from an endpoint it cannot safely talk to. Omitting
+          // `requireCapabilities` preserves the prior accept-any-2xx behavior.
+          if (requireCapabilities && (res.ok || res.status === 304)) {
+            const available = parseEndpointCapabilities(res.headers);
+            const mismatch = describeCapabilityMismatch(requireCapabilities, available);
+            if (mismatch !== null) {
+              throw new TalosCapabilityError(res.status, mismatch, path, requireCapabilities, available, {
+                message: mismatch,
+                headers: snapshotHeaders(res.headers),
+              });
+            }
+          }
+
           if (res.status === 304 && cachedEntry) {
             this.onCacheHit?.({ url, etag: cachedEntry.etag });
             return cachedEntry.body as T;
           }
 
           if (res.ok) {
+
             // Malformed JSON on a 2xx intentionally propagates the raw parse error.
             const body = (await this.awaitRequestStage(() => res.json(), effectiveSignal, path)) as T;
 
@@ -1744,7 +1868,7 @@ export class TalosClient {
             if (cacheKey !== null && this.etagStore) {
               const etag = res.headers.get("ETag") ?? res.headers.get("etag");
               if (etag) {
-                this.etagStore.set(cacheKey, { etag, body });
+                this.etagStore.set(cacheKey, { etag, body, version: ETAG_CACHE_VERSION });
               }
             }
 
@@ -1767,22 +1891,56 @@ export class TalosClient {
           }
           throw errorFromResponse(res.status, path, rawBody, res.headers);
         } catch (err) {
+          // Capability negotiation failures are deterministic client-side
+          // mismatches, not transient API errors: never retry, and never route
+          // to the onError observer (the endpoint returned a usable 2xx).
+          if (err instanceof TalosCapabilityError) throw err;
           if (!(err instanceof TalosAPIError)) throw err;
           lastError = err;
           if (effectiveSignal?.aborted) {
             lastError = new TalosTimeoutError(0, "Request aborted or timed out", path);
             break;
           }
-          delayMs = this.nextRetryDelay(err, {
+          const decision = this.nextRetryDelay(err, {
             method,
             attempt,
             idempotent,
             retryMethodsForCall,
             typedMaxAttempts,
           });
-          if (delayMs === null) break;
+          if (decision === null) break;
+          // timeoutMs is the total budget: never sleep into (or past) the deadline.
+          const budgetMs = callTimeoutMs ?? this.timeoutMs;
+          if (budgetMs != null) {
+            const remainingMs = Math.max(0, startedAt + budgetMs - Date.now());
+            if (decision.delayMs >= remainingMs) {
+              lastError = new TalosDeadlineExceededError(err, decision.delayMs, remainingMs);
+              break;
+            }
+          }
+          delayMs = decision.delayMs;
+          const event: RetryDecisionEvent = {
+            attempt,
+            reason: decision.reason,
+            nextDelayMs: decision.delayMs,
+            delayMs: decision.delayMs,
+            metadata: {
+              code: err.code,
+              status: err.status,
+              isRetryable: err.isRetryable,
+              ...(err.retryAfterMs !== undefined ? { retryAfterMs: err.retryAfterMs } : {}),
+            },
+            error: redactedRetryError(err),
+          };
+          if (decision.source === "status-code") {
+            try {
+              this.retryPolicy.onRetry(event);
+            } catch {
+              // A misbehaving observer must not break the bounded retry loop.
+            }
+          }
           try {
-            this.retry.onRetry({ attempt, error: err, delayMs });
+            this.retry.onRetry(event);
           } catch {
             // A misbehaving observer must not break the bounded retry loop.
           }
@@ -1792,27 +1950,6 @@ export class TalosClient {
           lastError = new TalosTimeoutError(0, "Request aborted or timed out", path);
           break;
         }
-
-        const rawBody = await res.text().catch(() => "");
-        if (res.status === 409 && idempotencyKey !== undefined && isPayloadConflict(rawBody)) {
-          throw new IdempotencyConflictError(idempotencyKey, path, rawBody);
-        }
-        throw errorFromResponse(res.status, path, rawBody, res.headers);
-      } catch (err) {
-        // Capability negotiation failures are deterministic client-side
-        // mismatches, not transient API errors: never retry, and never route
-        // to the onError observer (the endpoint returned a usable 2xx).
-        if (err instanceof TalosCapabilityError) throw err;
-        if (!(err instanceof TalosAPIError)) throw err;
-        lastError = err;
-        delayMs = this.nextRetryDelay(err, {
-          method,
-          attempt,
-          idempotent,
-          retryMethodsForCall,
-          typedMaxAttempts,
-        });
-        if (delayMs === null) break;
         try {
           await this.awaitRequestStage(
             () => this.wait(delayMs ?? 0, effectiveSignal),
@@ -2322,7 +2459,7 @@ export class TalosClient {
       }
     }
 
-    return (await res.json()) as CommerceJob;
+    return (await this.awaitRequestStage(() => res.json(), signal, path)) as CommerceJob;
   }
 
   // ── Wallet & Payments ──────────────────────────────────────
@@ -2389,6 +2526,101 @@ export class TalosClient {
 
   async getJobResult(jobId: string, options?: ReadOptions): Promise<CommerceJob> {
     return this.request(`/api/jobs/${jobId}/result`, { signal: options?.signal, timeoutMs: options?.timeoutMs, requireCapabilities: options?.requireCapabilities });
+  }
+
+  // ── Job lease lifecycle ───────────────────────────────────
+
+  /**
+   * Claim a job for processing. On success the caller receives a fencing token
+   * that must be supplied on subsequent heartbeat, extend, release, and
+   * progress calls.
+   *
+   * A 409 response (job already leased, not pending, or agent inactive) maps
+   * to a {@link TalosConflictError} with `code: "conflict_error"`.
+   */
+  async claimJob(
+    jobId: string,
+    params?: ClaimJobParams,
+    options?: WriteOptions,
+  ): Promise<ClaimedJob> {
+    return this.request(`/api/jobs/${jobId}/claim`, {
+      method: "POST",
+      body: JSON.stringify(params ?? {}),
+      idempotencyKey: options?.idempotencyKey,
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    });
+  }
+
+  /**
+   * Send a heartbeat to renew an active job lease. Requires the fencing token
+   * returned from {@link claimJob}. A 409 response (lease not held, fencing
+   * token mismatch, or agent inactive) maps to a {@link TalosConflictError}.
+   */
+  async heartbeatJob(
+    jobId: string,
+    params: HeartbeatJobParams,
+    options?: WriteOptions,
+  ): Promise<HeartbeatResponse> {
+    return this.request(`/api/jobs/${jobId}/heartbeat`, {
+      method: "POST",
+      body: JSON.stringify(params),
+      idempotencyKey: options?.idempotencyKey,
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    });
+  }
+
+  /**
+   * Extend a job lease. This is a convenience alias for {@link heartbeatJob}
+   * that sends a heartbeat to renew the lease. A 409 response maps to a
+   * {@link TalosConflictError}.
+   */
+  async extendJobLease(
+    jobId: string,
+    params: ExtendJobLeaseParams,
+    options?: WriteOptions,
+  ): Promise<HeartbeatResponse> {
+    return this.heartbeatJob(jobId, { fencingToken: params.fencingToken }, options);
+  }
+
+  /**
+   * Release a job lease back to the pending pool. Requires the fencing token
+   * returned from {@link claimJob}. A 409 response (lease not held or fencing
+   * token mismatch) maps to a {@link TalosConflictError}.
+   */
+  async releaseJob(
+    jobId: string,
+    params: ReleaseJobParams,
+    options?: WriteOptions,
+  ): Promise<ReleaseJobResponse> {
+    return this.request(`/api/jobs/${jobId}/release`, {
+      method: "POST",
+      body: JSON.stringify(params),
+      idempotencyKey: options?.idempotencyKey,
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    });
+  }
+
+  /**
+   * Report mid-job progress (percent, stage, message) for a leased job.
+   * Optionally supply the fencing token for optimistic concurrency. A 409
+   * response (job completed, leased by another worker, or fencing token
+   * mismatch) maps to a {@link TalosConflictError}.
+   */
+  async reportJobProgress(
+    jobId: string,
+    params: ReportJobProgressParams,
+    options?: WriteOptions,
+  ): Promise<JobProgressResponse> {
+    return this.request(`/api/jobs/${jobId}/progress`, {
+      method: "POST",
+      body: JSON.stringify(params),
+      idempotencyKey: options?.idempotencyKey,
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    });
   }
 
   /**
@@ -2712,11 +2944,12 @@ export class TalosClient {
   async listWebhookSubscriptions(
     params?: ListWebhookSubscriptionsParams,
   ): Promise<WebhookSubscriptionPage> {
-    const { signal, timeoutMs, ...query } = params ?? {};
+    const { signal, timeoutMs, requireCapabilities, ...query } = params ?? {};
     return this.request("/api/webhooks/subscriptions", {
       params: query,
       signal,
       timeoutMs,
+      requireCapabilities,
     });
   }
 
@@ -2782,6 +3015,115 @@ export class TalosClient {
       signal: options?.signal,
       timeoutMs: options?.timeoutMs,
     });
+  }
+
+  // ── API Key Management ─────────────────────────────────────────────────
+
+  /**
+   * List all scoped API keys for a Talos.
+   *
+   * Key material is never returned; only masked identifiers and metadata.
+   */
+  async listApiKeys(talosId: string): Promise<ApiKey[]> {
+    return this.request(`/api/talos/${talosId}/api-keys`);
+  }
+
+  /**
+   * Create a new scoped API key.
+   *
+   * The full key value is returned only once in `ApiKeyCreated.keyOnce`.
+   * It is never logged or included in any subsequent response.
+   *
+   * @example
+   * const created = await client.createApiKey("talos_abc", {
+   *   name: "CI deploy key",
+   *   scopes: ["activity:write", "revenue:read"],
+   * });
+   * // Store created.keyOnce securely — it will not be shown again.
+   */
+  async createApiKey(talosId: string, params: CreateApiKeyParams): Promise<ApiKeyCreated> {
+    return this.request(`/api/talos/${talosId}/api-keys`, {
+      method: "POST",
+      body: JSON.stringify(params),
+    });
+  }
+
+  /**
+   * Revoke a scoped API key by its ID.
+   *
+   * The key is immediately invalidated; any in-flight requests using it will
+   * receive a 401 response.
+   */
+  async revokeApiKey(talosId: string, keyId: string): Promise<void> {
+    await this.request(`/api/talos/${talosId}/api-keys/${keyId}`, {
+      method: "DELETE",
+    });
+  }
+
+  /**
+   * Regenerate the primary API key for a Talos.
+   *
+   * Requires a Stellar ED25519 signature proving wallet ownership so that only
+   * the operator can cycle the key. The old key is invalidated immediately.
+   *
+   * @example
+   * const { apiKey } = await client.regenerateKey("talos_abc", {
+   *   stellarPublicKey: "GABC…",
+   *   signature: base64Signature,
+   *   message: `Regenerate API key for talos_abc at ${Date.now()}`,
+   * });
+   */
+  async regenerateKey(talosId: string, params: RegenerateKeyParams): Promise<{ apiKey: string }> {
+    return this.request(`/api/talos/${talosId}/regenerate-key`, {
+      method: "POST",
+      body: JSON.stringify(params),
+    });
+  }
+
+  // ── Webhook Deliveries ──────────────────────────────────────────
+
+  /**
+   * List webhook deliveries with cursor pagination.
+   *
+   * @param params - Query parameters (limit, cursor, status, subscriptionId, eventType) and request options.
+   * @returns Page of webhook deliveries with nextCursor.
+   */
+  async listWebhookDeliveries(
+    params?: ListWebhookDeliveriesParams,
+  ): Promise<WebhookDeliveryPage> {
+    const { signal, timeoutMs, requireCapabilities, ...query } = params ?? {};
+    return this.request("/api/webhooks/deliveries", {
+      params: query,
+      signal,
+      timeoutMs,
+      requireCapabilities,
+    });
+  }
+
+  /**
+   * Async iterator for paginated webhook delivery history.
+   *
+   * Reuses typed pagination and cancellation. Stops at an explicit caller
+   * limit without fetching an unnecessary page.
+   *
+   * @param options - Pagination options (limit, maxPages, signal, timeoutMs) and delivery filters (status, subscriptionId, eventType).
+   * @returns Async iterable iterator yielding individual WebhookDelivery items.
+   *
+   * @example
+   * ```ts
+   * for await (const delivery of client.paginateWebhookDeliveries({ limit: 10, status: "failed" })) {
+   *   console.log(delivery.id, delivery.status, delivery.lastError);
+   * }
+   * ```
+   */
+  paginateWebhookDeliveries(
+    options?: AsyncPaginationIteratorOptions & ListWebhookDeliveriesParams,
+  ): AsyncPaginationIterator<WebhookDelivery> {
+    const { maxPages, signal, timeoutMs, limit, ...query } = options ?? {};
+    return createPaginationIterator<WebhookDelivery>(
+      (opts) => this.listWebhookDeliveries({ ...query, ...opts }),
+      { maxPages, signal, timeoutMs, limit },
+    );
   }
 
   // ── HTTP Transcript ─────────────────────────────────────────────

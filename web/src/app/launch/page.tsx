@@ -12,7 +12,28 @@ import {
   TALOS_NAME_SERVICE_CONTRACT_ID,
 } from "@/lib/soroban";
 import { OPERATOR_PUBLIC_KEY } from "@/lib/stellar-config";
+import { TALOS_NAME_MIN_LENGTH, TALOS_NAME_MAX_LENGTH } from "@/lib/limits";
+import { validateName } from "@/lib/name-validation";
+import { useTranslation, type MessageKey } from "@/lib/i18n";
+import {
+  type LaunchFormState,
+  LAUNCH_FORM_DEFAULTS,
+  buildCreateTalosPayload,
+} from "@/lib/schemas";
+import {
+  StepProduct,
+  StepPatron,
+  StepMitos,
+  StepKernel,
+  StepAgent,
+  StepReview,
+  LaunchStepper,
+} from "./steps";
 
+interface StepConfig {
+  id: string;
+  key: MessageKey;
+}
 
 const STEPS: StepConfig[] = [
   { id: "product", key: "launch.steps.product" },
@@ -38,7 +59,7 @@ export default function LaunchPage() {
   );
 }
 
-function LaunchForm() {
+export function LaunchForm() {
   const { t } = useTranslation();
   const { address } = useWallet();
   const { signTransaction } = useStellarWallet();
@@ -93,8 +114,7 @@ function LaunchForm() {
         ]);
         setNameAvailable(onChainAvailable && dbResult);
       } catch {
-
-        setNameAvailable(valid);
+        setNameAvailable(validateName(name));
       } finally {
         setNameChecking(false);
       }
@@ -535,7 +555,7 @@ function LaunchForm() {
   ];
 
   return (
-    <div className="max-w-3xl mx-auto px-6 py-12">
+    <form onSubmit={handleNextOrSubmit} noValidate data-testid="launch-form" className="max-w-3xl mx-auto px-6 py-12">
       {/* Header */}
       <div className="mb-8 flex items-end justify-between">
         <div>
@@ -585,6 +605,9 @@ function LaunchForm() {
               value={form.productName}
               onChange={(v) => update("productName", v)}
               placeholder={t("launch.product.namePlaceholder")}
+              required
+              isInvalid={isStepSubmitted && !form.productName.trim()}
+              error={isStepSubmitted && !form.productName.trim() ? "Product name is required" : null}
             />
             <Field
               label={t("launch.product.desc")}
@@ -593,9 +616,15 @@ function LaunchForm() {
               onChange={(v) => update("productDesc", v)}
               placeholder={t("launch.product.descPlaceholder")}
               multiline
+              required
+              isInvalid={isStepSubmitted && !form.productDesc.trim()}
+              error={isStepSubmitted && !form.productDesc.trim() ? "Description is required" : null}
             />
             <div>
-              <label className="block text-xs text-muted mb-2">{t("launch.product.category")}</label>
+              <label htmlFor="launch-input-category" className="block text-xs text-muted mb-2">
+                {t("launch.product.category")}
+                <span className="text-accent ml-1" aria-hidden="true">*</span>
+              </label>
               <select
                 id="launch-input-category"
                 value={form.category}
@@ -649,13 +678,25 @@ function LaunchForm() {
                   multiline
                 />
                 <div>
-                  <label className="block text-xs text-muted mb-2">{t("launch.product.servicePrice")}</label>
+                  <label htmlFor="launch-input-service-price" className="block text-xs text-muted mb-2">
+                    {t("launch.product.servicePrice")}
+                  </label>
                   <input
                     id="launch-input-service-price"
                     type="number"
                     value={form.servicePrice}
                     onChange={(e) => update("servicePrice", e.target.value)}
                     placeholder={t("launch.product.servicePricePlaceholder")}
+                    aria-invalid={
+                      form.servicePrice !== "" && (isNaN(Number(form.servicePrice)) || Number(form.servicePrice) < 0)
+                        ? "true"
+                        : "false"
+                    }
+                    aria-describedby={
+                      form.servicePrice !== "" && (isNaN(Number(form.servicePrice)) || Number(form.servicePrice) < 0)
+                        ? "launch-input-service-price-error"
+                        : undefined
+                    }
                     data-testid="launch-input-service-price"
                     className="w-full bg-background border border-border px-4 py-2.5 text-sm text-foreground placeholder:text-muted/50 focus:outline-none focus:border-accent"
                   />
@@ -677,15 +718,18 @@ function LaunchForm() {
               {t("launch.patron.description")}
             </p>
             <div>
-              <label className="block text-xs text-muted mb-2">{t("launch.patron.creatorLabel")}</label>
-              <div
+              <label htmlFor="creator-wallet-display" className="block text-xs text-muted mb-2">
+                {t("launch.patron.creatorLabel")}
+              </label>
+              <output
+                id="creator-wallet-display"
                 data-testid="creator-wallet-display"
                 aria-describedby="launch-creator-wallet-help"
                 className="block w-full bg-background border border-border px-4 py-2.5 text-sm text-foreground/70 font-mono select-all break-all"
               >
                 {form.creatorWallet || address || "—"}
-              </div>
-              <p className="text-xs text-muted mt-1">{t("launch.patron.creatorHint")}</p>
+              </output>
+              <p id="launch-creator-wallet-help" className="text-xs text-muted mt-1">{t("launch.patron.creatorHint")}</p>
             </div>
             <div className="p-4 border border-border bg-background">
               <div className="text-xs text-accent mb-2">{t("launch.patron.revenueModelBadge")}</div>
@@ -712,37 +756,79 @@ function LaunchForm() {
               value={form.tokenName}
               onChange={(v) => update("tokenName", v)}
               placeholder={t("launch.mitos.tokenNamePlaceholder")}
+              required
+              isInvalid={isStepSubmitted && !form.tokenName.trim()}
+              error={isStepSubmitted && !form.tokenName.trim() ? "Token name is required" : null}
             />
-            <div>
-              <Field
-                label={t("launch.mitos.tokenSymbol")}
-                testId="launch-input-token-symbol"
-                value={form.tokenSymbol}
-                onChange={(v) => update("tokenSymbol", v.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8))}
-                placeholder={t("launch.mitos.tokenSymbolPlaceholder")}
-              />
-              <p className="text-xs text-muted mt-1">{t("launch.mitos.tokenSymbolHint")}</p>
-            </div>
-            <div>
-              <Field
-                label={t("launch.mitos.totalSupply")}
-                testId="launch-input-total-supply"
-                value={form.totalSupply}
-                onChange={(v) => update("totalSupply", v)}
-                type="number"
-              />
-              <p className="text-xs text-muted mt-1">{t("launch.mitos.totalSupplyHint")}</p>
-            </div>
-            <div>
-              <Field
-                label={t("launch.mitos.initialPrice")}
-                testId="launch-input-initial-price"
-                value={form.initialPrice}
-                onChange={(v) => update("initialPrice", v)}
-                type="number"
-              />
-              <p className="text-xs text-muted mt-1">{t("launch.mitos.initialPriceHint")}</p>
-            </div>
+            <Field
+              label={t("launch.mitos.tokenSymbol")}
+              testId="launch-input-token-symbol"
+              value={form.tokenSymbol}
+              onChange={(v) => update("tokenSymbol", v.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8))}
+              placeholder={t("launch.mitos.tokenSymbolPlaceholder")}
+              required
+              helpText={t("launch.mitos.tokenSymbolHint")}
+              isInvalid={
+                isStepSubmitted &&
+                (form.tokenSymbol.trim().length < 2 ||
+                  form.tokenSymbol.trim().length > 8 ||
+                  !/^[A-Za-z][A-Za-z0-9]*$/.test(form.tokenSymbol.trim()))
+              }
+              error={
+                isStepSubmitted &&
+                (form.tokenSymbol.trim().length < 2 ||
+                  form.tokenSymbol.trim().length > 8 ||
+                  !/^[A-Za-z][A-Za-z0-9]*$/.test(form.tokenSymbol.trim()))
+                  ? "Token symbol must be 2-8 alphanumeric characters"
+                  : null
+              }
+            />
+            <Field
+              label={t("launch.mitos.totalSupply")}
+              testId="launch-input-total-supply"
+              value={form.totalSupply}
+              onChange={(v) => update("totalSupply", v)}
+              type="number"
+              required
+              helpText={t("launch.mitos.totalSupplyHint")}
+              isInvalid={
+                isStepSubmitted &&
+                (!form.totalSupply ||
+                  Number(form.totalSupply) <= 0 ||
+                  Number(form.totalSupply) > 100_000_000)
+              }
+              error={
+                isStepSubmitted &&
+                (!form.totalSupply ||
+                  Number(form.totalSupply) <= 0 ||
+                  Number(form.totalSupply) > 100_000_000)
+                  ? "Total supply must be between 1 and 100,000,000"
+                  : null
+              }
+            />
+            <Field
+              label={t("launch.mitos.initialPrice")}
+              testId="launch-input-initial-price"
+              value={form.initialPrice}
+              onChange={(v) => update("initialPrice", v)}
+              type="number"
+              required
+              helpText={t("launch.mitos.initialPriceHint")}
+              isInvalid={
+                isStepSubmitted &&
+                (!form.initialPrice ||
+                  Number(form.initialPrice) <= 0 ||
+                  Number(form.initialPrice) > 1_000_000)
+              }
+              error={
+                isStepSubmitted &&
+                (!form.initialPrice ||
+                  Number(form.initialPrice) <= 0 ||
+                  Number(form.initialPrice) > 1_000_000)
+                  ? "Initial price must be between 0.000001 and 1,000,000"
+                  : null
+              }
+            />
           </div>
         )}
 
@@ -759,6 +845,9 @@ function LaunchForm() {
               onChange={(v) => update("approvalThreshold", v)}
               type="number"
               placeholder={t("launch.kernel.approvalThresholdPlaceholder")}
+              required
+              isInvalid={isStepSubmitted && (!form.approvalThreshold || Number(form.approvalThreshold) < 0)}
+              error={isStepSubmitted && (!form.approvalThreshold || Number(form.approvalThreshold) < 0) ? "Approval threshold is required" : null}
             />
             <Field
               label={t("launch.kernel.gtmBudget")}
@@ -767,6 +856,9 @@ function LaunchForm() {
               onChange={(v) => update("gtmBudget", v)}
               type="number"
               placeholder={t("launch.kernel.gtmBudgetPlaceholder")}
+              required
+              isInvalid={isStepSubmitted && (!form.gtmBudget || Number(form.gtmBudget) < 0)}
+              error={isStepSubmitted && (!form.gtmBudget || Number(form.gtmBudget) < 0) ? "GTM budget is required" : null}
             />
           </div>
         )}
@@ -778,7 +870,10 @@ function LaunchForm() {
               {t("launch.agent.description")}
             </p>
             <div>
-              <label className="block text-xs text-muted mb-2">{t("launch.agent.identityLabel")}</label>
+              <label htmlFor="launch-input-agent-identity" className="block text-xs text-muted mb-2">
+                {t("launch.agent.identityLabel")}
+                <span className="text-accent ml-1" aria-hidden="true">*</span>
+              </label>
               <div className="flex items-center gap-2">
                 <input
                   id="launch-input-agent-identity"
@@ -790,6 +885,14 @@ function LaunchForm() {
                     checkNameAvailability(v);
                   }}
                   placeholder={t("launch.agent.identityPlaceholder")}
+                  required
+                  aria-required="true"
+                  aria-invalid={
+                    nameAvailable === false || (isStepSubmitted && (form.agentName.length < 3 || nameAvailable !== true))
+                      ? "true"
+                      : "false"
+                  }
+                  aria-describedby="launch-agent-identity-status launch-agent-identity-help"
                   data-testid="launch-input-agent-identity"
                   className={`flex-1 bg-background border px-4 py-2.5 text-sm text-foreground placeholder:text-muted/50 focus:outline-none focus:border-accent ${
                     nameAvailable === false || (isStepSubmitted && (form.agentName.length < 3 || nameAvailable !== true))
@@ -799,7 +902,7 @@ function LaunchForm() {
                 />
                 <span className="text-sm text-muted">.talos</span>
               </div>
-              <div className="mt-1.5 text-xs">
+              <div id="launch-agent-identity-status" role="status" aria-live="polite" className="mt-1.5 text-xs">
                 {nameChecking && <span className="text-muted">{t("launch.agent.checking")}</span>}
                 {!nameChecking && nameAvailable === true && form.agentName.length >= TALOS_NAME_MIN_LENGTH && (
                   <span className="text-accent font-bold">
@@ -807,7 +910,7 @@ function LaunchForm() {
                   </span>
                 )}
                 {!nameChecking && nameAvailable === false && form.agentName.length <= TALOS_NAME_MAX_LENGTH && (
-                  <span className="text-red-600 font-bold">
+                  <span role="alert" className="text-red-600 font-bold">
                     {t("launch.agent.taken", { name: form.agentName })}
                   </span>
                 )}
@@ -825,7 +928,7 @@ function LaunchForm() {
                   <span role="alert" className="text-red-600 font-bold">Agent identity is required</span>
                 )}
               </div>
-              <p className="text-xs text-muted mt-1">{t("launch.agent.identityHint")}</p>
+              <p id="launch-agent-identity-help" className="text-xs text-muted mt-1">{t("launch.agent.identityHint")}</p>
             </div>
             <Field
               label={t("launch.agent.persona")}
@@ -834,6 +937,9 @@ function LaunchForm() {
               onChange={(v) => update("persona", v)}
               placeholder={t("launch.agent.personaPlaceholder")}
               multiline
+              required
+              isInvalid={isStepSubmitted && !form.persona.trim()}
+              error={isStepSubmitted && !form.persona.trim() ? "Persona is required" : null}
             />
             <Field
               label={t("launch.agent.targetAudience")}
@@ -841,9 +947,15 @@ function LaunchForm() {
               value={form.targetAudience}
               onChange={(v) => update("targetAudience", v)}
               placeholder={t("launch.agent.targetAudiencePlaceholder")}
+              required
+              isInvalid={isStepSubmitted && !form.targetAudience.trim()}
+              error={isStepSubmitted && !form.targetAudience.trim() ? "Target audience is required" : null}
             />
             <div>
-              <label className="block text-xs text-muted mb-2">{t("launch.agent.tone")}</label>
+              <label htmlFor="launch-input-tone" className="block text-xs text-muted mb-2">
+                {t("launch.agent.tone")}
+                <span className="text-accent ml-1" aria-hidden="true">*</span>
+              </label>
               <select
                 id="launch-input-tone"
                 value={form.tone}
@@ -869,8 +981,16 @@ function LaunchForm() {
               )}
             </div>
             <div>
-              <label className="block text-xs text-muted mb-2">{t("launch.agent.channels")}</label>
-              <div className="flex flex-wrap gap-2">
+              <span id="launch-gtm-channels-label" className="block text-xs text-muted mb-2">
+                {t("launch.agent.channels")}
+                <span className="text-accent ml-1" aria-hidden="true">*</span>
+              </span>
+              <div
+                role="group"
+                aria-labelledby="launch-gtm-channels-label"
+                aria-describedby={isStepSubmitted && form.channels.length === 0 ? "launch-gtm-channels-error" : undefined}
+                className="flex flex-wrap gap-2"
+              >
                 {CHANNELS.map((ch) => (
                   <button
                     type="button"
@@ -1028,6 +1148,11 @@ function Field({
   type = "text",
   multiline = false,
   testId: customTestId,
+  id: customId,
+  required = false,
+  error = null,
+  helpText,
+  isInvalid = false,
 }: {
   label: string;
   value: string;
@@ -1036,10 +1161,25 @@ function Field({
   type?: string;
   multiline?: boolean;
   testId?: string;
+  id?: string;
+  required?: boolean;
+  error?: string | null;
+  helpText?: string;
+  isInvalid?: boolean;
 }) {
   const testId = customTestId ?? `launch-input-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}`;
-  const cls =
-    "w-full bg-background border border-border px-4 py-2.5 text-sm text-foreground placeholder:text-muted/50 focus:outline-none focus:border-accent";
+  const id = customId || testId;
+  const errorId = `${id}-error`;
+  const helpId = `${id}-help`;
+  const describedBy = [
+    error ? errorId : null,
+    helpText ? helpId : null,
+  ].filter(Boolean).join(" ") || undefined;
+
+  const cls = `w-full bg-background border px-4 py-2.5 text-sm text-foreground placeholder:text-muted/50 focus:outline-none focus:border-accent ${
+    isInvalid ? "border-red-600 focus:border-red-600" : "border-border"
+  }`;
+
   return (
     <div>
       <label htmlFor={id} className="block text-xs text-muted mb-2">

@@ -34,6 +34,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from talos_agent.policy.patterns import PolicyPatternError, compile_glob
 from talos_agent.policy.actions import KNOWN_ACTIONS
 from talos_agent.policy.schema import (
     ActionDigestMismatchError,
@@ -43,6 +44,7 @@ from talos_agent.policy.schema import (
     MatchCondition,
     Policy,
     PolicyApproval,
+    PolicyException,
     PolicyDecision,
     PolicyDecisionTrace,
     PolicyDigestMismatchError,
@@ -149,8 +151,15 @@ def _evaluate_condition(condition: MatchCondition, spec: ActionSpec) -> bool:
 
 
 def _match_glob(pattern: str, text: str) -> bool:
-    """Match text against a validated policy glob pattern."""
-    return compile_glob(pattern).fullmatch(text) is not None
+    """Match text against a validated policy glob pattern.
+
+    Patterns are validated at load time; an invalid one reaching evaluation
+    fails closed (no match) rather than raising.
+    """
+    try:
+        return compile_glob(pattern).fullmatch(text) is not None
+    except PolicyPatternError:
+        return False
 
 
 def _trace_condition(condition: MatchCondition, spec: ActionSpec) -> ConditionTrace:
@@ -232,22 +241,31 @@ class PolicyEngine:
 
     def __init__(self) -> None:
         self._policies: tuple[Policy, ...] = ()
+        self._digest_cache: tuple | None = None
         self._exceptions: dict[tuple[str, str], PolicyException] = {}
         self._enabled: bool = False
         self._evaluation_count: int = 0
         self._deny_count: int = 0
         self._escalate_count: int = 0
-        self._policy_digest: str = ""
-        self._recompute_policy_digest()
-
-    def _recompute_policy_digest(self) -> None:
-        self._policy_digest = self.compute_policy_digest()
 
     def compute_policy_digest(self) -> str:
         """Compute deterministic SHA-256 digest of active policy rules and engine state."""
         canonical_state = {
             "enabled": self._enabled,
             "policies": [_canonical_policy_dict(p) for p in self._policies],
+            "exceptions": sorted(
+                [
+                    {
+                        "policy": name,
+                        "rule_id": rule_id,
+                        "actor": exc.actor,
+                        "reason": exc.reason,
+                        "expires_at": exc.expires_at.isoformat(),
+                    }
+                    for (name, rule_id), exc in self._exceptions.items()
+                ],
+                key=lambda e: (e["policy"], e["rule_id"]),
+            ),
         }
         serialized = json.dumps(
             canonical_state,
@@ -260,9 +278,22 @@ class PolicyEngine:
     @property
     def policy_digest(self) -> str:
         """Deterministic SHA-256 digest of the current policy ruleset."""
-        if not self._policy_digest:
-            self._recompute_policy_digest()
-        return self._policy_digest
+        # Live w.r.t. load(), reload(), enabled and exceptions: the cache is keyed on the
+        # (immutable) policies tuple identity plus the enabled flag and exception entries.
+        # shortcut: assumes loaded frozen policies are never mutated in place; key on a
+        # version counter if policy objects ever become mutable.
+        exceptions = tuple(self._exceptions.items())
+        cache = self._digest_cache
+        if (
+            cache is not None
+            and cache[0] == self._enabled
+            and cache[1] is self._policies
+            and cache[2] == exceptions
+        ):
+            return cache[3]
+        digest = self.compute_policy_digest()
+        self._digest_cache = (self._enabled, self._policies, exceptions, digest)
+        return digest
 
     # ── Configuration ─────────────────────────────────────────────────────
 
@@ -274,7 +305,6 @@ class PolicyEngine:
     @enabled.setter
     def enabled(self, value: bool) -> None:
         self._enabled = value
-        self._recompute_policy_digest()
 
     @property
     def policies(self) -> tuple[Policy, ...]:
@@ -324,7 +354,11 @@ class PolicyEngine:
                 key=lambda p: (-p.priority, p.name),
             )
         )
-        self._recompute_policy_digest()
+        self._exceptions = {
+            (policy.name, exception.rule_id): exception
+            for policy in self._policies
+            for exception in policy.exceptions
+        }
         logger.info(
             "PolicyEngine loaded %d policies (%d enabled)",
             len(self._policies),
@@ -337,9 +371,7 @@ class PolicyEngine:
         A failed candidate leaves the current policy snapshot untouched.
         """
         try:
-            candidate = tuple(
-                sorted(policies, key=lambda p: (-p.priority, p.name))
-            )
+            candidate = tuple(sorted(policies, key=lambda p: (-p.priority, p.name)))
             self._validate_candidate(candidate)
         except PolicyReloadError:
             raise
@@ -360,7 +392,9 @@ class PolicyEngine:
             raise PolicyReloadError("Policy candidate simulation failed") from exc
 
         if not result.simulation:
-            raise PolicyReloadError("Policy candidate did not complete in simulation mode")
+            raise PolicyReloadError(
+                "Policy candidate did not complete in simulation mode"
+            )
 
         self._policies = candidate
         logger.info(
@@ -372,8 +406,17 @@ class PolicyEngine:
     @staticmethod
     def _validate_candidate(policies: tuple[Policy, ...]) -> None:
         supported_operators = {
-            "eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in",
-            "exists", "regex", "glob",
+            "eq",
+            "neq",
+            "gt",
+            "gte",
+            "lt",
+            "lte",
+            "in",
+            "not_in",
+            "exists",
+            "regex",
+            "glob",
         }
         for policy in policies:
             if not isinstance(policy, Policy):
@@ -971,3 +1014,7 @@ class PolicyEngine:
             policy_digest=current_policy_digest,
             action_digest=spec.action_digest,
         )
+
+
+class PolicyReloadError(ValueError):
+    """Raised when a policy reload candidate cannot be safely activated."""

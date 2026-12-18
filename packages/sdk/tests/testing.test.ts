@@ -1,5 +1,4 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { TalosClient } from '../src/client';
 import {
   createMockFetch,
   presets,
@@ -7,6 +6,8 @@ import {
   type MockRoutes,
 } from '../src/testing';
 
+// TalosClient.request is private and returns parsed bodies, so the presets are
+// exercised through the installed global fetch instead.
 describe('@talos-protocol/sdk/testing', () => {
   const originalFetch = globalThis.fetch;
 
@@ -54,12 +55,12 @@ describe('@talos-protocol/sdk/testing', () => {
   });
 
   describe('presets.x402Challenge', () => {
-    it('drives TalosClient through a 402 challenge', async () => {
+    it('answers with a 402 x402 challenge', async () => {
       const mock = createMockFetch(presets.x402Challenge());
       globalThis.fetch = mock as unknown as typeof fetch;
-      const client = new TalosClient({ baseUrl: 'https://api.talos.protocol' });
+      const base = 'https://api.talos.protocol';
 
-      const res = await client.request('/v1/jobs', {
+      const res = await globalThis.fetch(base + '/v1/jobs', {
         method: 'POST',
         body: JSON.stringify({ task: 'echo hello' }),
       });
@@ -75,9 +76,9 @@ describe('@talos-protocol/sdk/testing', () => {
     it('walks a job from queued to succeeded', async () => {
       const mock = createMockFetch(presets.jobLifecycle());
       globalThis.fetch = mock as unknown as typeof fetch;
-      const client = new TalosClient({ baseUrl: 'https://api.talos.protocol' });
+      const base = 'https://api.talos.protocol';
 
-      const created = await client.request('/v1/jobs', {
+      const created = await globalThis.fetch(base + '/v1/jobs', {
         method: 'POST',
         body: JSON.stringify({ task: 'echo hello' }),
       });
@@ -85,10 +86,10 @@ describe('@talos-protocol/sdk/testing', () => {
       const createdBody = await created.json();
       expect(createdBody.status).toBe('queued');
 
-      const running = await client.request('/v1/jobs/job_mock_123');
+      const running = await globalThis.fetch(base + '/v1/jobs/job_mock_123');
       expect((await running.json()).status).toBe('running');
 
-      const done = await client.request('/v1/jobs/job_mock_123');
+      const done = await globalThis.fetch(base + '/v1/jobs/job_mock_123');
       expect((await done.json()).status).toBe('succeeded');
     });
   });
@@ -104,7 +105,7 @@ describe('@talos-protocol/sdk/testing', () => {
       ];
       const mock = createMockFetch(presets.pagination({ items, pageSize: 2 }));
       globalThis.fetch = mock as unknown as typeof fetch;
-      const client = new TalosClient({ baseUrl: 'https://api.talos.protocol' });
+      const base = 'https://api.talos.protocol';
 
       const seen: string[] = [];
       let cursor: string | undefined;
@@ -112,7 +113,7 @@ describe('@talos-protocol/sdk/testing', () => {
         const path = cursor
           ? `/v1/jobs?cursor=${encodeURIComponent(cursor)}&limit=2`
           : '/v1/jobs?limit=2';
-        const res = await client.request(path);
+        const res = await globalThis.fetch(base + path);
         const body = await res.json();
         for (const item of body.items) {
           seen.push(item.id);
@@ -134,9 +135,9 @@ describe('@talos-protocol/sdk/testing', () => {
         }),
       );
       globalThis.fetch = mock as unknown as typeof fetch;
-      const client = new TalosClient({ baseUrl: 'https://api.talos.protocol' });
+      const base = 'https://api.talos.protocol';
 
-      const res = await client.request('/v1/jobs', { method: 'POST', body: '{}' });
+      const res = await globalThis.fetch(base + '/v1/jobs', { method: 'POST', body: '{}' });
       expect(res.status).toBe(422);
       const body = await res.json();
       expect(body.error.code).toBe('unprocessable_entity');

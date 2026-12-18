@@ -21,9 +21,9 @@ AdapterRegistry (pause integration):
 from __future__ import annotations
 
 import datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
 
 from talos_agent.adapters.diagnostics import (
     AdapterPauseController,
@@ -40,8 +40,7 @@ from talos_agent.adapters.registry import AdapterRegistry
 def _adapter(name: str) -> MagicMock:
     a = MagicMock()
     a.channel_name = name
-    caps = MagicMock()
-    caps.__dict__ = {"char_limit": 280, "supports_media": False}
+    caps = SimpleNamespace(char_limit=280, supports_media=False)
     a.get_capabilities.return_value = caps
     return a
 

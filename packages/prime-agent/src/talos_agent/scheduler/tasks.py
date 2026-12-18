@@ -19,14 +19,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING
-import uuid
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, AsyncIterator
 
 import structlog
 from rich.console import Console
 
+from talos_agent import metrics
 from talos_agent.circuit_breaker import cb_registry
 from talos_agent.observability import log
 from talos_agent.scheduler.backoff import DurableBackoff
@@ -61,6 +60,8 @@ def _reserve_execution(db, task_name: str) -> dict | None:
 
 def _finish_execution(db, execution: dict, status: str) -> None:
     db.finish_task_execution(execution["execution_id"], status)
+
+
 @asynccontextmanager
 async def _task_slot(
     task_slots: asyncio.Semaphore | None,
@@ -286,7 +287,9 @@ async def polling_task(
                 break
             try:
                 with _traced_task_run("polling", talos_config):
-                    approvals = await api.get_approvals(settings.talos_id, status="pending")
+                    approvals = await api.get_approvals(
+                        settings.talos_id, status="pending"
+                    )
                     for a in approvals:
                         cached = db.get_pending_approvals()
                         cached_ids = {c["approval_id"] for c in cached}
@@ -299,26 +302,6 @@ async def polling_task(
                                 a.get("amount"),
                             )
 
-            jobs = await api.get_pending_jobs()
-            for job in jobs:
-                if job_effect_store is not None:
-                    try:
-                        job_effect_store.ingest(job)
-                    except Exception as exc:
-                        from talos_agent.job_effects import JobEffectError
-
-                        if isinstance(exc, JobEffectError):
-                            log.warning("job_inbox_rejected", error_code=exc.code)
-                            continue
-                        raise
-                else:
-                    db.add_commerce_job(
-                        job["id"],
-                        job["talosId"],
-                        job.get("serviceName", ""),
-                        job.get("payload"),
-                    )
-
                 jobs = await api.get_pending_jobs()
                 for job in jobs:
                     if job_effect_store is not None:
@@ -326,6 +309,7 @@ async def polling_task(
                             job_effect_store.ingest(job)
                         except Exception as exc:
                             from talos_agent.job_effects import JobEffectError
+
                             if isinstance(exc, JobEffectError):
                                 log.warning("job_inbox_rejected", error_code=exc.code)
                                 continue
@@ -338,16 +322,21 @@ async def polling_task(
                             job.get("payload"),
                         )
 
-            backoff.success()
-        except asyncio.CancelledError:
-            # Cancellation is not a failed attempt — never consume retry budget.
-            raise
-        except Exception as e:
-            console.print(f"[dim red]Polling error: {e}[/dim red]")
-            backoff.failure(e)
-            if backoff.terminal:
-                logger.warning("polling_task: reached max_attempts — stopping task")
-                break
+                backoff.success()
+            except asyncio.CancelledError:
+                # Cancellation is not a failed attempt — never consume retry budget.
+                raise
+            except Exception as e:
+                console.print(f"[dim red]Polling error: {e}[/dim red]")
+                if shutdown_event.is_set():
+                    log.info("polling_attempt_interrupted_by_shutdown")
+                else:
+                    backoff.failure(e)
+                    if backoff.terminal:
+                        logger.warning(
+                            "polling_task: reached max_attempts — stopping task"
+                        )
+                        break
 
         try:
             await asyncio.wait_for(
@@ -390,10 +379,15 @@ async def heartbeat_task(
             raise
         except Exception as e:
             logger.debug(f"Heartbeat error: {e}")
-            backoff.failure(e)
-            if backoff.terminal:
-                logger.warning("heartbeat_task: reached max_attempts — stopping task")
-                break
+            if shutdown_event.is_set():
+                log.info("heartbeat_attempt_interrupted_by_shutdown")
+            else:
+                backoff.failure(e)
+                if backoff.terminal:
+                    logger.warning(
+                        "heartbeat_task: reached max_attempts — stopping task"
+                    )
+                    break
 
         try:
             await asyncio.wait_for(
@@ -446,7 +440,10 @@ async def job_heartbeat_task(
             raise
         except Exception as e:
             logger.debug("Job heartbeat error: %s", e)
-            backoff.failure(e)
+            if shutdown_event.is_set():
+                log.info("job_heartbeat_attempt_interrupted_by_shutdown")
+            else:
+                backoff.failure(e)
 
         if shutdown_drain_complete.is_set():
             break
@@ -490,26 +487,8 @@ async def activity_flush_task(
     )
     await _wait_for_restored_deadline(shutdown_event, backoff)
     while not shutdown_event.is_set():
-        try:
-            with _traced_task_run("activity_flush", talos_config):
-                pending = db.get_pending_activities()
-                if pending:
-                    for act in pending:
-                        await api.report_activity(
-                            settings.talos_id,
-                            type_=act["type"],
-                            content=act["content"],
-                            channel=act["channel"],
-                        )
-                    db.mark_activities_sent([a["id"] for a in pending])
-            backoff.success()
-        except Exception as e:
-            logger.debug(f"Activity flush error: {e}")
-            backoff.failure()
-            if backoff.terminal:
-                logger.warning(
-                    "activity_flush_task: reached max_attempts — stopping task"
-                )
+        async with _task_slot(task_slots, shutdown_event) as has_slot:
+            if not has_slot:
                 break
             try:
                 with _traced_task_run("activity_flush", talos_config):
@@ -524,12 +503,20 @@ async def activity_flush_task(
                             )
                         db.mark_activities_sent([a["id"] for a in pending])
                 backoff.success()
+            except asyncio.CancelledError:
+                # Cancellation is not a failed attempt — never consume retry budget.
+                raise
             except Exception as e:
                 logger.debug(f"Activity flush error: {e}")
-                backoff.failure()
-                if backoff.terminal:
-                    logger.warning("activity_flush_task: reached max_attempts — stopping task")
-                    break
+                if shutdown_event.is_set():
+                    log.info("activity_flush_attempt_interrupted_by_shutdown")
+                else:
+                    backoff.failure(e)
+                    if backoff.terminal:
+                        logger.warning(
+                            "activity_flush_task: reached max_attempts — stopping task"
+                        )
+                        break
 
         try:
             await asyncio.wait_for(
@@ -668,32 +655,6 @@ async def dividend_distribution_task(
                 except asyncio.TimeoutError:
                     continue
 
-            execution = _reserve_execution(db, "dividend_distribution")
-            if execution is None:
-                result = "uncertain"
-            else:
-                try:
-                    with _traced_task_run("dividend_distribution", talos_config):
-                        result = await run_dividend_distribution(
-                            talos_id=settings.talos_id,
-                            talos_config=talos_config,
-                            settings=settings,
-                            stellar=stellar,
-                            api=api,
-                            db=db,
-                            execution_id=execution["execution_id"],
-                        )
-                    _finish_execution(
-                        db,
-                        execution,
-                        "succeeded" if result == "success" else "retryable",
-                    )
-                except asyncio.CancelledError:
-                    _finish_execution(db, execution, "uncertain")
-                    raise
-                except Exception:
-                    _finish_execution(db, execution, "uncertain")
-                    raise
             metrics.record_schedule_lateness(
                 "dividend_distribution",
                 decision.policy,
@@ -723,44 +684,67 @@ async def dividend_distribution_task(
                     async with _task_slot(task_slots, shutdown_event) as has_slot:
                         if not has_slot:
                             break
-                        with _traced_task_run("dividend_distribution", talos_config):
-                            result = await run_dividend_distribution(
-                                talos_id=settings.talos_id,
-                                talos_config=talos_config,
-                                settings=settings,
-                                stellar=stellar,
-                                api=api,
-                                db=db,
-                            )
+                        # Durable identity per executed run (#1618), reserved before external work.
+                        execution = _reserve_execution(db, "dividend_distribution")
+                        if execution is None:
+                            result = "uncertain"
+                        else:
+                            try:
+                                with _traced_task_run(
+                                    "dividend_distribution", talos_config
+                                ):
+                                    result = await run_dividend_distribution(
+                                        talos_id=settings.talos_id,
+                                        talos_config=talos_config,
+                                        settings=settings,
+                                        stellar=stellar,
+                                        api=api,
+                                        db=db,
+                                        execution_id=execution["execution_id"],
+                                    )
+                                _finish_execution(
+                                    db,
+                                    execution,
+                                    "succeeded" if result == "success" else "retryable",
+                                )
+                            except asyncio.CancelledError:
+                                _finish_execution(db, execution, "uncertain")
+                                raise
+                            except Exception:
+                                _finish_execution(db, execution, "uncertain")
+                                raise
 
-            _RESULT_MESSAGES = {
-                "no_wallet": (
-                    "[dim yellow]",
-                    "No wallet public key configured — skipping dividend distribution",
-                ),
-                "missing_creator": (
-                    "[bold red]",
-                    "No creator public key configured — aborting dividend distribution",
-                ),
-                "balance_error": (
-                    "[bold red]",
-                    "USDC balance check failed — skipping dividend distribution",
-                ),
-                "below_threshold": (
-                    "[dim]",
-                    f"USDC balance below threshold {settings.dividend_usdc_threshold} — skipping",
-                ),
-                "preview_failed": (
-                    "[bold red]",
-                    "Distribution preview failed — aborting",
-                ),
-                "distribution_failed": ("[bold red]", "Dividend distribution failed"),
-                "success": ("[bold green]", "Dividend distribution successful"),
-            }
-            color, msg = _RESULT_MESSAGES.get(
-                result, ("[dim]", f"Unknown result: {result}")
-            )
-            console.print(f"{color}{msg}[/]")
+                    _RESULT_MESSAGES = {
+                        "no_wallet": (
+                            "[dim yellow]",
+                            "No wallet public key configured — skipping dividend distribution",
+                        ),
+                        "missing_creator": (
+                            "[bold red]",
+                            "No creator public key configured — aborting dividend distribution",
+                        ),
+                        "balance_error": (
+                            "[bold red]",
+                            "USDC balance check failed — skipping dividend distribution",
+                        ),
+                        "below_threshold": (
+                            "[dim]",
+                            f"USDC balance below threshold {settings.dividend_usdc_threshold} — skipping",
+                        ),
+                        "preview_failed": (
+                            "[bold red]",
+                            "Distribution preview failed — aborting",
+                        ),
+                        "distribution_failed": (
+                            "[bold red]",
+                            "Dividend distribution failed",
+                        ),
+                        "success": ("[bold green]", "Dividend distribution successful"),
+                    }
+                    color, msg = _RESULT_MESSAGES.get(
+                        result, ("[dim]", f"Unknown result: {result}")
+                    )
+                    console.print(f"{color}{msg}[/]")
 
         except Exception as e:
             console.print(f"[red]Dividend distribution task error: {e}[/red]")
@@ -874,38 +858,42 @@ async def telemetry_log_task(
                 except Exception as _ah_exc:
                     logger.debug("Telemetry adapter health probe failed: %s", _ah_exc)
 
-            log.info(
-                "telemetry_snapshot",
-                tasks=[
-                    {
-                        "name": t.name,
-                        "last_run": t.last_run_at,
-                        "retries": t.retry_attempts,
-                    }
-                    for t in report.tasks
-                ],
-                queues=[
-                    {"name": q.name, "pending": q.pending_count, "total": q.total_count}
-                    for q in report.queues
-                ],
-                posts_7d=report.total_posts_7d,
-                impressions_7d=report.total_impressions_7d,
-                circuit_breakers=[
-                    {"provider": c.get("provider"), "state": c.get("state")}
-                    for c in report.circuit_breakers
-                ],
-                adapters=[
-                    {
-                        "name": a.name,
-                        "state": a.state,
-                        "error_category": a.error_category,
-                    }
-                    for a in report.adapters
-                ],
-                policy_evaluations=report.policy_evaluation_count,
-            )
-        except Exception as _tel_exc:
-            logger.debug("Telemetry snapshot failed: %s", _tel_exc)
+                log.info(
+                    "telemetry_snapshot",
+                    tasks=[
+                        {
+                            "name": t.name,
+                            "last_run": t.last_run_at,
+                            "retries": t.retry_attempts,
+                        }
+                        for t in report.tasks
+                    ],
+                    queues=[
+                        {
+                            "name": q.name,
+                            "pending": q.pending_count,
+                            "total": q.total_count,
+                        }
+                        for q in report.queues
+                    ],
+                    posts_7d=report.total_posts_7d,
+                    impressions_7d=report.total_impressions_7d,
+                    circuit_breakers=[
+                        {"provider": c.get("provider"), "state": c.get("state")}
+                        for c in report.circuit_breakers
+                    ],
+                    adapters=[
+                        {
+                            "name": a.name,
+                            "state": a.state,
+                            "error_category": a.error_category,
+                        }
+                        for a in report.adapters
+                    ],
+                    policy_evaluations=report.policy_evaluation_count,
+                )
+            except Exception as _tel_exc:
+                logger.debug("Telemetry snapshot failed: %s", _tel_exc)
 
         try:
             await asyncio.wait_for(shutdown_event.wait(), timeout=telemetry_interval)
@@ -936,22 +924,33 @@ async def job_effect_dispatch_task(
     )
     await _wait_for_restored_deadline(shutdown_event, backoff)
     while not shutdown_event.is_set():
-        try:
-            result = await job_effect_dispatcher.dispatch_once()
-            if result["claimed"]:
-                log.info(
-                    "job_effect_dispatch_batch",
-                    claimed=result["claimed"],
-                    succeeded=result["succeeded"],
-                    retryable=result["retryable"],
-                    indeterminate=result["indeterminate"],
-                    conflict=result["conflict"],
-                    dead=result["dead"],
-                )
-            backoff.success()
-        except Exception as e:
-            log.error("job_effect_dispatch_batch_failed", error_code="batch_failure")
-            backoff.failure(e, error_code="batch_failure")
+        async with _task_slot(task_slots, shutdown_event) as has_slot:
+            if not has_slot:
+                break
+            try:
+                result = await job_effect_dispatcher.dispatch_once()
+                if result["claimed"]:
+                    log.info(
+                        "job_effect_dispatch_batch",
+                        claimed=result["claimed"],
+                        succeeded=result["succeeded"],
+                        retryable=result["retryable"],
+                        indeterminate=result["indeterminate"],
+                        conflict=result["conflict"],
+                        dead=result["dead"],
+                    )
+                backoff.success()
+            except asyncio.CancelledError:
+                # Cancellation is not a failed attempt — never consume retry budget.
+                raise
+            except Exception as e:
+                if shutdown_event.is_set():
+                    log.info("job_effect_dispatch_interrupted_by_shutdown")
+                else:
+                    log.error(
+                        "job_effect_dispatch_batch_failed", error_code="batch_failure"
+                    )
+                    backoff.failure(e, error_code="batch_failure")
         try:
             await asyncio.wait_for(
                 shutdown_event.wait(), timeout=backoff.delay_until_next_attempt()
