@@ -241,6 +241,7 @@ class PolicyEngine:
 
     def __init__(self) -> None:
         self._policies: tuple[Policy, ...] = ()
+        self._digest_cache: tuple | None = None
         self._exceptions: dict[tuple[str, str], PolicyException] = {}
         self._enabled: bool = False
         self._evaluation_count: int = 0
@@ -277,8 +278,22 @@ class PolicyEngine:
     @property
     def policy_digest(self) -> str:
         """Deterministic SHA-256 digest of the current policy ruleset."""
-        # Computed live: load(), reload() and enabled all change the effective ruleset.
-        return self.compute_policy_digest()
+        # Live w.r.t. load(), reload(), enabled and exceptions: the cache is keyed on the
+        # (immutable) policies tuple identity plus the enabled flag and exception entries.
+        # shortcut: assumes loaded frozen policies are never mutated in place; key on a
+        # version counter if policy objects ever become mutable.
+        exceptions = tuple(self._exceptions.items())
+        cache = self._digest_cache
+        if (
+            cache is not None
+            and cache[0] == self._enabled
+            and cache[1] is self._policies
+            and cache[2] == exceptions
+        ):
+            return cache[3]
+        digest = self.compute_policy_digest()
+        self._digest_cache = (self._enabled, self._policies, exceptions, digest)
+        return digest
 
     # ── Configuration ─────────────────────────────────────────────────────
 

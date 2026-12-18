@@ -497,3 +497,25 @@ def test_localdb_policy_approval_persistence():
             assert store_fetched.action_digest == approval.action_digest
         finally:
             db.close()
+
+
+def test_policy_digest_tracks_reload_and_enabled_changes():
+    engine = _make_engine(threshold=100.0)
+    first = engine.policy_digest
+    assert engine.policy_digest == first  # cached value is stable
+
+    engine.reload(
+        [
+            Policy(
+                name="transfer-policy",
+                version="1.0.1",
+                priority=50,
+                rules=(_make_sample_rule(threshold=200.0),),
+            )
+        ]
+    )
+    after_reload = engine.policy_digest
+    assert after_reload != first
+
+    engine.enabled = False
+    assert engine.policy_digest not in (first, after_reload)
