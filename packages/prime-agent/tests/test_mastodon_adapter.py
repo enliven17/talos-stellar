@@ -495,5 +495,8 @@ class TestMastodonCapabilityManifest:
             )
             wrapped = sandbox.wrap(adapter)
 
-            with pytest.raises(CapabilityDeniedError):
-                asyncio.get_event_loop().run_until_complete(wrapped.search("query"))
+            try:
+                with pytest.raises(CapabilityDeniedError):
+                    asyncio.run(wrapped.search("query"))
+            finally:
+                db.close()
