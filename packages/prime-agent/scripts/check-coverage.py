@@ -50,7 +50,8 @@ COVERAGE_FLOORS: dict[str, float] = {
     # durability & state
     "src/talos_agent/checkpoint.py": 80.0,
     "src/talos_agent/restore.py": 75.0,
-    "src/talos_agent/db.py": 75.0,
+    # db.py is shadowed by the db/ package and never imported; gate the live LocalDB.
+    "src/talos_agent/db/facade.py": 75.0,
     # scheduling & policy engine
     "src/talos_agent/policy/engine.py": 75.0,
     # network resilience

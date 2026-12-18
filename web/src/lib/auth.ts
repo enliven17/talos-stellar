@@ -18,7 +18,8 @@ import { VALID_SCOPES } from "@/lib/api-scopes";
 
 export { VALID_SCOPES } from "@/lib/api-scopes";
 
-export type Scope = typeof VALID_SCOPES[number];
+export type { Scope } from "@/lib/api-scopes";
+import type { Scope } from "@/lib/api-scopes";
 // Backwards-compatible name used by route authorization tests and consumers.
 export type ApiScope = Scope;
 

@@ -16,11 +16,12 @@ from talos_agent.policy.actions import (
     GATED_ACTIONS as _GATED_ACTIONS,
     KNOWN_ACTIONS,
 )
-from talos_agent.policy.engine import PolicyEngine
-from talos_agent.policy.loader import PolicyLoader
+from talos_agent.policy.engine import PolicyEngine, PolicyReloadError
+from talos_agent.policy.loader import PolicyLoadError, PolicyLoader
 from talos_agent.policy.schema import ActionSpec, PolicyDecision, PolicyResult
 
 logger = logging.getLogger(__name__)
+
 
 class PolicyViolationError(Exception):
     """Raised when a policy evaluation blocks or escalates an action.

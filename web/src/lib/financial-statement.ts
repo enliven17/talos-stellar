@@ -61,7 +61,7 @@ export interface FinancialStatementInput {
   maxRows?: number;
 }
 
-const SCALE = 1_000_000n;
+const SCALE = BigInt(1_000_000);
 
 function stringValue(value: unknown): string | null {
   if (typeof value === "string") {
@@ -93,7 +93,7 @@ function parseScaledAmount(value: unknown): bigint | null {
 }
 
 function formatScaledAmount(value: bigint): string {
-  const negative = value < 0n;
+  const negative = value < BigInt(0);
   const absolute = negative ? -value : value;
   const whole = absolute / SCALE;
   const fraction = (absolute % SCALE).toString().padStart(6, "0");
@@ -178,8 +178,8 @@ export function buildOwnerFinancialStatement(input: FinancialStatementInput): Ow
     })
     .map(({ item }) => item);
 
-  let credits = 0n;
-  let debits = 0n;
+  let credits = BigInt(0);
+  let debits = BigInt(0);
   let unavailableEntries = 0;
   for (const { entry, scaled } of ordered) {
     if (scaled == null) {
