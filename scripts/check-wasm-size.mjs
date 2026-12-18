@@ -4,7 +4,7 @@
  *
  * Reads per-contract WASM size budgets from scripts/wasm-size-budgets.json and
  * compares them against the compiled binaries in
- * contracts/target/wasm32-unknown-unknown/release/*.wasm.
+ * contracts/target/wasm32v1-none/release/*.wasm.
  *
  * Usage (from repo root):
  *   node scripts/check-wasm-size.mjs
@@ -47,7 +47,7 @@ const { wasmDir: wasmDirArg, budgetsFile: budgetsFileArg } = parseArgs(
 
 const WASM_DIR = resolve(
   wasmDirArg ||
-    join(REPO_ROOT, "contracts", "target", "wasm32-unknown-unknown", "release")
+    join(REPO_ROOT, "contracts", "target", "wasm32v1-none", "release")
 );
 
 const BUDGETS_FILE = resolve(

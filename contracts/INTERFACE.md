@@ -133,7 +133,22 @@ time, and an expired proposal cannot be accepted.
 | `quorum_state`      | `get_proposal_quorum_state` query; `EventQuorumReached` emitted once per proposal when quorum is first crossed. |
 | `execution_receipts` | `get_proposal_action_digest` / `get_execution_receipt`; canonical action digest checked before execution. |
 | `proposal_threshold`| `create_proposal` requires the proposer's snapshot voting power to meet `proposal_threshold` (default `0` preserves prior behavior). |
+| `role_capabilities` | `role_capabilities` / `role_can` — read-only role introspection. |
 | `execution_timelock`| Opt-in delay for proposals that carry an action (#1373): `set_execution_timelock` / `remove_execution_timelock` / `get_execution_timelock` (admin), `queue_proposal` (permissionless), `cancel_queued_proposal` (admin, before `eta`), `get_queued_action` / `get_queue_cancellation`. With no timelock set, approved proposals execute immediately as before. |
+
+### Role catalogue (TalosGovernance)
+
+`role_capabilities(role)` returns the full set of action tags for a
+given `GovernanceRole` variant. `role_can(role, action)` answers a
+single point query. Both entry-points are authorisation-free and
+read-only; they do NOT replace enforcement in the write entry-points.
+
+| Role       | Permitted actions                                                                               |
+|------------|-------------------------------------------------------------------------------------------------|
+| `Admin`    | `cache_token_balance`, `cancel_queued_proposal`, `config_admin`, `delegate`, `execution_timelock`, `extend_ttl_batch`, `pause_domain`, `record_dividend_snapshot`, `touch_all_ttl`, `unpause_domain`, `update_voting_power` |
+| `Proposer` | `create_proposal`                                                                               |
+| `Voter`    | `delegate`, `vote`                                                                              |
+| `Anyone`   | All read-only entry-points: `get_proposal`, `get_vote`, `get_config`, `get_admin`, `version`, `interface_id`, `interface_features`, `supports_version`, `role_capabilities`, `role_can`, `finalize_proposal`, `execute_proposal`, `queue_proposal`, `get_execution_timelock`, `get_queued_action`, `get_queue_cancellation`, `touch_proposal`, etc. |
 
 ### TalosDividends
 
@@ -144,6 +159,9 @@ time, and an expired proposal cannot be accepted.
 | `expiry_recovery`      | `recover_expired` — admin sweeps unclaimed funds after the claim window.    |
 | `rounding_dust`        | `get_rounding_dust` — remainder from integer share division, stored once.   |
 | `interface_query`      | `version` / `interface_id` / `supports_version` / `interface_features`.    |
+| `arithmetic_bounds`    | `arithmetic_bounds` — versioned read-only descriptor exposing `min_epoch_amount`, `max_share_pct`, `min_expiry_secs`, `max_expiry_secs`, and `descriptor_version`. Derived from named constants; no state read or write required. |
+| `claim_history`        | `get_claim_count` / `get_claim_record` — bounded per-patron claim history (capped at `MAX_CLAIM_HISTORY = 100`). Each entry carries a stable claim reference (epoch_id, talos_id) and exact atomic amount. Reads are O(1) independent of other recipients. |
+| `dry_run_estimator`    | `estimate_distribution` — stateless dry-run estimator returning per-role amounts and rounding remainder. Requires no signing key or live contract invocation. |
 | `unclaimed_liabilities`| `get_epoch_liability` / `get_total_unclaimed` — bounded reads of per-epoch and aggregate unclaimed amounts; distinguishes empty rounds from fully-claimed rounds without iterating recipients. |
 
 #### Storage & Input Bounds

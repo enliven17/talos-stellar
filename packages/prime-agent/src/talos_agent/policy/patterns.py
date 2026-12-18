@@ -52,9 +52,7 @@ def compile_glob(pattern: str) -> re.Pattern[str]:
             try:
                 re.compile(character_class)
             except re.error as exc:
-                raise PolicyPatternError(
-                    f"invalid character class: {exc}"
-                ) from exc
+                raise PolicyPatternError(f"invalid character class: {exc}") from exc
             parts.append(character_class)
             index = end
         else:

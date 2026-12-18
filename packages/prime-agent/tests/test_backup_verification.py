@@ -41,11 +41,9 @@ import datetime
 import hashlib
 import json
 from pathlib import Path
-from unittest.mock import patch
 
-import pytest
 
-from talos_agent.backup_service import BackupVerifier, ChunkResult, VerificationResult
+from talos_agent.backup_service import BackupVerifier, ChunkResult
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────

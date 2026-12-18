@@ -50,7 +50,13 @@
     "test:env-template": "node --test scripts/check-env-template.test.mjs",
     "devcontainer:check": "node --test scripts/verify-devcontainer.test.mjs",
     "compat:check": "node scripts/check-compatibility-manifest.mjs",
-    "test:compat": "node --test scripts/check-compatibility-manifest.test.mjs"
+    "test:compat": "node --test scripts/check-compatibility-manifest.test.mjs",
+    "smoke:plan": "node scripts/local-smoke-plan.mjs",
+    "test:smoke-plan": "node --test scripts/local-smoke-plan.test.mjs",
+    "docs:scripts:check": "node scripts/check-documented-scripts.mjs",
+    "test:docs-scripts": "node --test scripts/check-documented-scripts.test.mjs",
+    "paths:check": "node scripts/check-tracked-path-collisions.mjs",
+    "test:path-collisions": "node --test scripts/check-tracked-path-collisions.test.mjs"
   },
   "dependencies": {
     "next": "16.4.2"

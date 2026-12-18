@@ -71,6 +71,28 @@ export interface HeartbeatResult {
   cancelled: boolean;
 }
 
+/** Reason codes for a rejected lease extension request. */
+export type LeaseExtensionRejectionReason =
+  | "invalid_duration"
+  | "exceeds_max_extension"
+  | "exceeds_max_horizon"
+  | "would_shorten_lease"
+  | "not_found"
+  | "invalid_job_state"
+  | "cancellation_requested"
+  | "no_active_lease"
+  | "lease_expired"
+  | "lease_mismatch";
+
+/** Result returned by extendLease() calls. */
+export interface ExtendLeaseResult {
+  /** true when the lease was extended; false when rejected or lost. */
+  ok: boolean;
+  cancelled: boolean;
+  leaseExpiresAt: Date | null;
+  reason?: LeaseExtensionRejectionReason;
+}
+
 /**
  * Monotonic fencing token identifying a specific lease claim for a job.
  * Carried into result-side effects so a worker whose lease was replaced

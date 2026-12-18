@@ -20,7 +20,7 @@ const INSTALL_HINTS = {
   uv: "Install uv using the instructions at https://docs.astral.sh/uv/getting-started/installation/.",
   rustc: "Install the stable Rust toolchain with rustup: https://rustup.rs/.",
   cargo: "Install the stable Rust toolchain with rustup: https://rustup.rs/.",
-  rustTarget: "Run `rustup target add wasm32-unknown-unknown`.",
+  rustTarget: "Run `rustup target add wasm32v1-none`.",
   docker: "Install Docker Desktop or Docker Engine: https://docs.docker.com/get-docker/.",
   stellar: "Optional: install the Stellar CLI with `cargo install --locked stellar-cli --features opt`.",
 };
@@ -104,55 +104,56 @@ export function probe(run, candidates) {
   return failure;
 }
 
-function failureResult(name, probed, hint, missingMessage) {
-  if (probed?.reason === FAILURE_REASONS.EXECUTION_FAILURE) {
-    return {
-      name,
-      ok: false,
-      reason: FAILURE_REASONS.EXECUTION_FAILURE,
-      message: sentence(`${name} could not be executed (${probed.command}).`, detailSentence(probed.message), hint),
-    };
-  }
+function failureResult(name, probed, hint, { id, expected, missingMessage, optional = false } = {}) {
+  const missing = probed?.reason !== FAILURE_REASONS.EXECUTION_FAILURE;
   return {
+    id,
     name,
     ok: false,
-    reason: FAILURE_REASONS.MISSING,
-    message: missingMessage ?? `${name} not found. ${hint}`,
+    reason: missing ? FAILURE_REASONS.MISSING : FAILURE_REASONS.EXECUTION_FAILURE,
+    severity: optional ? "warning" : "error",
+    code: missing ? (optional ? "optional_tool_missing" : "tool_missing") : "execution_failure",
+    expected,
+    observed: null,
+    message: missing
+      ? missingMessage ?? `${name} not found. ${hint}`
+      : sentence(`${name} could not be executed (${probed.command}).`, detailSentence(probed.message), hint),
+    ...(optional ? { optional: true } : {}),
   };
 }
 
-function presenceResult(name, probed, { describe, hint, missingMessage, optional = false }) {
-  const optionalField = optional ? { optional: true } : {};
-  if (!probed || probed.reason === FAILURE_REASONS.MISSING) {
-    return { name, ok: false, reason: FAILURE_REASONS.MISSING, message: missingMessage, ...optionalField };
+function presenceResult(name, probed, { id, expected, describe, observe, hint, missingMessage, optional = false }) {
+  if (!probed || probed.reason) {
+    return failureResult(name, probed, hint, { id, expected, missingMessage, optional });
   }
-  if (probed.reason === FAILURE_REASONS.EXECUTION_FAILURE) {
-    return { ...failureResult(name, probed, hint, missingMessage), ...optionalField };
-  }
-  return { name, ok: true, message: describe(probed), ...optionalField };
+  const observed = observe(probed);
+  return {
+    id,
+    name,
+    ok: true,
+    severity: "info",
+    code: observed === null ? "version_unrecognized" : "ok",
+    expected,
+    observed,
+    message: describe(probed, observed),
+    ...(optional ? { optional: true } : {}),
+  };
 }
 
 function versionResult(name, output, minimum, hint, id) {
   const expected = `>=${minimum.join(".")}`;
   if (!output) {
-    return {
-      id,
-      name,
-      ok: false,
-      severity: "error",
-      code: "tool_missing",
-      expected,
-      observed: null,
-      message: `${name} not found. ${hint}`,
-    };
+    return failureResult(name, null, hint, { id, expected });
   }
 
   const version = parseVersion(output);
   if (!version) {
+    // Raw tool output is not echoed: it can contain local paths.
     return {
       id,
       name,
       ok: false,
+      reason: FAILURE_REASONS.UNSUPPORTED,
       severity: "error",
       code: "version_unrecognized",
       expected,
@@ -168,6 +169,7 @@ function versionResult(name, output, minimum, hint, id) {
       id,
       name,
       ok: false,
+      reason: FAILURE_REASONS.UNSUPPORTED,
       severity: "error",
       code: "version_mismatch",
       expected,
@@ -175,109 +177,87 @@ function versionResult(name, output, minimum, hint, id) {
       message: `${name} ${versionText} is too old; ${minimumText} or newer is required. ${hint}`,
     };
   }
-  return {
-    id,
-    name,
-    ok: true,
-    severity: "info",
-    code: "ok",
-    expected,
-    observed: versionText,
-    message: `${name} ${versionText}`,
-  };
+  return { id, name, ok: true, severity: "info", code: "ok", expected, observed: versionText, message: `${name} ${versionText}` };
 }
 
-function probedVersionResult(name, probed, minimum, hint) {
-  if (!probed || probed.reason) return failureResult(name, probed, hint);
-  return versionResult(name, probed.output, minimum, hint);
+function probedVersionResult(name, probed, minimum, hint, id) {
+  if (!probed || probed.reason) return failureResult(name, probed, hint, { id, expected: `>=${minimum.join(".")}` });
+  return versionResult(name, probed.output, minimum, hint, id);
 }
 
 export function diagnose({ run = runCommand, platform = process.platform, nodeVersion = process.version } = {}) {
   const results = [];
-  const node = versionResult("Node.js", nodeVersion, MINIMUMS.node, INSTALL_HINTS.node, "node");
-  results.push(node);
+  results.push(versionResult("Node.js", nodeVersion, MINIMUMS.node, INSTALL_HINTS.node, "node"));
 
   const windows = platform === "win32";
   const pnpm = probe(run, windows
     ? [["pnpm", ["--version"]], ["pnpm.cmd", ["--version"]]]
     : [["pnpm", ["--version"]]]);
-  results.push(versionResult("pnpm", pnpm?.output, MINIMUMS.pnpm, INSTALL_HINTS.pnpm, "pnpm"));
+  results.push(probedVersionResult("pnpm", pnpm, MINIMUMS.pnpm, INSTALL_HINTS.pnpm, "pnpm"));
 
   const pythonCandidates = windows
     ? [["py", ["-3", "--version"]], ["python", ["--version"]], ["python3", ["--version"]]]
     : [["python3", ["--version"]], ["python", ["--version"]]];
   const python = probe(run, pythonCandidates);
-  results.push(versionResult("Python", python?.output, MINIMUMS.python, INSTALL_HINTS.python, "python"));
+  results.push(probedVersionResult("Python", python, MINIMUMS.python, INSTALL_HINTS.python, "python"));
 
   const uv = probe(run, windows
     ? [["uv", ["--version"]], ["uv.exe", ["--version"]]]
     : [["uv", ["--version"]]]);
-  const uvVersion = uv ? parseVersion(uv.output) : null;
-  const uvObserved = uvVersion?.join(".") ?? null;
-  results.push({
+  results.push(presenceResult("uv", uv, {
     id: "uv",
-    name: "uv",
-    ok: Boolean(uvVersion),
-    severity: uvVersion ? "info" : "error",
-    code: uv ? (uvVersion ? "ok" : "version_unrecognized") : "tool_missing",
     expected: "installed (any version)",
-    observed: uvObserved,
-    message: uvVersion
-      ? `uv ${uvObserved}`
-      : uv
-        ? `Could not read the uv version; expected an installed version. ${INSTALL_HINTS.uv}`
-        : `uv not found. ${INSTALL_HINTS.uv}`,
-  });
+    observe: (probed) => parseVersion(probed.output)?.join(".") ?? null,
+    describe: (_probed, observed) => (observed ? `uv ${observed}` : "uv installed (version unavailable)"),
+    hint: INSTALL_HINTS.uv,
+    missingMessage: `uv not found. ${INSTALL_HINTS.uv}`,
+  }));
 
   const rustc = probe(run, [["rustc", ["--version"]]]);
-  results.push({
-    ...versionResult("Rust compiler", rustc?.output, [1, 0, 0], INSTALL_HINTS.rustc, "rustc"),
-  });
+  results.push(probedVersionResult("Rust compiler", rustc, [1, 0, 0], INSTALL_HINTS.rustc, "rustc"));
   const cargo = probe(run, [["cargo", ["--version"]]]);
-  results.push({
-    ...versionResult("Cargo", cargo?.output, [1, 0, 0], INSTALL_HINTS.cargo, "cargo"),
-  });
+  results.push(probedVersionResult("Cargo", cargo, [1, 0, 0], INSTALL_HINTS.cargo, "cargo"));
 
-  const target = rustc && probe(run, [["rustup", ["target", "list", "--installed"]]]);
-  const targetInstalled = target?.output.split(/\s+/).includes("wasm32-unknown-unknown") ?? false;
-  results.push({
-    id: "rust_wasm_target",
-    name: "Rust Wasm target",
-    ok: targetInstalled,
-    severity: targetInstalled ? "info" : "error",
-    code: targetInstalled ? "ok" : "target_missing",
-    expected: "wasm32-unknown-unknown",
-    observed: targetInstalled ? "installed" : "not installed",
-    message: targetInstalled
-      ? "wasm32-unknown-unknown installed"
-      : `wasm32-unknown-unknown is not installed. ${INSTALL_HINTS.rustTarget}`,
-  });
+  const target = rustc && !rustc.reason && probe(run, [["rustup", ["target", "list", "--installed"]]]);
+  const targetMissing = `wasm32v1-none is not installed. ${INSTALL_HINTS.rustTarget}`;
+  if (target?.reason === FAILURE_REASONS.EXECUTION_FAILURE) {
+    results.push(failureResult("Rust Wasm target", target, INSTALL_HINTS.rustTarget, {
+      id: "rust_wasm_target",
+      expected: "wasm32v1-none",
+      missingMessage: targetMissing,
+    }));
+  } else {
+    const targetInstalled = target?.output?.split(/\s+/).includes("wasm32v1-none") ?? false;
+    results.push({
+      id: "rust_wasm_target",
+      name: "Rust Wasm target",
+      ok: targetInstalled,
+      ...(targetInstalled ? {} : { reason: FAILURE_REASONS.MISSING }),
+      severity: targetInstalled ? "info" : "error",
+      code: targetInstalled ? "ok" : "target_missing",
+      expected: "wasm32v1-none",
+      observed: targetInstalled ? "installed" : "not installed",
+      message: targetInstalled ? "wasm32v1-none installed" : targetMissing,
+    });
+  }
 
   const docker = probe(run, windows
     ? [["docker", ["--version"]], ["docker.exe", ["--version"]]]
     : [["docker", ["--version"]]]);
-  results.push({
-    ...versionResult("Docker", docker?.output, [1, 0, 0], INSTALL_HINTS.docker, "docker"),
-  });
+  results.push(probedVersionResult("Docker", docker, [1, 0, 0], INSTALL_HINTS.docker, "docker"));
 
   const stellar = probe(run, windows
     ? [["stellar", ["--version"]], ["stellar.exe", ["--version"]]]
     : [["stellar", ["--version"]]]);
-  const parsedStellarVersion = stellar ? parseVersion(stellar.output) : null;
-  const stellarVersion = parsedStellarVersion?.join(".") ?? null;
-  results.push({
+  results.push(presenceResult("Stellar CLI", stellar, {
     id: "stellar",
-    name: "Stellar CLI",
-    ok: Boolean(stellar),
-    severity: stellar ? "info" : "warning",
-    code: !stellar ? "optional_tool_missing" : parsedStellarVersion ? "ok" : "version_unrecognized",
     expected: "optional",
-    observed: stellarVersion,
+    observe: (probed) => parseVersion(probed.output)?.join(".") ?? null,
+    describe: (_probed, observed) => (observed ? `stellar ${observed}` : "installed (version unavailable; optional)"),
+    hint: INSTALL_HINTS.stellar,
+    missingMessage: `not installed (optional). ${INSTALL_HINTS.stellar}`,
     optional: true,
-    message: stellar
-      ? (stellarVersion ? `stellar ${stellarVersion}` : "installed (version unavailable; optional)")
-      : `not installed (optional). ${INSTALL_HINTS.stellar}`,
-  });
+  }));
 
   const failedRequired = results.some((result) => !result.ok && !result.optional);
   return { results, exitCode: failedRequired ? 1 : 0 };
