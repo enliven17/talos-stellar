@@ -12,6 +12,7 @@ import {
   negotiateApiVersion,
   stripVersionPrefix,
 } from "@/lib/api-versioning";
+import { getRequestId, REQUEST_ID_HEADER } from "@/lib/api-response";
 
 // ─── Trusted proxy IP extraction ──────────────────────────────────
 //
@@ -116,7 +117,27 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
 
   // ─── API versioning ───────────────────────────────────────────
 
-  const versionInfo = negotiateApiVersion(pathname);
+  const versionInfo = negotiateApiVersion(
+    pathname,
+    request.headers.get("accept-version"),
+  );
+
+  if (versionInfo.error) {
+    const requestId = getRequestId(request);
+    const response = NextResponse.json(
+      {
+        code: versionInfo.error.code,
+        message: versionInfo.error.message,
+        requestId,
+        supportedVersions: versionInfo.error.supportedVersions,
+      },
+      {
+        status: versionInfo.error.status,
+        headers: { [REQUEST_ID_HEADER]: requestId },
+      },
+    );
+    return applyRateLimitHeaders(response, result) as NextResponse;
+  }
 
   if (isVersionedPath(pathname)) {
     const url = request.nextUrl.clone();

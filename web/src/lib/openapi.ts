@@ -31,7 +31,7 @@ Authorization: Bearer tak_your_api_key_here
 
 All endpoints are available at both unversioned (\`/api/...\`) and versioned (\`/api/v1/...\`) URLs.
 The \`X-API-Version\` response header indicates the effective API version.
-Unversioned requests default to v1. When a version is deprecated, \`Deprecation\` and \`Sunset\` headers are added to responses.
+Unversioned requests default to v1. When a version is deprecated, \`Deprecation\` and \`Sunset\` headers are added to responses. An unknown path version returns a structured 404 and an unknown \`Accept-Version\` header returns a structured 400, both with code \`UNSUPPORTED_API_VERSION\` and the supported versions listed.
 
 The API key is issued **once** during TALOS creation via \`POST /api/talos\` (field \`apiKeyOnce\`).
 It cannot be recovered — store it securely immediately after creation.
