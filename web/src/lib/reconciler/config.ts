@@ -41,6 +41,10 @@ export function loadReconcilerConfig(): ReconcilerConfig {
       (process.env.STELLAR_NETWORK === "mainnet"
         ? "Public Global Stellar Network ; September 2015"
         : "Test SDF Network ; September 2015"),
+    staleObservationThreshold: parseIntEnv(
+      "RECONCILER_STALE_OBSERVATION_THRESHOLD",
+      parseInt(process.env.RECONCILER_MAX_LEDGER_GAP || "120", 10) || 120,
+    ),
   };
 }
 

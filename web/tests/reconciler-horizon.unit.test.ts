@@ -320,6 +320,8 @@ describe("reconciler/horizon - pollTransaction integration with reason codes", (
     expect(result).toEqual({
       outcome: "confirmed",
       ledger: 10450,
+      // #1529 stamps the trusted observation time.
+      observedAt: expect.any(Date),
       successful: true,
     });
   });
@@ -341,6 +343,7 @@ describe("reconciler/horizon - pollTransaction integration with reason codes", (
       ledger: 10450,
       successful: false,
       detail: "tx_insufficient_balance",
+      observedAt: expect.any(Date),
     });
   });
 });

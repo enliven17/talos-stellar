@@ -15,6 +15,7 @@ export {
   isThrottlingFailure,
   isProviderFailure,
   extractHttpStatus,
+  isTrustedObservation,
 } from "./horizon";
 export { applyRepair } from "./repair";
 export {
@@ -44,6 +45,9 @@ export {
   canCreditJob,
   formatAssociationConflictError,
   TxAssociationConflictError,
+  getObservationAge,
+  isObservationStale,
+  getPaymentObservation,
 } from "./state-machine";
 export type {
   FinalityStatus,
@@ -68,4 +72,6 @@ export type {
   RepairPlanErrorCode,
   RepairPlanExecutionItemResult,
   RepairPlanExecutionResult,
+  ObservationStatus,
+  PaymentObservation,
 } from "./types";

@@ -242,12 +242,18 @@ export async function pollTransaction(
         ? tx.ledger
         : parseInt(String(tx.ledger), 10);
 
+    const observedAt =
+      typeof (tx as { created_at?: unknown }).created_at === "string"
+        ? new Date((tx as { created_at: string }).created_at)
+        : new Date();
+
     if (tx.successful) {
       return {
         outcome: "confirmed",
         ledger,
         successful: true,
         networkPassphrase,
+        observedAt,
       };
     } else {
       // Transaction was included in a ledger but the operation set failed
@@ -259,6 +265,7 @@ export async function pollTransaction(
         successful: false,
         detail,
         networkPassphrase,
+        observedAt,
       };
     }
   } catch (err) {
@@ -305,6 +312,23 @@ export async function fetchCurrentLedger(horizonUrl: string): Promise<number | n
   } catch {
     return null;
   }
+}
+
+/**
+ * Returns true if a poll result represents a trusted observation of the payment on-chain.
+ * Only "confirmed" and "failed" outcomes with a valid positive ledger sequence are trusted.
+ * "not_found" and "error" are not trusted observations.
+ */
+export function isTrustedObservation(
+  pollResult: HorizonPollResult | null | undefined,
+): pollResult is Extract<HorizonPollResult, { outcome: "confirmed" | "failed" }> {
+  if (!pollResult) return false;
+  return (
+    (pollResult.outcome === "confirmed" || pollResult.outcome === "failed") &&
+    typeof pollResult.ledger === "number" &&
+    Number.isFinite(pollResult.ledger) &&
+    pollResult.ledger > 0
+  );
 }
 
 // ─── Internal helpers ─────────────────────────────────────────────────────────
