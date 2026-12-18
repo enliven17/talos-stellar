@@ -71,7 +71,7 @@ mod tests {
         serde_json::from_str(raw).unwrap_or_else(|e| panic!("{}: {}", file, e))
     }
 
-    fn entry(set: &KeySet, key: &str) -> &KeyEntry {
+    fn entry<'a>(set: &'a KeySet, key: &str) -> &'a KeyEntry {
         set.keys
             .iter()
             .find(|k| k.key == key)

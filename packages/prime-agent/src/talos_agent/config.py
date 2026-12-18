@@ -7,9 +7,9 @@ import os
 import re
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Literal
 
-from pydantic import AliasChoices, Field, PrivateAttr, field_validator
+from pydantic import Field, PrivateAttr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from talos_agent.circuit_breaker import CircuitBreakerConfig
@@ -26,6 +26,7 @@ _CONFIG_SECRET_VALUE = re.compile(r"(?i)(input_value\s*=\s*)(['\"])(.*?)(\2)")
 def safe_config_error(error: BaseException) -> str:
     """Return a useful configuration error without exposing secret values."""
     text = str(error)
+    # Redact every rejected input value, not only secret-looking fields (#873 test).
     text = _CONFIG_SECRET_VALUE.sub(r"\1'[REDACTED]'", text)
     return text or "configuration could not be loaded"
 
@@ -415,11 +416,40 @@ class Settings(BaseSettings):
     heartbeat_interval: int = Field(
         default=60, description="Seconds between heartbeats"
     )
+    scheduler_missed_run_policy: Literal["skip", "coalesce", "catch_up"] = Field(
+        default="coalesce",
+        description="How dividend scheduling handles missed intervals.",
+    )
+    scheduler_max_catch_up_runs: int = Field(
+        default=3,
+        ge=1,
+        le=10,
+        description="Maximum dividend catch-up runs after an outage.",
+    )
+    scheduler_max_concurrent_tasks: int = Field(
+        default=4,
+        ge=1,
+        le=16,
+        validation_alias="SCHEDULER_MAX_CONCURRENT_TASKS",
+        description=(
+            "Maximum concurrent non-critical scheduler work units per agent. "
+            "Agent/job heartbeats and the independently paced Telegram queue are excluded."
+        ),
+    )
     max_iterations: int = Field(
         default=20, description="Max tool-call iterations per cycle"
     )
     approval_threshold: Decimal = Field(
         default=Decimal(10), description="USD threshold for auto-approval"
+    )
+    purchase_seller_allowlist: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Allowlist of canonical seller identifiers (Stellar payee G-addresses) "
+            "permitted for autonomous purchases. Empty means no allowlist "
+            "enforced (legacy behavior). Non-allowlisted sellers require "
+            "explicit operator approval via the existing approval flow."
+        ),
     )
     browser_headless: bool = Field(
         default=False, description="Run browser in headless mode"
@@ -434,20 +464,24 @@ class Settings(BaseSettings):
         validation_alias="TALOS_TOOL_TIMEOUT_SECONDS",
         description="Maximum seconds for a single external tool call before it is cancelled.",
     )
+
+    # Publishing tool timeout (Issue #873)
+    # Default 90 preserves the previous hard-coded _TIMEOUT in publishing.py.
+    # Browser-based X posting can need longer; API adapters (Telegram/Discord)
+    # should fail faster. Validated via http.validate_tool_timeout at load time.
     publish_timeout_seconds: float = Field(
-        default=90.0,
-        ge=1.0,
-        le=300.0,
-        validation_alias=AliasChoices(
-            "publish_timeout_seconds", "talos_publish_timeout"
-        ),
-        description="Publishing tool timeout in seconds",
+        default=90,
+        ge=1,
+        le=300,
+        validation_alias="TALOS_PUBLISH_TIMEOUT",
+        description="Maximum seconds for a publishing tool action before it is cancelled.",
     )
 
-    @field_validator("publish_timeout_seconds", mode="before")
+    @field_validator("publish_timeout_seconds")
     @classmethod
-    def _validate_publish_timeout_val(cls, v: Any) -> float:
-        return validate_tool_timeout(v)
+    def validate_publish_timeout(cls, value: float) -> float:
+        """Validate via http.validate_tool_timeout so bounds stay consistent."""
+        return validate_tool_timeout(value)
 
     # Content history and research note bounds (Issue #974)
     content_history_max_limit: int = Field(
@@ -538,7 +572,9 @@ class Settings(BaseSettings):
 
     # Dividend distribution
     dividend_distribution_interval: int = Field(
-        default=3600, description="Seconds between dividend distribution checks"
+        default=3600,
+        ge=1,
+        description="Seconds between dividend distribution checks (minimum 1)",
     )
     dividend_usdc_threshold: Decimal = Field(
         default=Decimal(100),

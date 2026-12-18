@@ -46,7 +46,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32v1-none
 
       # ── Install workspace dependencies (root pnpm-lock.yaml covers all) ──
       - name: Install workspace dependencies

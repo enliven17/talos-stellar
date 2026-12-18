@@ -149,7 +149,9 @@ export function AgentLifecyclePanel({ talosId }: { talosId: string }) {
   } = useWallet();
   const walletIdentity = `${network}:${address ?? "anonymous"}`;
   const walletIdentityRef = useRef(walletIdentity);
-  walletIdentityRef.current = walletIdentity;
+  useEffect(() => {
+    walletIdentityRef.current = walletIdentity;
+  }, [walletIdentity]);
 
   const [snapshot, setSnapshot] = useState<LifecycleSnapshot | null>(null);
   const [snapshotIdentity, setSnapshotIdentity] = useState<string | null>(null);
