@@ -24,6 +24,7 @@ function event(overrides: Partial<OutboxEvent> = {}): OutboxEvent {
     maxAttempts: 8,
     dedupeKey: "a".repeat(64),
     lastError: "consumer exploded",
+    originalEventId: null,
     createdAt: new Date("2026-09-01T00:00:00.000Z"),
     updatedAt: new Date("2026-09-01T00:05:00.000Z"),
     dispatchedAt: null,

@@ -583,9 +583,9 @@ mod tests {
     #[should_panic(expected = "Proposal expired")]
     fn validate_executable_rejects_expired_proposal() {
         let env = setup();
-        // eta = 0, grace_period = 0 → the window is [0, 0]; one second later
-        // it has expired. (At the default timestamp 0 it is still executable.)
-        env.ledger().set_timestamp(1);
+        // The window [eta, eta + grace] is inclusive, so with eta = 0 and
+        // grace_period = 0 the proposal is only expired once now > 0.
+        soroban_sdk::testutils::Ledger::with_mut(&env.ledger(), |li| li.timestamp = 1);
         validate_executable(&env, 0, 0);
     }
 

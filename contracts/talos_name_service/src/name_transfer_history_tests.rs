@@ -12,8 +12,8 @@ extern crate std;
 mod tests {
     use super::super::*;
     use soroban_sdk::{
-        testutils::{Address as _, Events as _, MockAuth, MockAuthInvoke},
-        Address, Env, IntoVal, TryFromVal,
+        testutils::{Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke},
+        symbol_short, Address, Env, IntoVal, String, Symbol, TryFromVal,
     };
     use std::string::ToString;
     use talos_registry::{Kernel, Patron, Pulse, TalosRegistry, TalosRegistryClient};
@@ -58,6 +58,8 @@ mod tests {
         TalosNameServiceClient<'static>,
     ) {
         let env = Env::default();
+        // The sdk-29 test ledger starts at timestamp 0; `recorded_at` asserts need a real clock.
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
         let registry_contract = env.register_contract(None, TalosRegistry);
         let name_service_contract = env.register_contract(None, TalosNameService);
         let name_service_client = TalosNameServiceClient::new(&env, &name_service_contract);
@@ -221,20 +223,32 @@ mod tests {
 
     /// Collect events emitted by `ns_id` whose first topic equals `sym`.
     fn events_for(env: &Env, ns_id: &Address, sym: Symbol) -> std::vec::Vec<(Address, soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val)> {
-        env.events()
-            .all()
-            .iter()
-            .filter(|(a, t, _)| {
-                if a != ns_id {
-                    return false;
-                }
-                t.get(0)
-                    .and_then(|v| TryFromVal::try_from_val(env, &v).ok())
-                    .map(|s: Symbol| s == sym)
-                    .unwrap_or(false)
-            })
-            .cloned()
-            .collect()
+        // soroban-sdk >= 25 returns XDR `ContractEvents` from `events().all()`;
+        // convert to the `(contract, topics, data)` tuples asserted on below.
+        use soroban_sdk::xdr::{ContractEventBody, ScAddress};
+        let mut out = std::vec::Vec::new();
+        for e in env.events().all().events() {
+            let ContractEventBody::V0(body) = &e.body;
+            let contract = e.contract_id.clone().expect("contract event");
+            let a = Address::try_from_val(env, &ScAddress::Contract(contract)).unwrap();
+            if &a != ns_id {
+                continue;
+            }
+            let mut t = soroban_sdk::Vec::new(env);
+            for topic in body.topics.iter() {
+                t.push_back(soroban_sdk::Val::try_from_val(env, topic).unwrap());
+            }
+            let matches = t
+                .get(0)
+                .and_then(|v| TryFromVal::try_from_val(env, &v).ok())
+                .map(|s: Symbol| s == sym)
+                .unwrap_or(false);
+            if matches {
+                let data = soroban_sdk::Val::try_from_val(env, &body.data).unwrap();
+                out.push((a, t, data));
+            }
+        }
+        out
     }
 
     // -- proposal + acceptance references, agent ids stay stable ----------

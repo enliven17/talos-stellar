@@ -49,7 +49,9 @@ class CommerceRepo:
             except sqlite3.Error:
                 # Retention is best-effort; do not turn a recorded purchase
                 # completion into an apparent failure if cleanup is delayed.
-                logger.warning("Could not prune expired commerce payloads", exc_info=True)
+                logger.warning(
+                    "Could not prune expired commerce payloads", exc_info=True
+                )
 
     def prune_completed_payloads(self, retention_days: int = 30) -> int:
         """Remove private fulfillment payloads while retaining financial/job metadata.
@@ -87,13 +89,27 @@ class CommerceRepo:
         given canonical digest and whose status is unknown, or None. Used by
         purchase_service to refuse a second signing for an already-unknown
         purchase (#1446)."""
-        cursor = self._conn.execute(
-            "SELECT * FROM commerce_jobs WHERE payload_json LIKE ? "
-            "ORDER BY created_at ASC LIMIT 1",
-            (f'%"_canonical": "{canonical_payload}"%',),
-        )
-        row = cursor.fetchone()
-        return dict(row) if row else None
+        # The digest is itself JSON (escaped inside the stored payload), so
+        # LIKE only prefilters on the unknown marker; the digest is compared
+        # after decoding.
+        rows = self._conn.execute(
+            "SELECT * FROM commerce_queue WHERE status != 'completed' AND payload LIKE ? "
+            "ORDER BY created_at ASC, id ASC",
+            ('%"_status": "payment_outcome_unknown"%',),
+        ).fetchall()
+        for row in rows:
+            job = dict(row)
+            try:
+                payload = json.loads(job.get("payload") or "null")
+            except ValueError:
+                continue
+            if (
+                isinstance(payload, dict)
+                and payload.get("_canonical") == canonical_payload
+            ):
+                job["idempotency_key"] = payload.get("_idempotency_key")
+                return job
+        return None
 
     def count_pending_commerce_jobs(self) -> int:
         row = self._conn.execute(
@@ -102,7 +118,11 @@ class CommerceRepo:
         return row["cnt"] if row else 0
 
     def get_commerce_jobs(self, limit: int = 25) -> list[dict]:
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 25:
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= 25
+        ):
             raise ValueError("limit must be an integer from 1 to 25")
         rows = self._conn.execute(
             """SELECT job_id, talos_id, service_type, status, created_at

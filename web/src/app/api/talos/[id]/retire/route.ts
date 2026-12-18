@@ -1,17 +1,17 @@
 import { withRequestId } from "@/lib/with-request-id";
 import { NextRequest } from "next/server";
 import { db } from "@/db";
-import { tlsTalos, tlsApprovals, tlsCommerceJobs, tlsRevenues, tlsDividends } from "@/db/schema";
+import { tlsApprovals, tlsCommerceJobs, tlsDividends, tlsRevenues, tlsTalos } from "@/db/schema";
 import { and, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import { retireAgentSchema, parseBody } from "@/lib/schemas";
 import { evaluateLifecycleChecklist, toLifecycleState } from "@/lib/governance/lifecycle";
 import { LIFECYCLE_EVENTS, emitLifecycleEvent } from "@/lib/governance/events";
+import { buildConsistencyReport } from "@/lib/governance/consistency-report";
+import { buildRetirementReadinessReport } from "@/lib/governance/retirement-readiness";
 import {
   enqueueRetirementReconciliation,
   loadRetirementReconciliation,
 } from "@/lib/governance/retirement-reconciliation";
-import { buildRetirementReadinessReport } from "@/lib/governance/retirement-readiness";
-import { buildConsistencyReport } from "@/lib/governance/consistency-report";
 import { logger } from "@/lib/logger";
 
 export const dynamic = "force-dynamic";
@@ -269,11 +269,6 @@ const {
         return { error: "Invalid signature", status: 403 };
       }
 
-      const observedState = talos.status.toLowerCase();
-      if (expectedState && observedState !== expectedState) {
-        return { error: "Lifecycle state changed", status: 409 };
-      }
-
       // Check blocking obligations: in-flight jobs must be drained unless drainJobs is explicitly false
       const inFlightJobs = await tx
         .select({ id: tlsCommerceJobs.id })
@@ -296,6 +291,11 @@ const {
         };
       }
 
+      const observedState = talos.status.toLowerCase();
+      if (expectedState && observedState !== expectedState) {
+        return { error: "Lifecycle state changed", status: 409 };
+      }
+
       // Update agent with retirement status
       const [retiredTalos] = await tx
         .update(tlsTalos)
@@ -310,8 +310,6 @@ const {
         .where(and(eq(tlsTalos.id, id), eq(tlsTalos.status, talos.status), isNull(tlsTalos.retiredAt)))
         .returning();
 
-      // Compare-and-set lost: the status changed or another request retired
-      // the agent between the read above and this update.
       if (!retiredTalos) {
         return { error: "Lifecycle state changed", status: 409 };
       }
@@ -372,8 +370,8 @@ const {
       retiredAt: result.data.retiredAt,
       retiredReason: result.data.retiredReason,
       supersededBy: result.data.supersededBy,
-      reconciliationJobId: result.jobId,
       consistencyReport,
+      reconciliationJobId: result.jobId,
       ...(result.replayed ? { replayed: true } : {}),
     });
   } catch (error) {

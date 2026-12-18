@@ -293,6 +293,7 @@ consumers that still verify with the previous secret.
 - Existing single-signature consumers continue to work (`X-Webhook-Signature` format is unchanged and first `v1=` matches)
 - Consumers that already accept `secret: string[]` (SDK) or a key-ID map (`Record<string, string>`) can verify in-flight deliveries across rotation
 - `PATCH /subscriptions/:id` with `{ "secret": "..." }` uses the same rotation path
+- Rotating to a secret that reuses the active key identifier is rejected with `409 Conflict` (`code: "WEBHOOK_SECRET_KEY_REUSE"`) before replacement, preserving the current signing key, any active grace window, and pending deliveries
 - `POST /subscriptions` returns `activeKeyId` and `rotationActive: false`; `GET /subscriptions` includes `secretRotatedAt`, `previousSecretExpiresAt`, and `rotationActive`
 - Secrets are never logged; API responses never include ciphertext or raw secrets (except one-time `generate: true` rotate)
 

@@ -3,7 +3,7 @@
 # Usage: ./deploy.sh [testnet|mainnet] [--source <key-name>] [--yes]
 #
 # Prerequisites:
-#   1. Rust + wasm32 target: rustup target add wasm32-unknown-unknown
+#   1. Rust + wasm32 target: rustup target add wasm32v1-none
 #   2. Stellar CLI: cargo install --locked stellar-cli --features opt
 #   3. A funded Stellar keypair configured: stellar keys generate deployer --network testnet
 #
@@ -59,12 +59,12 @@ if [[ "${DRY_RUN:-0}" == "1" ]]; then
 fi
 
 echo "▶  Building Soroban contracts (release)..."
-cargo build --target wasm32-unknown-unknown --release 2>&1 | tail -5
+cargo build --target wasm32v1-none --release 2>&1 | tail -5
 
-REGISTRY_WASM="target/wasm32-unknown-unknown/release/talos_registry.wasm"
-NAME_SERVICE_WASM="target/wasm32-unknown-unknown/release/talos_name_service.wasm"
-GOVERNANCE_WASM="target/wasm32-unknown-unknown/release/talos_governance.wasm"
-DIVIDENDS_WASM="target/wasm32-unknown-unknown/release/talos_dividends.wasm"
+REGISTRY_WASM="target/wasm32v1-none/release/talos_registry.wasm"
+NAME_SERVICE_WASM="target/wasm32v1-none/release/talos_name_service.wasm"
+GOVERNANCE_WASM="target/wasm32v1-none/release/talos_governance.wasm"
+DIVIDENDS_WASM="target/wasm32v1-none/release/talos_dividends.wasm"
 
 for wasm in "$REGISTRY_WASM" "$NAME_SERVICE_WASM" "$GOVERNANCE_WASM" "$DIVIDENDS_WASM"; do
   if [[ ! -f "$wasm" ]]; then

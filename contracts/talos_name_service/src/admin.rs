@@ -17,6 +17,10 @@ pub enum ProposalStatus {
     Scheduled,
     Executed,
     Cancelled,
+    /// A scheduled transfer that matured past its grace window and was
+    /// explicitly expired via `expire_transfer`. Appended additively so
+    /// existing decoders keep working.
+    Expired,
 }
 
 /// A timelock proposal awaiting execution.
