@@ -68,6 +68,8 @@ const CODE_TO_CATEGORY: Record<TalosErrorCode, TalosErrorCategory> = {
   transport_error: "transport",
   timeout_error: "timeout",
   deadline_exceeded: "timeout",
+  // Endpoint did not advertise a required capability; no closer category exists.
+  capability_error: "api",
   api_error: "api",
 };
 
