@@ -117,6 +117,7 @@ export function encodeSignature(signature: Uint8Array): string {
     : Buffer.from(signature).toString("base64");
 }
 
+/** Encode a byte array as base64url (used for body digest in canonicalization). */
 function base64Url(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -125,11 +126,6 @@ function base64Url(bytes: Uint8Array): string {
       ? btoa(binary)
       : Buffer.from(bytes).toString("base64");
   return encoded.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-/** Encode a signature Uint8Array as a base64 string for transport. */
-export function encodeSignature(signature: Uint8Array): string {
-  return base64Url(signature);
 }
 
 async function sha256(bytes: Uint8Array): Promise<Uint8Array> {
