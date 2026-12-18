@@ -136,10 +136,12 @@ describe("Contract Events Indexer & Decoder", () => {
     expect(crt.decodedPayload.data.name).toBe("Genesis");
 
     // Check governance event
+    // Governance events are typed structs since #1600's fixture bundle; the
+    // SDK catalog still describes the old tuple layout, so the indexer stores
+    // them without a decoded payload instead of decoding them wrongly.
     const gov = storedList.find((e) => e.topic === "prop_crt");
     expect(gov).toBeDefined();
-    expect(gov.decodedPayload).toBeDefined();
-    expect(gov.decodedPayload.event).toBe("prop_crt");
+    expect(gov.decodedPayload).toBeNull();
 
     // Check update event
     const upd = storedList.find((e) => e.topic === "pat_upd");

@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => ({
   mockDb: { select: vi.fn(), insert: vi.fn(), update: vi.fn(), delete: vi.fn(), execute: vi.fn(), transaction: vi.fn() },
 }));
 vi.mock("@/db", () => ({ db: mocks.mockDb }));
+// The structured logger stamps Date.now(); keep it out of the wall-clock assertions.
+vi.mock("@/lib/logger", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 
 import * as store from "../src/lib/outbox/store";
 
@@ -231,6 +233,25 @@ describe("outbox/store — deferRetry", () => {
   it("returns null when the lease was lost", async () => {
     mockDb.update.mockReturnValue(chainable([]));
     expect(await store.deferRetry("evt_1", "stale", 5_000)).toBeNull();
+  });
+});
+
+describe("outbox/store — quarantine", () => {
+  const summary = { schemaVersion: 2, issueCount: 1, issues: [{ path: "amount", code: "invalid_type", message: "bad" }], truncated: false };
+
+  it("moves a leased event to quarantined with the summary and schema version", async () => {
+    const chain = chainable([{ id: "evt_1", eventType: "x", status: "quarantined" }]);
+    mockDb.update.mockReturnValue(chain);
+    const result = await store.quarantine("evt_1", "l1", summary);
+    expect(result?.status).toBe("quarantined");
+    expect(chain.set).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "quarantined", schemaVersion: 2, validationSummary: summary, leaseId: null }),
+    );
+  });
+
+  it("returns null when the lease was lost", async () => {
+    mockDb.update.mockReturnValue(chainable([]));
+    expect(await store.quarantine("evt_1", "stale", summary)).toBeNull();
   });
 });
 

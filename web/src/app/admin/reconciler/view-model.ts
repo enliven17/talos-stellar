@@ -177,7 +177,122 @@ export function formatTimestamp(value: string | null | undefined): string {
   if (!value) return "—";
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return "—";
-  return parsed.toISOString().replace("T", " ").replace(/(\.\d{3})?Z$/, " UTC");
+  return `${parsed.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
+/** Relative "time since" label, e.g. "30s ago", "2h ago". */
+export function formatTimeSold(value: string | null | undefined, now: Date = new Date()): string {
+  if (!value) return "—";
+  const then = new Date(value).getTime();
+  if (Number.isNaN(then)) return "—";
+  const seconds = Math.max(0, Math.floor((now.getTime() - then) / 1000));
+  if (seconds < 60) return `${seconds}s ago`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
+
+export type Tone = "success" | "warning" | "danger" | "neutral";
+
+/** A row as returned by GET /api/admin/reconciler/records. */
+export interface ReconcilerRecord {
+  id: string;
+  txHashTruncated: string;
+  sourceType: string;
+  sourceId: string | null;
+  finalityStatus: string;
+  pollCount: number;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ReconcilerStats {
+  pending: number;
+  confirmed: number;
+  failed: number;
+  lastTickAt: string | null;
+}
+
+/** Outcome of POST /api/admin/reconciler/force; `partial` marks the 503 Horizon-unreachable case. */
+export interface TickResult {
+  ok: boolean;
+  partial: boolean;
+  message: string;
+  processed: number;
+  confirmed: number;
+  failed: number;
+}
+
+export interface TickSummary {
+  tone: Tone;
+  partial: boolean;
+  message: string;
+  detail: string;
+}
+
+export interface ReconcilerRowView extends ReconcilerRecord {
+  hasError: boolean;
+  statusTone: Tone;
+}
+
+export interface ReconcilerViewModel {
+  statsCards: { label: string; value: number; tone: Tone }[];
+  lastTickLabel: string;
+  records: ReconcilerRecord[];
+  rows: ReconcilerRowView[];
+  isEmpty: boolean;
+  tickSummary: TickSummary | null;
+}
+
+function statusTone(status: string): Tone {
+  switch (status) {
+    case "confirmed":
+      return "success";
+    case "failed":
+    case "mismatch":
+      return "danger";
+    case "pending":
+    case "submitted":
+      return "warning";
+    default:
+      return "neutral";
+  }
+}
+
+export function summarizeTickResult(result: TickResult | null | undefined): TickSummary | null {
+  if (!result) return null;
+  return {
+    tone: result.partial ? "warning" : result.ok ? "success" : "danger",
+    partial: result.partial,
+    message: result.message,
+    detail: `Processed ${result.processed}, confirmed ${result.confirmed}, failed ${result.failed}`,
+  };
+}
+
+export function buildReconcilerViewModel(
+  stats: ReconcilerStats,
+  records: ReconcilerRecord[],
+  tick: TickResult | null,
+): ReconcilerViewModel {
+  return {
+    statsCards: [
+      { label: "Pending", value: stats.pending, tone: "warning" },
+      { label: "Confirmed", value: stats.confirmed, tone: "success" },
+      { label: "Failed", value: stats.failed, tone: "danger" },
+    ],
+    lastTickLabel: formatTimestamp(stats.lastTickAt),
+    records,
+    rows: records.map((record) => ({
+      ...record,
+      hasError: Boolean(record.lastError),
+      statusTone: statusTone(record.finalityStatus),
+    })),
+    isEmpty: records.length === 0,
+    tickSummary: summarizeTickResult(tick),
+  };
 }
 
 export function formatDuration(value: number | null | undefined): string {

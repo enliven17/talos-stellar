@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { render, screen, act, waitFor } from "@testing-library/react";
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
 import { OfflineBanner } from "./offline-banner";

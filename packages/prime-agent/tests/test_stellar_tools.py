@@ -20,8 +20,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from talos_agent.tools.stellar import _validate_airdrop_recipients, _AIRDROP_MAX_RECIPIENTS
 
 # A valid Stellar testnet G-address used throughout
-_VALID_ACCT = "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV"
-_VALID_ACCT_2 = "GDQVLMT7YWKCZWW22XFOVN6VJYJ4OKWPMZXJJRGJPBHCMHGQASXNHQF"
+_VALID_ACCT = "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
+_VALID_ACCT_2 = "GAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPSABOV"
 
 
 # ── _validate_airdrop_recipients unit tests ────────────────────────────────

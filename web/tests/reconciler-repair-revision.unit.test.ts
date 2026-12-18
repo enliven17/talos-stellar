@@ -83,18 +83,18 @@ beforeEach(() => {
 describe("reconciler/repair — applyRepairWithRevisionGuard", () => {
   it("accepts the repair and flips repairApplied when the revision matches", async () => {
     // Guard UPDATE matches 1 row → revision check passed
-    mockDb.update.mockReturnValue(chainable([{ id: "rec_1" }]));
+    mocks.mockDb.update.mockReturnValue(chainable([{ id: "rec_1" }]));
 
     const result = await applyRepairWithRevisionGuard(makeRecord());
 
     expect(result.ok).toBe(true);
     // The tx record guard UPDATE must have been called exactly once
-    expect(mockDb.update).toHaveBeenCalledTimes(1);
+    expect(mocks.mockDb.update).toHaveBeenCalledTimes(1);
   });
 
   it("returns ok=false and stale=true when the tx record was updated since observation", async () => {
     // 0 rows updated → concurrent write changed the record, guard rejected
-    mockDb.update.mockReturnValue(chainable([]));
+    mocks.mockDb.update.mockReturnValue(chainable([]));
 
     const result = await applyRepairWithRevisionGuard(makeRecord());
 
@@ -120,7 +120,7 @@ describe("reconciler/repair — applyRepairWithRevisionGuard", () => {
     });
 
     // The commerce_job repair does a db.update — make it throw
-    mockDb.update.mockReturnValueOnce({
+    mocks.mockDb.update.mockReturnValueOnce({
       set: vi.fn(() => ({
         where: vi.fn(() => ({
           returning: vi.fn(() => Promise.reject(new Error("DB timeout"))),
@@ -136,11 +136,11 @@ describe("reconciler/repair — applyRepairWithRevisionGuard", () => {
       expect(result.stale).toBeUndefined();
     }
     // Only one update call — the downstream one that threw; the guard was skipped
-    expect(mockDb.update).toHaveBeenCalledTimes(1);
+    expect(mocks.mockDb.update).toHaveBeenCalledTimes(1);
   });
 
   it("logs a warning when the revision guard rejects the action", async () => {
-    mockDb.update.mockReturnValue(chainable([]));
+    mocks.mockDb.update.mockReturnValue(chainable([]));
 
     await applyRepairWithRevisionGuard(makeRecord({ txHash: "deadbeef" }));
 
@@ -151,7 +151,7 @@ describe("reconciler/repair — applyRepairWithRevisionGuard", () => {
   });
 
   it("logs success when the guard passes and repair is applied", async () => {
-    mockDb.update.mockReturnValue(chainable([{ id: "rec_1" }]));
+    mocks.mockDb.update.mockReturnValue(chainable([{ id: "rec_1" }]));
 
     await applyRepairWithRevisionGuard(makeRecord({ txHash: "cafebabe" }));
 
@@ -162,7 +162,7 @@ describe("reconciler/repair — applyRepairWithRevisionGuard", () => {
   });
 
   it("does not log a stale warning on a successful repair", async () => {
-    mockDb.update.mockReturnValue(chainable([{ id: "rec_1" }]));
+    mocks.mockDb.update.mockReturnValue(chainable([{ id: "rec_1" }]));
 
     await applyRepairWithRevisionGuard(makeRecord());
 
@@ -174,7 +174,7 @@ describe("reconciler/repair — applyRepairWithRevisionGuard", () => {
 
   it("boundary: stale=true is distinct from a downstream error (stale undefined)", async () => {
     // Stale path
-    mockDb.update.mockReturnValue(chainable([]));
+    mocks.mockDb.update.mockReturnValue(chainable([]));
     const staleResult = await applyRepairWithRevisionGuard(makeRecord());
     expect(staleResult.ok).toBe(false);
     if (!staleResult.ok) expect(staleResult.stale).toBe(true);
@@ -183,7 +183,7 @@ describe("reconciler/repair — applyRepairWithRevisionGuard", () => {
 
     // Downstream error path (commerce_job, DB throws)
     const errorRecord = makeRecord({ sourceType: "commerce_job", sourceId: "j1", finalityStatus: "FAILED" });
-    mockDb.update.mockReturnValueOnce({
+    mocks.mockDb.update.mockReturnValueOnce({
       set: vi.fn(() => ({
         where: vi.fn(() => ({
           returning: vi.fn(() => Promise.reject(new Error("conn reset"))),

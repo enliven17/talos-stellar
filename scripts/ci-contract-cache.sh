@@ -83,7 +83,7 @@ has_wasm_magic() {
 
 # Print top-level *.wasm paths in a directory (the same non-recursive
 # glob every consumer of these artifacts already uses, e.g.
-# contracts/target/wasm32-unknown-unknown/release/*.wasm).
+# contracts/target/wasm32v1-none/release/*.wasm).
 # Sets the global array _WASM_FILES.
 list_wasm() {
   local dir="$1"

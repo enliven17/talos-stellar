@@ -20,6 +20,13 @@ from talos_agent.tools.commerce import preview_purchase
 FIXED_NOW = __import__("datetime").datetime(2026, 5, 28, 12, 0, 0, tzinfo=__import__("datetime").timezone.utc)
 
 
+@pytest.fixture(autouse=True)
+def _pin_default_clock():
+    # Quotes are built relative to FIXED_NOW; pin the default clock the tools use.
+    with patch("talos_agent.commerce_quote._DEFAULT_CLOCK", FakeClock(FIXED_NOW)):
+        yield
+
+
 def _quote(seconds_from_now: float) -> dict:
     expires = (FIXED_NOW + timedelta(seconds=seconds_from_now)).isoformat().replace("+00:00", "Z")
     return {"price": 1.0, "payee": "GDEST...", "quote": {"expiresAt": expires, "amount": "1.0"}}
@@ -71,7 +78,9 @@ def test_accessor_reuses_verdict_at_exact_expiry():
 
 def test_accessor_reuses_verdict_inside_settlement_margin():
     # Positive remaining validity but less than min_remaining_validity_secs
-    margin = DEFAULT_X402_CLOCK_SKEW_POLICY.min_remaining_validity_secs
+    # Effective deadline is expires_at + max_clock_skew_secs - min_remaining_validity_secs.
+    policy = DEFAULT_X402_CLOCK_SKEW_POLICY
+    margin = policy.min_remaining_validity_secs - policy.max_clock_skew_secs
     diagnostics = quote_clock_policy_diagnostics(
         _quote(margin - 1),
         clock=FakeClock(FIXED_NOW),

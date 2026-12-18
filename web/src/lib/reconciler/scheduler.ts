@@ -45,6 +45,7 @@ import {
   computeTransition,
   needsRepair,
   validateTransition,
+  normalizeNetworkPassphrase,
   isTerminal,
   detectAssociationConflict,
   formatAssociationConflictError,

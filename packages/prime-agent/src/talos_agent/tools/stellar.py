@@ -52,12 +52,11 @@ async def transfer_xlm(to_account: str, amount: float | str, reason: str = "") -
     kit = _get_kit()
     await kit.initialize()
 
-    dec_amount = to_stellar_amount(amount)
-    formatted_amount = format_stellar_amount(dec_amount)
+    formatted_amount = format_stellar_amount(to_stellar_amount(amount))
 
     # Check threshold
-    threshold = float(_deps().settings.approval_threshold)
-    if float(formatted_amount) > threshold:
+    threshold = to_stellar_amount(_deps().settings.approval_threshold)
+    if to_stellar_amount(formatted_amount) > threshold:
         result = await _deps().api.create_approval(
             _deps().settings.talos_id,
             type_="transaction",
