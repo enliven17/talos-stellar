@@ -487,25 +487,114 @@ describe("TalosClient.trackJob (#1017)", () => {
       );
     });
 
-    it("rejects a failed final read instead of returning a fabricated job", async () => {
+    it("passes the tracker abort signal to the final result read", async () => {
+      const streamResponse = sseResponse(
+        sseStream('event: done\ndata: {"status":"completed"}\n\n'),
+      );
+      const finalJob = makeJob("completed", null, { answer: 42 });
+      let signalAtCall: AbortSignal | undefined;
+      let abortedAtCall: boolean | undefined;
+      const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url.includes("/progress")) return Promise.resolve(streamResponse);
+        if (url.includes("/result")) {
+          signalAtCall = init?.signal ?? undefined;
+          abortedAtCall = init?.signal?.aborted;
+          return Promise.resolve(jsonResponse(finalJob));
+        }
+        return Promise.reject(new Error(`Unexpected url: ${url}`));
+      });
+      const client = new TalosClient({
+        baseUrl: "https://api.example.com",
+        fetch: fetchMock as any,
+      });
+
+      const tracker = client.trackJob("job-1017");
+      await vi.runAllTimersAsync();
+
+      await expect(tracker.result).resolves.toEqual(finalJob);
+      expect(signalAtCall).toBeDefined();
+      // The signal must still be live while the terminal lookup is in flight.
+      expect(abortedAtCall).toBe(false);
+    });
+
+    it("falls back to streamed terminal details when the final result read fails", async () => {
       const streamResponse = sseResponse(
         sseStream('event: done\ndata: {"id":"job-1017","status":"completed","result":{"answer":42}}\n\n'),
       );
       const finalReadError = new Error("final job read failed");
+      const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url.includes("/progress")) return Promise.resolve(streamResponse);
+        if (url.includes("/result")) {
+          expect(init?.signal?.aborted).toBe(false);
+          return Promise.reject(finalReadError);
+        }
+        return Promise.reject(new Error(`Unexpected url: ${url}`));
+      });
       const client = new TalosClient({
         baseUrl: "https://api.example.com",
-        fetch: vi.fn().mockImplementation((url: string) =>
-          url.includes("/progress")
-            ? Promise.resolve(streamResponse)
-            : Promise.reject(finalReadError),
-        ),
+        fetch: fetchMock as any,
       });
-      const tracker = client.trackJob("job-1017", { staleAfterMs: 0 });
+
+      const tracker = client.trackJob("job-1017", { logger });
+      const events: TrackJobEvent[] = [];
+      const iteration = (async () => {
+        for await (const event of tracker) events.push(event);
+      })();
 
       await vi.runAllTimersAsync();
+      await iteration;
 
-      await expect(tracker.result).rejects.toThrow("final job read failed");
-      expect(tracker.state).toBe("terminal");
+      const terminalEvent = events.at(-1);
+      expect(terminalEvent?.type).toBe("result");
+      expect(terminalEvent?.status).toBe("completed");
+      expect(terminalEvent?.result).toEqual({ answer: 42 });
+
+      const finalJob = await tracker.result;
+      expect(finalJob.id).toBe("job-1017");
+      expect(finalJob.status).toBe("completed");
+      expect(finalJob.result).toEqual({ answer: 42 });
+      expect(logger.warn).toHaveBeenCalledWith(
+        "track_job:final_result_fetch_failed",
+        expect.objectContaining({ jobId: "job-1017" }),
+      );
+    });
+
+    it("surfaces an abort during the final result read instead of falling back", async () => {
+      const streamResponse = sseResponse(
+        sseStream('event: done\ndata: {"id":"job-1017","status":"completed","result":{"answer":42}}\n\n'),
+      );
+      let notifyFinalFetchStarted!: () => void;
+      const finalFetchStarted = new Promise<void>((resolve) => {
+        notifyFinalFetchStarted = resolve;
+      });
+      const fetchMock = vi.fn().mockImplementation((url: string) => {
+        if (url.includes("/progress")) return Promise.resolve(streamResponse);
+        if (url.includes("/result")) {
+          notifyFinalFetchStarted();
+          return new Promise(() => {});
+        }
+        return Promise.reject(new Error(`Unexpected url: ${url}`));
+      });
+      const client = new TalosClient({
+        baseUrl: "https://api.example.com",
+        fetch: fetchMock as any,
+      });
+      const controller = new AbortController();
+      const tracker = client.trackJob("job-1017", { signal: controller.signal });
+      const iteration = (async () => {
+        for await (const _ of tracker) {
+          // consume
+        }
+      })();
+      const rejection = expect(iteration).rejects.toThrow(JobTrackAbortedError);
+
+      await finalFetchStarted;
+      controller.abort();
+      await vi.runAllTimersAsync();
+
+      await rejection;
+      await expect(tracker.result).rejects.toThrow(JobTrackAbortedError);
     });
   });
 

@@ -993,9 +993,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     message?: string | null;
     revision?: ProgressRevision | null;
   }): Promise<void> {
-    if (this.isTerminal) return;
-    this.isTerminal = true;
-    this.cleanup();
+    if (this.isTerminal || this.isClosed) return;
 
     if (
       details.revision != null &&
@@ -1006,41 +1004,60 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
       this.highestRevision = details.revision;
     }
 
+    // One terminal-result path: use a complete streamed/polled job when the
+    // payload carries one; otherwise read the authoritative job with the
+    // tracker's live abort signal.
     let finalJob: CommerceJob;
-    if (details.job && details.job.id && details.result !== undefined) {
+    if (
+      details.job &&
+      details.job.id === this.jobId &&
+      details.job.status === "completed" &&
+      details.job.talosId !== undefined &&
+      details.job.requesterTalosId !== undefined &&
+      details.job.serviceName !== undefined &&
+      details.job.amount !== undefined &&
+      details.job.createdAt !== undefined &&
+      details.job.updatedAt !== undefined
+    ) {
       finalJob = {
-        talosId: details.job.talosId ?? "",
-        requesterTalosId: details.job.requesterTalosId ?? "",
-        serviceName: details.job.serviceName ?? "",
-        amount: details.job.amount ?? "0",
-        createdAt: details.job.createdAt ?? new Date().toISOString(),
-        updatedAt: details.job.updatedAt ?? new Date().toISOString(),
         ...details.job,
         id: this.jobId,
         status: details.status,
-        result: details.result ?? details.job.result,
+        result: details.result !== undefined ? details.result : details.job.result,
       };
     } else {
       try {
-        finalJob = await this.client.getJobResult(this.jobId);
-      } catch {
-        finalJob = {
-          ...details.job,
-          id: this.jobId,
-          status: details.status,
-          result: details.result !== undefined ? details.result : details.job.result,
-        };
-      } else {
         finalJob = await this.client.getJobResult(this.jobId, {
           signal: this.abortController.signal,
         });
+      } catch (error) {
+        if (this.abortController.signal.aborted || this.isClosed) {
+          // A caller abort or close already surfaced the terminal error.
+          this.handleTrackingError(error);
+          return;
+        }
+        this.logger?.warn("track_job:final_result_fetch_failed", {
+          jobId: this.jobId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        // The stream/poll payload carried terminal details; keep tracking
+        // usable when the authoritative final read fails transiently.
+        finalJob = {
+          talosId: details.job?.talosId ?? "",
+          requesterTalosId: details.job?.requesterTalosId ?? "",
+          serviceName: details.job?.serviceName ?? "",
+          amount: details.job?.amount ?? "0",
+          createdAt: details.job?.createdAt ?? new Date().toISOString(),
+          updatedAt: details.job?.updatedAt ?? new Date().toISOString(),
+          ...(details.job ?? {}),
+          id: this.jobId,
+          status: details.status,
+          result: details.result !== undefined ? details.result : details.job?.result,
+        } as CommerceJob;
       }
-    } catch (error) {
-      this.handleTrackingError(error);
-      return;
     }
 
-    if (this.isTerminal || this.isClosed) return;
+    if (this.isClosed) return;
     this.isTerminal = true;
     this.setState("terminal", { source: details.source, status: details.status });
 
@@ -1057,7 +1074,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
       stage: details.stage ?? "completed",
       message: details.message ?? null,
       revision: this.highestRevision?.value ?? null,
-      result: finalJob.result ?? details.result,
+      result: finalJob.result !== undefined ? finalJob.result : details.result,
       source: details.source,
       receivedAt: new Date(),
       raw: finalJob,
@@ -1066,6 +1083,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     this.enqueue({ kind: "value", value: resultEvent });
     this.enqueue({ kind: "return", value: finalJob });
     this.resolveResult(finalJob);
+    this.cleanup();
   }
 
   private async failJob(status: string, job?: any): Promise<void> {
