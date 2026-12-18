@@ -454,13 +454,15 @@ class PlanEmitter:
         ineligible = [p for p in providers if not p.is_eligible()]
 
         # Rank eligible providers: exact/partial service-name match first,
-        # then by ascending price (cheapest first within same relevance tier).
+        # then by ascending price (cheapest first within same relevance tier),
+        # then deterministically by talos_id and service_name so discovery
+        # order never affects ranking or plan_digest.
         target_lower = target_service.strip().lower()
 
-        def _rank_key(p: ProviderNormalized) -> tuple[int, float]:
+        def _rank_key(p: ProviderNormalized) -> tuple[int, float, str, str, str]:
             name_lower = p.service_name.lower()
             relevance = 0 if (target_lower and target_lower in name_lower) else 1
-            return (relevance, p.price_usdc)
+            return (relevance, p.price_usdc, p.talos_id, name_lower, p.service_name)
 
         ranked_eligible = sorted(eligible, key=_rank_key)
 
