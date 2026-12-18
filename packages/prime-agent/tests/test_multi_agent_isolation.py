@@ -29,6 +29,7 @@ from unittest.mock import patch
 import pytest
 
 from talos_agent import scheduler
+import talos_agent.scheduler.runner  # noqa: F401  (makes scheduler.runner available)
 from talos_agent.config import Settings
 from talos_agent.db import LocalDB
 from talos_agent.tools import (
@@ -288,8 +289,9 @@ async def test_loans_and_spending_are_recorded_in_the_calling_agents_database(ag
     # database only; B's two loans are recorded in B's only.
     assert sorted(loan["purpose"] for loan in loan_rows(a)) == ["a-loan"]
     assert sorted(loan["purpose"] for loan in loan_rows(b)) == ["b-loan", "b-loan-2"]
-    assert a.db.get_spending_today() == pytest.approx(5.0)
-    assert b.db.get_spending_today() == pytest.approx(75.0)
+    # Borrowing is not spending (#1039), so neither agent's spending moves.
+    assert a.db.get_spending_today() == pytest.approx(0.0)
+    assert b.db.get_spending_today() == pytest.approx(0.0)
 
 
 async def test_reading_back_returns_only_the_calling_agents_rows(agents):
@@ -342,7 +344,7 @@ async def test_many_interleaved_calls_never_cross_agents(agents):
         assert {t for _, t, _ in agent.api.calls} == {agent.talos_id}
         purposes = [loan["purpose"] for loan in loan_rows(agent)]
         assert sorted(purposes) == sorted(f"{agent.name}-{i}" for i in range(n))
-        assert agent.db.get_spending_today() == pytest.approx(float(n))
+        assert agent.db.get_spending_today() == pytest.approx(0.0)  # borrowing is not spending (#1039)
 
 
 # ── Registry state: policy middleware and permission enforcer ───────
@@ -729,12 +731,12 @@ def test_module_deps_view_reads_and_writes_the_module_globals():
 
 
 def test_the_scheduler_binds_the_agents_context_right_after_building_its_tools():
-    target = getattr(scheduler, "runner", scheduler)
-    source = inspect.getsource(target.run)
+    # #1073 split the run loop into scheduler/runner.py helpers; inspect that.
+    source = inspect.getsource(scheduler.runner.run)
 
-    build = source.index("_build_browser_manager(")
+    build = source.index("await _build_browser_manager(")
     bind = source.index("tool_context_module.bind(tool_context)")
-    first_task = source.index("_build_task_list(")
+    first_task = source.index("async_tasks = _build_task_list(")
 
     assert "tool_context = tools.context" in source
     # Bound after the tools exist and before any task the agent starts, so every
@@ -743,19 +745,17 @@ def test_the_scheduler_binds_the_agents_context_right_after_building_its_tools()
 
 
 def test_every_rebuild_in_the_scheduler_reuses_the_agents_context():
-    target = getattr(scheduler, "runner", scheduler)
-    source = inspect.getsource(target)
+    source = inspect.getsource(scheduler.runner)
 
     calls = [m.start() for m in re.finditer(r"build_all_tools\(", source)]
     assert len(calls) == 3  # the first build, and the two browser-recovery rebuilds
-    for start in calls[1:]:
-        call = source[start : source.index(")", start + 200) + 1]
+    for start in calls:
+        call = source[start : source.index(")", start + 100) + 1]
         assert "context=tool_context" in call, call
 
 
 def test_the_scheduler_no_longer_reads_a_tool_modules_adapter_registry_global():
-    target = getattr(scheduler, "runner", scheduler)
-    source = inspect.getsource(target)
+    source = inspect.getsource(scheduler.runner)
 
     assert "from talos_agent.tools.publishing import _adapter_registry" not in source
     assert "_publishing_tools" not in source

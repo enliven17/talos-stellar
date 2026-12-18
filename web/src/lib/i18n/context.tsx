@@ -76,7 +76,7 @@ export function I18nProvider({
   children,
 }: {
   initialLocale?: SupportedLocale;
-  children: ReactNode;
+  children?: ReactNode;
 }) {
   const router = useOptionalRouter();
   const [locale, setLocaleState] = useState<SupportedLocale>(() => {

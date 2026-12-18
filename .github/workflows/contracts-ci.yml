@@ -33,10 +33,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32v1-none
 
       # ── Contract artifact cache (#635) ─────────────────────────────────
-      # What is cached: contracts/target/wasm32-unknown-unknown/release —
+      # What is cached: contracts/target/wasm32v1-none/release —
       # precisely the wasm build output that every consumer already globs
       # as *.wasm. No .env, config files, or working trees are cached, and
       # no secrets are ever cached or logged.
@@ -78,7 +78,7 @@ jobs:
         uses: actions/cache/restore@v4
         continue-on-error: true
         with:
-          path: contracts/target/wasm32-unknown-unknown/release
+          path: contracts/target/wasm32v1-none/release
           key: ${{ runner.os }}-contracts-wasm-${{ steps.cache-key.outputs.toolchain }}-${{ steps.cache-key.outputs.hash }}
           restore-keys: |
             ${{ runner.os }}-contracts-wasm-${{ steps.cache-key.outputs.toolchain }}-
@@ -88,23 +88,23 @@ jobs:
         run: echo "::warning::Contract artifact cache restore failed (flaky step or backend error) — continuing with a full rebuild. The cache is an optimization only; artifacts are always built and verified in this job."
 
       - name: Validate restored contract artifacts
-        run: bash ../scripts/ci-contract-cache.sh validate target/wasm32-unknown-unknown/release
+        run: bash ../scripts/ci-contract-cache.sh validate target/wasm32v1-none/release
 
       - name: Run contract tests
         run: cargo test
 
       - name: Build Soroban WASM contracts
-        run: cargo build --target wasm32-unknown-unknown --release
+        run: cargo build --target wasm32v1-none --release
 
       - name: Verify contract artifacts
-        run: bash ../scripts/ci-contract-cache.sh verify target/wasm32-unknown-unknown/release
+        run: bash ../scripts/ci-contract-cache.sh verify target/wasm32v1-none/release
 
       - name: Save contract artifact cache
         uses: actions/cache/save@v4
         continue-on-error: true
         if: steps.cache-restore.outcome == 'success' && steps.cache-restore.outputs.cache-hit != 'true'
         with:
-          path: contracts/target/wasm32-unknown-unknown/release
+          path: contracts/target/wasm32v1-none/release
           key: ${{ steps.cache-restore.outputs.cache-primary-key }}
 
   coverage:

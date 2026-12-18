@@ -241,10 +241,10 @@ describe("Infinity and NaN strings → 400", () => {
 describe("exact USDC units (7 decimal places) and field-level errors", () => {
   it("converts valid USDC decimals to exact stroop units", () => {
     expect(USDC_DECIMALS).toBe(7);
-    expect(parseUsdcUnits("0")).toBe(0n);
-    expect(parseUsdcUnits("1")).toBe(10_000_000n);
-    expect(parseUsdcUnits("1.0000001")).toBe(10_000_001n);
-    expect(parseUsdcUnits("9007199254740993")).toBe(90071992547409930000000n);
+    expect(parseUsdcUnits("0")).toBe(BigInt("0"));
+    expect(parseUsdcUnits("1")).toBe(BigInt("10000000"));
+    expect(parseUsdcUnits("1.0000001")).toBe(BigInt("10000001"));
+    expect(parseUsdcUnits("9007199254740993")).toBe(BigInt("90071992547409930000000"));
     expect(parseUsdcUnits("1.00000001")).toBeNull();
     expect(parseUsdcUnits("1e5")).toBeNull();
     expect(parseUsdcUnits("-1")).toBeNull();
