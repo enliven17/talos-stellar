@@ -44,7 +44,7 @@ def _simulator() -> PolicySimulator:
 
 def test_simulation_preserves_redacted_trace_for_recording():
     result = _simulator().simulate(
-        "pay",
+        "purchase_service",
         {"amount": 25, "currency": "USD", "api_key": "secret"},
     )
 
@@ -57,8 +57,8 @@ def test_simulation_preserves_redacted_trace_for_recording():
 def test_coverage_reports_both_branches_from_serialized_redacted_cycles():
     sim = _simulator()
     records = sim.simulate_batch([
-        {"action": "pay", "params": {"amount": 5, "currency": "EUR"}},
-        {"action": "pay", "params": {"amount": 25, "currency": "EUR"}},
+        {"action": "purchase_service", "params": {"amount": 5, "currency": "EUR"}},
+        {"action": "purchase_service", "params": {"amount": 25, "currency": "EUR"}},
     ])
 
     report = sim.coverage_report(records)
@@ -87,21 +87,21 @@ def test_short_circuit_keeps_later_rule_unobserved():
                 PolicyRule(
                     rule_id="block-all",
                     description="Block this action",
-                    conditions=(MatchCondition("action", "eq", "blocked"),),
+                    conditions=(MatchCondition("action", "eq", "transfer_xlm"),),
                     decision=PolicyDecision.DENY,
                     severity=Severity.BLOCKER,
                 ),
                 PolicyRule(
                     rule_id="after-block",
                     description="A rule that was not reached",
-                    conditions=(MatchCondition("action", "eq", "blocked"),),
+                    conditions=(MatchCondition("action", "eq", "transfer_xlm"),),
                 ),
             ),
         ),
     ])
     sim = PolicySimulator(engine)
 
-    report = sim.report_coverage(sim.simulate_batch([{"action": "blocked"}]))
+    report = sim.report_coverage(sim.simulate_batch([{"action": "transfer_xlm"}]))
 
     assert report.observed_rules == ("payments/block-all",)
     assert report.unobserved_rules == ("payments/after-block",)

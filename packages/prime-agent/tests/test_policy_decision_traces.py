@@ -193,7 +193,8 @@ class TestDecisionTraceBoundary:
         result = engine.evaluate(ActionSpec("", {}))
         assert result.trace is not None
         assert result.trace.action == ""
-        assert result.decision == PolicyDecision.APPROVE
+        assert result.decision == PolicyDecision.DENY
+        assert "Unknown policy action category" in result.evidence[0]
 
     def test_empty_policies_trace(self):
         engine = PolicyEngine()
@@ -308,7 +309,7 @@ class TestDecisionTracePrivacy:
         output = tmp_path / "decision.json"
 
         PolicySimulator(engine).export_decision(
-            "submit_record",
+            "register_service",
             str(output),
             params={
                 "amount": 4,
@@ -346,7 +347,7 @@ class TestDecisionTracePrivacy:
         engine.load([])
         output = tmp_path / "decision.json"
 
-        PolicySimulator(engine).export_decision("lookup", str(output))
+        PolicySimulator(engine).export_decision("discover_services", str(output))
 
         exported = json.loads(output.read_text())
         assert exported["decision"] == "approve"
