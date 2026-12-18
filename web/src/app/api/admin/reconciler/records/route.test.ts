@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import { NextRequest } from "next/server";
 
 const mockGetStats = vi.fn();
 const mockRunOneTick = vi.fn();
@@ -97,7 +98,7 @@ async function loadRoute() {
 }
 
 function request(url: string, headers: Record<string, string> = {}) {
-  return new Request(url, { method: "GET", headers });
+  return new NextRequest(url, { method: "GET", headers });
 }
 
 describe("GET /api/admin/reconciler/records", () => {

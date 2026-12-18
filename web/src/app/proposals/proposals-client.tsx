@@ -4,6 +4,14 @@ import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useWallet } from "@/components/wallet-gate";
+import {
+  PROPOSAL_STATUSES,
+  PROPOSAL_TYPES,
+  buildProposalsApiUrl,
+  buildProposalsPageUrl,
+  parseProposalFilters,
+  type ProposalFilters,
+} from "@/lib/proposals-filters";
 import { useTranslation, type TranslateFn } from "@/lib/i18n";
 
 interface Proposal {
@@ -49,6 +57,18 @@ const SELECT_CLASS =
 
 export function ProposalsClient() {
   const { isConnected, address, connect } = useWallet();
+  const router = useRouter();
+  const searchParams = useSearchParams();
+
+  // The URL is the single source of truth for filters, so they survive reload
+  // and can be shared as links.
+  // Keyed on the query string (not the searchParams object) so effects only
+  // re-run when a filter value actually changes.
+  const query = searchParams.toString();
+  const filters = useMemo(
+    () => parseProposalFilters(new URLSearchParams(query)),
+    [query],
+  );
   const { t } = useTranslation();
 
   const [proposals, setProposals] = useState<Proposal[]>([]);
@@ -164,28 +184,56 @@ export function ProposalsClient() {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex gap-6 text-sm">
           <span className="text-muted">
-            <span className="text-accent font-bold">{proposals.length}</span>{" "}
-            {t("proposals.stats.total", { count: proposals.length }).replace(`${proposals.length} `, "")}
+            <span className="text-accent font-bold">{proposals.length}</span> loaded
           </span>
           <span className="text-muted">
             <span className="text-yellow-400 font-bold">{pending}</span>{" "}
             {t("proposals.stats.pending", { count: pending }).replace(`${pending} `, "")}
           </span>
         </div>
-        <div className="flex gap-1">
-          {FILTERS.map((f) => (
-            <button
-              key={f}
-              onClick={() => setFilter(f)}
-              className={`px-3 py-1 text-xs border transition-colors ${
-                filter === f
-                  ? "border-accent text-accent"
-                  : "border-border text-muted hover:border-accent/50 hover:text-foreground"
-              }`}
-            >
-              {t(`proposals.filters.${f}`)}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex gap-1">
+            {FILTERS.map((f) => (
+              <button
+                key={f}
+                onClick={() => updateFilters({ status: f })}
+                aria-pressed={filters.status === f}
+                className={`px-3 py-1 text-xs border transition-colors ${
+                  filters.status === f
+                    ? "border-accent text-accent"
+                    : "border-border text-muted hover:border-accent/50 hover:text-foreground"
+                }`}
+              >
+                {t(`proposals.filters.${f}`)}
+              </button>
+            ))}
+          </div>
+          <select
+            aria-label="Filter by Talos"
+            value={filters.talosId}
+            onChange={(e) => updateFilters({ talosId: e.target.value })}
+            className={SELECT_CLASS}
+          >
+            <option value="all">All Talos</option>
+            {talosSelectOptions.map((talos) => (
+              <option key={talos.id} value={talos.id}>
+                {talos.name}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Filter by type"
+            value={filters.type}
+            onChange={(e) => updateFilters({ type: e.target.value as ProposalFilters["type"] })}
+            className={SELECT_CLASS}
+          >
+            <option value="all">All types</option>
+            {PROPOSAL_TYPES.map((type) => (
+              <option key={type} value={type}>
+                {type}
+              </option>
+            ))}
+          </select>
         </div>
       </div>
 
@@ -207,7 +255,16 @@ export function ProposalsClient() {
         <div className="py-16 text-center text-muted text-sm">{t("proposals.loading")}</div>
       )}
 
-      {!loading && proposals.length === 0 && (
+      {error && (
+        <div role="alert" className="py-4 text-center text-red-400 text-sm">{error}</div>
+      )}
+
+      {/* Live region for vote result announcements */}
+      <div aria-live="polite" className="sr-only">
+        {voteStatus}
+      </div>
+
+      {!loading && !error && proposals.length === 0 && (
         <div className="py-16 text-center text-muted text-sm">{t("proposals.empty")}</div>
       )}
 

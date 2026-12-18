@@ -32,6 +32,7 @@ export type TalosErrorCode =
   | "server_error"
   | "transport_error"
   | "timeout_error"
+  | "deadline_exceeded"
   | "capability_error"
   | "api_error";
 
@@ -539,18 +540,52 @@ export class TalosTransportError extends TalosAPIError {
 
 /** Status `0` — timeout or abort. */
 export class TalosTimeoutError extends TalosAPIError {
+  constructor(status: 0, body: string, path: string, options?: TalosAPIErrorOptions);
+  /** @internal Subclasses that carry the response which used up the deadline keep its status and code. */
+  constructor(status: number, body: string, path: string, options: TalosAPIErrorOptions, keepResponse: true);
   constructor(
-    status: 0,
+    status: number,
     body: string,
     path: string,
     options: TalosAPIErrorOptions = {},
+    keepResponse = false,
   ) {
-    super(status, body, path, {
-      ...options,
-      code: "timeout_error",
-      isRetryable: true,
-    });
+    super(
+      status,
+      body,
+      path,
+      keepResponse ? options : { ...options, code: "timeout_error", isRetryable: true },
+    );
     this.name = "TalosTimeoutError";
+  }
+}
+
+/** A retry cannot start before the caller's request deadline. */
+// Extends TalosTimeoutError so callers handling the total request deadline (#1582) also catch it.
+export class TalosDeadlineExceededError extends TalosTimeoutError {
+  public readonly retryDelayMs: number;
+  public readonly remainingMs: number;
+  public readonly lastError: TalosAPIError;
+
+  constructor(
+    lastError: TalosAPIError,
+    retryDelayMs: number,
+    remainingMs: number,
+  ) {
+    super(lastError.status, lastError.body, lastError.path, {
+      code: "deadline_exceeded",
+      isRetryable: false,
+      retryAfterMs: lastError.retryAfterMs,
+      headers: lastError.headers,
+      requestId: lastError.requestId,
+      data: lastError.data,
+      cause: lastError,
+      message: `Retry delay of ${retryDelayMs}ms exceeds the remaining request deadline of ${remainingMs}ms`,
+    }, true);
+    this.name = "TalosDeadlineExceededError";
+    this.retryDelayMs = retryDelayMs;
+    this.remainingMs = remainingMs;
+    this.lastError = lastError;
   }
 }
 

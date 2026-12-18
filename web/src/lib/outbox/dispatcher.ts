@@ -1,8 +1,9 @@
 import * as store from "./store";
 import { getRegisteredConsumers } from "./registry";
-import { outboxConfig } from "./config";
+import { validatePayload } from "./payload-schema";
+import { DEFAULT_OUTBOX_PAYLOAD_VERSION, DEFAULT_SUPPORTED_PAYLOAD_VERSIONS, outboxConfig } from "./config";
 import { boundRetryDelayMs } from "./retry";
-import type { DispatchSummary } from "./types";
+import type { DispatchSummary, OutboxEvent } from "./types";
 
 const MAX_TRACKED_RETRY_COOLDOWNS = 10_000;
 
@@ -44,12 +45,56 @@ export function __resetMonotonicRetryStateForTests(): void {
   retryNotBeforeMonotonicMs.clear();
 }
 
+export class UnsupportedPayloadVersionError extends Error {
+  readonly version: unknown;
+  readonly supportedVersions: number[];
+
+  constructor(version: unknown, supportedVersions: number[] = DEFAULT_SUPPORTED_PAYLOAD_VERSIONS) {
+    const supportedList = Array.isArray(supportedVersions) ? supportedVersions : DEFAULT_SUPPORTED_PAYLOAD_VERSIONS;
+    super(
+      `Unsupported outbox event payload version: ${String(version)}. Supported versions: [${supportedList.join(", ")}]`,
+    );
+    this.name = "UnsupportedPayloadVersionError";
+    this.version = version;
+    this.supportedVersions = supportedList;
+  }
+}
+
+/**
+ * Extracts and validates the payload version from an outbox event.
+ * If the payload is unversioned (no version field), it defaults to DEFAULT_OUTBOX_PAYLOAD_VERSION (1).
+ * If the version is not among the supported versions, throws UnsupportedPayloadVersionError.
+ */
+export function extractAndValidatePayloadVersion(
+  event: OutboxEvent,
+  supportedVersions: number[] = outboxConfig.supportedPayloadVersions ?? DEFAULT_SUPPORTED_PAYLOAD_VERSIONS,
+): number {
+  const allowed = Array.isArray(supportedVersions) && supportedVersions.length > 0
+    ? supportedVersions
+    : DEFAULT_SUPPORTED_PAYLOAD_VERSIONS;
+
+  const payload = event.payload;
+  let version: unknown = DEFAULT_OUTBOX_PAYLOAD_VERSION;
+
+  if (payload && typeof payload === "object" && !Array.isArray(payload) && "version" in payload) {
+    version = (payload as Record<string, unknown>).version;
+  }
+
+  if (typeof version !== "number" || !Number.isInteger(version) || !allowed.includes(version)) {
+    throw new UnsupportedPayloadVersionError(version, allowed);
+  }
+
+  return version;
+}
+
 export interface DispatchOnceOptions {
   batchSize?: number;
   workerId?: string;
   leaseDurationMs?: number;
   /** Optional monotonic clock source in milliseconds (defaults to `performance.now()`). */
   monotonicNowMs?: () => number;
+  /** Payload versions this dispatcher may deliver (defaults to outboxConfig.supportedPayloadVersions). */
+  supportedPayloadVersions?: number[];
 }
 
 /**
@@ -68,9 +113,22 @@ export interface DispatchOnceOptions {
  *   `nextRetryAt` while retries remain, or marked `dead_letter` once no
  *   pending consumers remain and at least one consumer dead-lettered.
  * - An event type with zero registered consumers dead-letters immediately.
+ *
+ * If a payload schema is declared for the event type (registerPayloadSchema)
+ * and the payload violates it, the event is quarantined before any consumer
+ * runs: a structurally invalid payload can never succeed, so it is not
+ * retried and is excluded from leasing from then on.
  */
 export async function dispatchOnce(opts: DispatchOnceOptions = {}): Promise<DispatchSummary> {
-  const summary: DispatchSummary = { leased: 0, dispatched: 0, retried: 0, deadLettered: 0, reaped: 0, pruned: 0 };
+  const summary: DispatchSummary = {
+    leased: 0,
+    dispatched: 0,
+    retried: 0,
+    deadLettered: 0,
+    quarantined: 0,
+    reaped: 0,
+    pruned: 0,
+  };
   const monotonicNow = opts.monotonicNowMs ?? defaultMonotonicNowMs;
 
   const reaped = await store.reapExpiredLeases();
@@ -85,6 +143,40 @@ export async function dispatchOnce(opts: DispatchOnceOptions = {}): Promise<Disp
   await Promise.all(
     batch.map(async (event) => {
       const leaseId = event.leaseId!; // guaranteed by leaseBatch()
+
+      try {
+        extractAndValidatePayloadVersion(event, supportedVersions);
+      } catch (err) {
+        await store.fail(event.id, leaseId, err, { fatal: true });
+        retryNotBeforeMonotonicMs.delete(event.id);
+        summary.deadLettered += 1;
+        return;
+      }
+
+      const validation = validatePayload(event.eventType, event.payload);
+      if (!validation.ok) {
+        const quarantined = await store.quarantine(event.id, leaseId, validation.summary);
+        retryNotBeforeMonotonicMs.delete(event.id);
+        if (quarantined) summary.quarantined += 1;
+        return;
+      }
+
+      const nowMonotonic = monotonicNow();
+      const notBefore = retryNotBeforeMonotonicMs.get(event.id);
+      if (notBefore !== undefined) {
+        if (nowMonotonic < notBefore) {
+          const remainingMs = boundRetryDelayMs(notBefore - nowMonotonic);
+          if (typeof store.deferRetry === "function") {
+            const deferred = await store.deferRetry(event.id, leaseId, remainingMs);
+            if (deferred) summary.retried += 1;
+          } else {
+            summary.retried += 1;
+          }
+          return;
+        }
+        retryNotBeforeMonotonicMs.delete(event.id);
+      }
+
       const consumers = getRegisteredConsumers(event.eventType);
 
       if (consumers.length === 0) {
@@ -99,13 +191,20 @@ export async function dispatchOnce(opts: DispatchOnceOptions = {}): Promise<Disp
 
       const now = Date.now();
       let earliestRetryAt: Date | null = null;
+      let earliestRetryDelayMs = 0;
       let hasDeadLetter = false;
       let lastError: unknown = null;
       let leaseLost = false;
 
-      const trackRetryAt = (candidate: Date) => {
+      // Relative delay comes from the delivery row's own timestamps (as with the
+      // event-level runAt - updatedAt) so a wall-clock jump can't shorten it.
+      const trackRetryAt = (delivery: { nextRetryAt: Date; updatedAt?: Date }) => {
+        const candidate = delivery.nextRetryAt;
         if (earliestRetryAt === null || candidate.getTime() < earliestRetryAt.getTime()) {
           earliestRetryAt = candidate;
+          const runAtMs = candidate.getTime();
+          const updatedAtMs = delivery.updatedAt instanceof Date ? delivery.updatedAt.getTime() : NaN;
+          earliestRetryDelayMs = Number.isFinite(updatedAtMs) ? runAtMs - updatedAtMs : runAtMs - Date.now();
         }
       };
 
@@ -123,7 +222,7 @@ export async function dispatchOnce(opts: DispatchOnceOptions = {}): Promise<Disp
         }
 
         if (existing?.status === "pending" && existing.nextRetryAt.getTime() > now) {
-          trackRetryAt(existing.nextRetryAt);
+          trackRetryAt(existing);
           if (lastError === null && existing.lastError) lastError = existing.lastError;
           continue;
         }
@@ -145,27 +244,41 @@ export async function dispatchOnce(opts: DispatchOnceOptions = {}): Promise<Disp
           if (failedDelivery.status === "dead_letter") {
             hasDeadLetter = true;
           } else {
-            trackRetryAt(failedDelivery.nextRetryAt);
+            trackRetryAt(failedDelivery);
           }
         }
       }
 
       if (leaseLost) return;
 
-      if (earliestRetryAt !== null) {
+      // Assigned inside trackRetryAt, so TS narrows the binding to null here.
+      const retryAt = earliestRetryAt as Date | null;
+      if (retryAt !== null) {
         const rescheduled = await store.rescheduleForRetry(
           event.id,
           leaseId,
-          earliestRetryAt,
+          retryAt,
           lastError ?? "consumer delivery failed",
         );
-        if (rescheduled) summary.retried += 1;
+        if (rescheduled) {
+          recordRetryCooldown(event.id, monotonicNow(), earliestRetryDelayMs);
+          summary.retried += 1;
+        }
       } else if (hasDeadLetter) {
         const deadLettered = await store.deadLetter(event.id, leaseId, lastError ?? "consumer retries exhausted");
-        if (deadLettered) summary.deadLettered += 1;
+        if (deadLettered) {
+          retryNotBeforeMonotonicMs.delete(event.id);
+          summary.deadLettered += 1;
+        }
       } else {
-        const acked = await store.ack(event.id, leaseId);
-        if (acked) summary.dispatched += 1;
+        const acked =
+          validation.schemaVersion === null
+            ? await store.ack(event.id, leaseId)
+            : await store.ack(event.id, leaseId, validation.schemaVersion);
+        if (acked) {
+          retryNotBeforeMonotonicMs.delete(event.id);
+          summary.dispatched += 1;
+        }
       }
     }),
   );

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from talos_agent.adapters.base import BaseSocialAdapter, ChannelCapabilities, PublishResult
+from talos_agent.adapters.base import BaseSocialAdapter, ChannelCapabilities
 from talos_agent.adapters.diagnostics import reconcile_pending_intents
 from talos_agent.adapters.publication_intent import (
     PublicationIntent,
@@ -46,6 +46,18 @@ class _FakeAdapter(BaseSocialAdapter):
 
     async def reply(self, target_url: str, content: str, **kwargs):
         return await self.post(content, **kwargs)
+
+    async def get_mentions(self, **kwargs):
+        return []
+
+    async def search(self, query: str, **kwargs):
+        return []
+
+    async def get_post_performance(self, content_snippet: str, **kwargs):
+        return {}
+
+    async def get_profile_stats(self, **kwargs):
+        return {}
 
 
 def _store(tmp_path: Path) -> PublicationIntentStore:

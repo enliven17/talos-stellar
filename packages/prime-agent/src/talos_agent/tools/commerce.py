@@ -20,11 +20,11 @@ from talos_agent.commerce_quote import (
     DEFAULT_X402_CLOCK_SKEW_POLICY,
     INVALID_QUOTE_RECEIPT,
     enforce_commerce_quote_expiry,
+    parse_iso8601_timestamp,
+    quote_clock_policy_diagnostics,
     canonical_request_digest,
     create_quote_acceptance_receipt,
     normalize_stellar_network,
-    parse_iso8601_timestamp,
-    quote_clock_policy_diagnostics,
     quote_expiry_iso,
     verify_quote_acceptance_receipt,
 )
@@ -133,7 +133,9 @@ PAYMENT_OUTCOME_UNKNOWN = "payment_outcome_unknown"
 PURCHASE_TIMEOUT = "PURCHASE_TIMEOUT"
 
 
-def _canonical_purchase_payload(payload_dict: dict, talos_id: str, service_type: str) -> str:
+def _canonical_purchase_payload(
+    payload_dict: dict, talos_id: str, service_type: str
+) -> str:
     """Stable digest for unknown-record lookup, independent of key ordering."""
     return json.dumps(
         {"talos_id": talos_id, "service_type": service_type, "payload": payload_dict},
@@ -150,7 +152,10 @@ def _canonical_purchase_payload(payload_dict: dict, talos_id: str, service_type:
     "receipt as acceptance_receipt to reject reuse with different purchase details.",
 )
 async def purchase_service(
-    talos_id: str, service_type: str = "", payload: str = "{}"
+    talos_id: str,
+    service_type: str = "",
+    payload: str = "{}",
+    acceptance_receipt: dict | None = None,
 ) -> dict:
     try:
         payload_dict = json.loads(payload)
@@ -178,7 +183,7 @@ async def purchase_service(
     if response.status_code != 402:
         return {
             "error": f"Expected 402, got {response.status_code}",
-            "body": response.text[:200],
+            "body": bounded_error_body(response.content, 200),
         }
 
     # Parse 402 response
@@ -229,6 +234,7 @@ async def purchase_service(
             "requires_approval": True,
             "seller": payee,
         }
+    price_str = str(price)
     # Prefer quote.amount when present (canonical A2A decimal) for display/budget.
     if isinstance(quote_obj, dict) and quote_obj.get("amount") is not None:
         try:
@@ -242,9 +248,6 @@ async def purchase_service(
 
     try:
         amount_units = price_to_usdc_units(price_str)
-    # Convert price to USDC smallest units before reserving or signing.
-    try:
-        amount_units = price_to_usdc_units(str(price))
     except ValueError:
         return {
             "error": f"Commerce quote price is malformed: {price}",
@@ -311,9 +314,9 @@ async def purchase_service(
         if receipt_error is not None:
             return receipt_error
 
-    # Check if purchase would exceed GTM budget
-    if spent_month + float(price) > gtm_budget:
-    reserved, gtm_budget_units, aggregate_units = await _reserve_budget_units(amount_units)
+    reserved, gtm_budget_units, aggregate_units = await _reserve_budget_units(
+        amount_units
+    )
     if not reserved:
         return {
             "error": f"Purchase of ${price} would exceed GTM budget",
@@ -363,14 +366,6 @@ async def purchase_service(
 
     # Step 2: Sign payment (EIP-3009)
     signer = _get_signer()
-    await signer.initialize()
-
-    sign_result = await signer.sign_payment(
-        payee=payee,
-        amount=amount_units,
-        asset_code="USDC",
-        asset_issuer=USDC_TESTNET_ISSUER,
-    )
     try:
         await signer.initialize()
         sign_result = await signer.sign_payment(
@@ -404,6 +399,7 @@ async def purchase_service(
         )
     except Exception as exc:
         import httpx
+
         if isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
             # Persist a recoverable unknown record; the same canonical digest
             # blocks a second payment on the next call for this payload.
@@ -435,6 +431,8 @@ async def purchase_service(
                     "reconcile before retrying."
                 ),
             }
+        # A definite failure did not pay: give the reserved budget back.
+        await _release_budget_units(amount_units)
         raise
 
     if not submit_result:
@@ -443,6 +441,7 @@ async def purchase_service(
 
     # Server returns error JSON if payment verification failed
     if "error" in submit_result:
+        await _release_budget_units(amount_units)
         return {
             "error": submit_result["error"],
             "details": submit_result.get("details", ""),
@@ -566,7 +565,9 @@ async def _fetch_quote_candidate(
         return row
 
     if response is None or getattr(response, "status_code", None) != 402:
-        status = getattr(response, "status_code", None) if response is not None else None
+        status = (
+            getattr(response, "status_code", None) if response is not None else None
+        )
         row["reason"] = "No 402 quote returned for this service"
         row["code"] = "NO_QUOTE"
         row["status_code"] = status
@@ -732,7 +733,11 @@ async def compare_service_quotes(candidates: str = "[]") -> dict:
     )
     ineligible = sorted(
         (r for r in rows if not r["eligible"]),
-        key=lambda r: (r.get("price_usdc") is None, r.get("price_usdc") or 0, r["talos_id"]),
+        key=lambda r: (
+            r.get("price_usdc") is None,
+            r.get("price_usdc") or 0,
+            r["talos_id"],
+        ),
     )
     for rank, row in enumerate(eligible, start=1):
         row["rank"] = rank
@@ -759,7 +764,9 @@ async def compare_service_quotes(candidates: str = "[]") -> dict:
     "quote clock-policy diagnostics (safety margin, remaining validity, verdict) "
     "alongside the same budget / approval shapes as purchase_service.",
 )
-async def preview_purchase(talos_id: str, service_type: str = "", payload: str = "{}") -> dict:
+async def preview_purchase(
+    talos_id: str, service_type: str = "", payload: str = "{}"
+) -> dict:
     """Non-signing preview of the purchase path (#1440).
 
     Runs the same pre-signing steps as :func:`purchase_service` — budget,
@@ -782,9 +789,14 @@ async def preview_purchase(talos_id: str, service_type: str = "", payload: str =
             "spent": spent_month,
         }
 
-    response = await _deps().api.get_service(talos_id, service_type=service_type or None)
+    response = await _deps().api.get_service(
+        talos_id, service_type=service_type or None
+    )
     if response.status_code != 402:
-        return {"error": f"Expected 402, got {response.status_code}", "body": response.text[:200]}
+        return {
+            "error": f"Expected 402, got {response.status_code}",
+            "body": response.text[:200],
+        }
 
     payment_details = response.json()
     if not isinstance(payment_details, dict):
@@ -948,7 +960,12 @@ async def reconcile_purchases(limit: int = 25) -> dict:
         classification: sum(
             record["classification"] == classification for record in reconciled
         )
-        for classification in ("consistent", "incomplete", "contradictory", "unavailable")
+        for classification in (
+            "consistent",
+            "incomplete",
+            "contradictory",
+            "unavailable",
+        )
     }
     return {
         "purchases": reconciled,
@@ -1456,6 +1473,7 @@ async def evaluate_marketplace_bid(
         },
     }
 
+
 _budget_reserved_units = 0
 _budget_reservation_lock: asyncio.Lock | None = None
 
@@ -1472,7 +1490,9 @@ async def _reserve_budget_units(amount_units: int) -> tuple[bool, int, int]:
         deps = _deps()
         talos_config = deps.db.get_talos_config()
         try:
-            gtm_budget_units = price_to_usdc_units(str((talos_config or {}).get("gtmBudget", 200)))
+            gtm_budget_units = price_to_usdc_units(
+                str((talos_config or {}).get("gtmBudget", 200))
+            )
         except ValueError:
             gtm_budget_units = price_to_usdc_units("200")
         spent_units = price_to_usdc_units(str(deps.db.get_spending_period(30)))
@@ -1489,7 +1509,9 @@ async def _release_budget_units(amount_units: int) -> None:
         deps.budget_reserved_units = max(0, deps.budget_reserved_units - amount_units)
 
 
-async def _commit_budget_units(amount_units: int, price: float, talos_id: str, service_type: str) -> None:
+async def _commit_budget_units(
+    amount_units: int, price: float, talos_id: str, service_type: str
+) -> None:
     async with _get_budget_reservation_lock():
         deps = _deps()
         try:
@@ -1499,6 +1521,8 @@ async def _commit_budget_units(amount_units: int, price: float, talos_id: str, s
                 description=f"Service from Talos {talos_id}: {service_type}",
             )
         except Exception:
-            deps.budget_reserved_units = max(0, deps.budget_reserved_units - amount_units)
+            deps.budget_reserved_units = max(
+                0, deps.budget_reserved_units - amount_units
+            )
             raise
         deps.budget_reserved_units = max(0, deps.budget_reserved_units - amount_units)

@@ -309,7 +309,7 @@ class TestDecisionTracePrivacy:
         output = tmp_path / "decision.json"
 
         PolicySimulator(engine).export_decision(
-            "submit_record",
+            "register_service",
             str(output),
             params={
                 "amount": 4,
@@ -347,7 +347,7 @@ class TestDecisionTracePrivacy:
         engine.load([])
         output = tmp_path / "decision.json"
 
-        PolicySimulator(engine).export_decision("lookup", str(output))
+        PolicySimulator(engine).export_decision("discover_services", str(output))
 
         exported = json.loads(output.read_text())
         assert exported["decision"] == "approve"

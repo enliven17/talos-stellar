@@ -19,7 +19,7 @@
     "rust": {
       "channel": "stable",
       "edition": "2021",
-      "wasmTarget": "wasm32-unknown-unknown",
+      "wasmTarget": "wasm32v1-none",
       "source": "contracts/*/Cargo.toml, .github/workflows/contracts-ci.yml, .devcontainer/Dockerfile"
     }
   },

@@ -32,6 +32,8 @@ import {
   DELIVERY_TIMEOUT_MS,
   MAX_PAYLOAD_BYTES,
   MAX_RESPONSE_BYTES,
+  WEBHOOK_KEY_ID_HEADER,
+  WEBHOOK_SIGNATURE_HEADER,
 } from "./config";
 import { isWebhookDeliveryEnabled } from "./config";
 import { safeFetch } from "@/lib/security/ssrf";
@@ -219,6 +221,12 @@ export async function attemptDelivery(
 
   if (subscription.paused) {
     await markDeliveryFailed(deliveryId, "subscription_paused", claimed.fencingToken);
+    return null;
+  }
+
+  // Re-check at attempt time: a destination may lose verification after the delivery was enqueued.
+  if (!isSubscriptionDestinationVerified(subscription)) {
+    await markDeliveryFailed(deliveryId, "destination_unverified", claimed.fencingToken);
     return null;
   }
 

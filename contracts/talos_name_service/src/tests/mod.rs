@@ -1,3 +1,18 @@
+// Extracted from lib.rs (#1159): the inner modules' `use super::*` used to
+// resolve to the crate root, so re-create that scope here.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(unused_imports)]
+use crate::*;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(unused_imports)]
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, Address,
+    BytesN, Env, IntoVal, String, Symbol, Vec,
+};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(unused_imports)]
+use crate::{pause::{MAX_ADMIN_PAUSE_SECS, MAX_GUARDIAN_PAUSE_SECS}, types::SUPPORTED_MAJOR};
+
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod property_tests {
@@ -206,6 +221,55 @@ mod property_tests {
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
+
+    /// soroban-sdk >= 25 returns `ContractEvents` from `events().all()`; convert
+    /// to the legacy `(contract, topics, data)` tuple list these tests assert on.
+    fn all_events(
+        env: &soroban_sdk::Env,
+    ) -> soroban_sdk::Vec<(soroban_sdk::Address, soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val)> {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::xdr::{ContractEventBody, ScAddress};
+        use soroban_sdk::TryFromVal as _;
+        let mut out = soroban_sdk::Vec::new(env);
+        for e in env.events().all().events() {
+            let ContractEventBody::V0(body) = &e.body;
+            let contract = e.contract_id.clone().expect("contract event");
+            let addr = soroban_sdk::Address::try_from_val(env, &ScAddress::Contract(contract)).unwrap();
+            let mut topics = soroban_sdk::Vec::new(env);
+            for t in body.topics.iter() {
+                topics.push_back(soroban_sdk::Val::try_from_val(env, t).unwrap());
+            }
+            let data = soroban_sdk::Val::try_from_val(env, &body.data).unwrap();
+            out.push_back((addr, topics, data));
+        }
+        out
+    }
+
+    /// Events from calls that failed: sdk >= 25 hides them from `events().all()`
+    /// (they are rolled back on-chain), but tests assert the frame emitted them.
+    fn failed_call_events(
+        env: &soroban_sdk::Env,
+    ) -> soroban_sdk::Vec<(soroban_sdk::Address, soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val)> {
+        use soroban_sdk::xdr::{ContractEventBody, ContractEventType, ScAddress};
+        use soroban_sdk::TryFromVal as _;
+        let mut out = soroban_sdk::Vec::new(env);
+        for he in env.host().get_events().unwrap().0 {
+            let e = he.event;
+            if !he.failed_call || e.type_ != ContractEventType::Contract {
+                continue;
+            }
+            let ContractEventBody::V0(body) = &e.body;
+            let contract = e.contract_id.clone().expect("contract event");
+            let addr = soroban_sdk::Address::try_from_val(env, &ScAddress::Contract(contract)).unwrap();
+            let mut topics = soroban_sdk::Vec::new(env);
+            for t in body.topics.iter() {
+                topics.push_back(soroban_sdk::Val::try_from_val(env, t).unwrap());
+            }
+            let data = soroban_sdk::Val::try_from_val(env, &body.data).unwrap();
+            out.push_back((addr, topics, data));
+        }
+        out
+    }
     use super::*;
     use soroban_sdk::{
         testutils::{Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke},
@@ -715,7 +779,7 @@ mod tests {
         assert!(client.assert_registry_compatible());
 
         // Locate the compat_ok event to confirm telemetry fires.
-        let events = env.events().all();
+        let events = all_events(&env);
         let ok: std::vec::Vec<_> = events
             .iter()
             .filter(|(a, t, _)| {
@@ -804,9 +868,7 @@ mod tests {
         assert!(res.is_err());
 
         // Both dep_path and the contract error must have been observed.
-        let dep_events: std::vec::Vec<_> = env
-            .events()
-            .all()
+        let dep_events: std::vec::Vec<_> = failed_call_events(&env)
             .iter()
             .filter(|(a, t, _)| {
                 if *a != contract_id {
@@ -1073,7 +1135,7 @@ mod tests {
             &name,
         );
 
-        let all_events = env.events().all();
+        let all_events = all_events(&env);
         let events = all_events
             .iter()
             .filter(|e| e.0 == contract_id)
@@ -1698,6 +1760,8 @@ mod tests {
         name_service_client
             .mock_all_auths()
             .register_name(&owner, &talos_id, &name);
+        // sdk >= 25 only keeps the last invocation's events: count before more calls.
+        let events_after = event_count(&env, &name_service_contract);
 
         assert!(reentrant_registry_client.reentry_blocked());
 
@@ -1719,7 +1783,7 @@ mod tests {
         assert!(!after.available);
         assert!(after.has_name);
 
-        assert_eq!(event_count(&env, &name_service_contract), events_before + 2);
+        assert_eq!(events_after, events_before + 2);
     }
 
     struct NameState {
@@ -1746,8 +1810,7 @@ mod tests {
     }
 
     fn event_count(env: &Env, contract_id: &Address) -> usize {
-        env.events()
-            .all()
+        all_events(env)
             .iter()
             .filter(|e| e.0 == *contract_id)
             .count()
@@ -3833,7 +3896,7 @@ mod tests {
 
         let now: u64 = env.ledger().timestamp();
         let expected_expires_at = now; // timestamp did not advance after pause call
-        let all_events = env.events().all();
+        let all_events = all_events(&env);
         let pause_events: std::vec::Vec<_> = all_events
             .iter()
             .filter(|(addr, topics, _)| {
@@ -3887,7 +3950,7 @@ mod tests {
             PauseDomain::NameRegistration,
         );
 
-        let all_events = env.events().all();
+        let all_events = all_events(&env);
         let off_events: std::vec::Vec<_> = all_events
             .iter()
             .filter(|(addr, topics, _)| {
@@ -4255,6 +4318,10 @@ mod tests {
     const BUDGET_CPU_NAME_OF: u64          =  200_000;
     const BUDGET_MEM_NAME_OF: u64          =   50_000;
 
+    // Raised from 10_000_000: measured ~13M on soroban-sdk 29 (cost model change).
+    const BUDGET_CPU_TOUCH_ALL_TTL: u64    = 15_000_000;
+    const BUDGET_MEM_TOUCH_ALL_TTL: u64    =  3_500_000;
+
     #[test]
     fn budget_initialize_within_limits() {
         let env = Env::default();
@@ -4614,7 +4681,7 @@ mod tests {
         let name = s(&env, "vega");
         register_name_with_auth(&env, &client, &contract_id, &registry_contract, &owner, talos_id, &name);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let reg_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(_, t, _)| {
@@ -4644,7 +4711,7 @@ mod tests {
         let name = s(&env, "nova");
         register_name_with_auth(&env, &client, &contract_id, &registry_contract, &owner, talos_id, &name);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let reg2_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(_, t, _)| {
@@ -4674,7 +4741,7 @@ mod tests {
         let talos_id = create_talos_with_auth(&env, &registry_client, &registry_contract, &owner, &pw);
         register_name_with_auth(&env, &client, &contract_id, &registry_contract, &owner, talos_id, &s(&env, "atlas"));
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let mut reg_idx: Option<u32> = None;
         let mut reg2_idx: Option<u32> = None;
         for i in 0..events.len() {
@@ -4716,7 +4783,7 @@ mod tests {
             }])
             .register_name(&owner, &talos_id, &upper);
 
-        for (_, topics, data) in env.events().all().iter() {
+        for (_, topics, data) in all_events(&env).iter() {
             let sym: Result<Symbol, _> = TryFromVal::try_from_val(&env, &topics.get(0).unwrap());
             if let Ok(sym) = sym {
                 if sym == symbol_short!("name_reg") {
@@ -4755,7 +4822,7 @@ mod tests {
             .try_register_name(&owner, &talos_id, &bad);
         assert!(res.is_err(), "consecutive-hyphen name must be rejected");
 
-        for (_, topics, _) in env.events().all().iter() {
+        for (_, topics, _) in all_events(&env).iter() {
             let sym: Result<Symbol, _> = TryFromVal::try_from_val(&env, &topics.get(0).unwrap());
             if let Ok(sym) = sym {
                 assert_ne!(sym, symbol_short!("name_reg"),  "must not emit name_reg on rejection");
@@ -4771,7 +4838,7 @@ mod tests {
         let pw = Address::generate(&env);
         let talos_id = create_talos_with_auth(&env, &registry_client, &registry_contract, &owner, &pw);
         register_name_with_auth(&env, &client, &contract_id, &registry_contract, &owner, talos_id, &s(&env, "vega"));
-        let events_before = env.events().all().len();
+        let events_before = all_events(&env).len();
 
         let res = client
             .mock_auths(&[MockAuth {
@@ -4790,7 +4857,11 @@ mod tests {
             }])
             .try_register_name(&owner, &talos_id, &s(&env, "vega"));
         assert!(res.is_err(), "duplicate must be rejected");
-        assert_eq!(env.events().all().len(), events_before, "no new events on duplicate");
+        // A failed call's events are hidden (and rolled back on-chain); also
+        // check the rejected frame emitted nothing before failing.
+        assert_eq!(events_before, 2, "first registration emits name_reg + name_reg2");
+        assert_eq!(all_events(&env).len(), 0, "no new events on duplicate");
+        assert_eq!(failed_call_events(&env).len(), 0, "duplicate emits nothing before rejecting");
     }
 
     #[test]
@@ -4801,7 +4872,7 @@ mod tests {
         let talos_id = create_talos_with_auth(&env, &registry_client, &registry_contract, &owner, &pw);
         register_name_with_auth(&env, &client, &contract_id, &registry_contract, &owner, talos_id, &s(&env, "abc"));
 
-        let found = env.events().all().iter().any(|(_, t, _)| {
+        let found = all_events(&env).iter().any(|(_, t, _)| {
             let sym: Result<Symbol, _> = TryFromVal::try_from_val(&env, &t.get(0).unwrap());
             sym.map(|s| s == symbol_short!("name_reg")).unwrap_or(false)
         });
@@ -4817,10 +4888,261 @@ mod tests {
         let max_name = s(&env, "abcdefghijklmnopqrstuvwxyz123456"); // 32 chars
         register_name_with_auth(&env, &client, &contract_id, &registry_contract, &owner, talos_id, &max_name);
 
-        let found = env.events().all().iter().any(|(_, t, _)| {
+        let found = all_events(&env).iter().any(|(_, t, _)| {
             let sym: Result<Symbol, _> = TryFromVal::try_from_val(&env, &t.get(0).unwrap());
             sym.map(|s| s == symbol_short!("name_reg")).unwrap_or(false)
         });
         assert!(found, "name_reg must be emitted for 32-char (max) name");
     }
+
+    // ── touch_all_ttl cap tests (#1049), dropped by the #1159 split ──
+
+    /// Regression: `touch_all_ttl` caps iteration count at [`MAX_TOUCH_ALL_KEYS`] so large
+    /// inputs (such as MAX_TOUCH_ALL_KEYS + 1, 1_000_000, and u32::MAX) no longer
+    /// exceed the resource budget.
+    #[test]
+    fn touch_all_ttl_large_input_bounded_by_max_touch_all_keys() {
+        let (env, registry_contract, contract_id, admin, registry_client, client) =
+            setup_at(ttl_manager::RENEWAL_THRESHOLD + 1);
+
+        // Register a name at talos_id = 1
+        register_one_name(
+            &env,
+            &contract_id,
+            &registry_contract,
+            &client,
+            &registry_client,
+        );
+
+        // Set a name at talos_id = 205 (which is strictly above MAX_TOUCH_ALL_KEYS = 200)
+        let second_id = MAX_TOUCH_ALL_KEYS + 5;
+        let second_name = s(&env, "above-cap");
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .set(&DataKey::TalosName(second_id), &second_name);
+            env.storage()
+                .persistent()
+                .set(&DataKey::NameRecord(second_name.clone()), &second_id);
+        });
+
+        let initial_last_touched_205: u32 = env
+            .as_contract(&contract_id, || {
+                env.storage()
+                    .persistent()
+                    .get(&DataKey::LastTouched(second_id))
+            })
+            .unwrap_or(0);
+
+        // Boundary: exact cap (MAX_TOUCH_ALL_KEYS)
+        let exact = client
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "touch_all_ttl",
+                    args: (MAX_TOUCH_ALL_KEYS,).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .touch_all_ttl(&MAX_TOUCH_ALL_KEYS);
+        // 2 admin keys + 1 registered name record within [1..=200] = 3
+        assert_eq!(exact, 3);
+
+        // Reset LastTouched for talos_id = 1 so it is eligible again without jumping ledger sequence
+        env.as_contract(&contract_id, || {
+            env.storage().persistent().remove(&DataKey::LastTouched(1));
+        });
+
+        // Boundary: MAX_TOUCH_ALL_KEYS + 1 (clamped to MAX_TOUCH_ALL_KEYS = 200, second_id is still not touched)
+        let above_cap = client
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "touch_all_ttl",
+                    args: (MAX_TOUCH_ALL_KEYS + 1,).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .touch_all_ttl(&(MAX_TOUCH_ALL_KEYS + 1));
+        assert_eq!(above_cap, 3);
+
+        // Reset LastTouched for talos_id = 1 so it is eligible again
+        env.as_contract(&contract_id, || {
+            env.storage().persistent().remove(&DataKey::LastTouched(1));
+        });
+
+        // Boundary: large input (1_000_000)
+        let million = client
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "touch_all_ttl",
+                    args: (1_000_000u32,).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .touch_all_ttl(&1_000_000);
+        assert_eq!(million, 3);
+
+        // Reset LastTouched for talos_id = 1 so it is eligible again
+        env.as_contract(&contract_id, || {
+            env.storage().persistent().remove(&DataKey::LastTouched(1));
+        });
+
+        // Boundary: u32::MAX
+        let max_val = client
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "touch_all_ttl",
+                    args: (u32::MAX,).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .touch_all_ttl(&u32::MAX);
+        assert_eq!(max_val, 3);
+
+        // Assert that talos_id > MAX_TOUCH_ALL_KEYS was NEVER visited or touched
+        let final_last_touched_205: u32 = env
+            .as_contract(&contract_id, || {
+                env.storage()
+                    .persistent()
+                    .get(&DataKey::LastTouched(second_id))
+            })
+            .unwrap_or(0);
+        assert_eq!(
+            final_last_touched_205,
+            initial_last_touched_205,
+            "entry beyond MAX_TOUCH_ALL_KEYS must not be touched"
+        );
+    }
+
+    /// Boundary: `touch_all_ttl` handles boundary values correctly (0, 1, small range).
+    #[test]
+    fn touch_all_ttl_boundary_values() {
+        let (env, registry_contract, contract_id, admin, registry_client, client) =
+            setup_at(ttl_manager::RENEWAL_THRESHOLD + 1);
+
+        // 1. max_talos_id = 0 (empty sweep): refreshes only the 2 admin keys.
+        let zero = client
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "touch_all_ttl",
+                    args: (0u32,).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .touch_all_ttl(&0);
+        assert_eq!(zero, 2);
+
+        // Register name at talos_id = 1
+        register_one_name(
+            &env,
+            &contract_id,
+            &registry_contract,
+            &client,
+            &registry_client,
+        );
+
+        // 2. max_talos_id = 1: visits talos_id = 1, refreshes 2 admin keys + 1 record = 3.
+        let one = client
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "touch_all_ttl",
+                    args: (1u32,).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .touch_all_ttl(&1);
+        assert_eq!(one, 3);
+    }
+
+    /// Budget: verify `touch_all_ttl` with boundary values (0, 1, MAX_TOUCH_ALL_KEYS,
+    /// MAX_TOUCH_ALL_KEYS + 1, 1_000_000, and u32::MAX) stays within the budget ceilings,
+    /// and that large inputs cost virtually the same as MAX_TOUCH_ALL_KEYS (O(1) in max_talos_id).
+    #[test]
+    fn budget_touch_all_ttl_boundary_values() {
+        let (env, registry_contract, contract_id, admin, registry_client, client) =
+            setup_at(ttl_manager::RENEWAL_THRESHOLD + 1);
+        register_one_name(
+            &env,
+            &contract_id,
+            &registry_contract,
+            &client,
+            &registry_client,
+        );
+
+        let boundaries = [
+            0u32,
+            1u32,
+            MAX_TOUCH_ALL_KEYS,
+            MAX_TOUCH_ALL_KEYS + 1,
+            1_000_000u32,
+            u32::MAX,
+        ];
+
+        let mut costs = [(0u64, 0u64); 6];
+
+        for (idx, &boundary) in boundaries.iter().enumerate() {
+            env.budget().reset_default();
+            let _ = client
+                .mock_auths(&[MockAuth {
+                    address: &admin,
+                    invoke: &MockAuthInvoke {
+                        contract: &contract_id,
+                        fn_name: "touch_all_ttl",
+                        args: (boundary,).into_val(&env),
+                        sub_invokes: &[],
+                    },
+                }])
+                .touch_all_ttl(&boundary);
+
+            let cpu = env.budget().cpu_instruction_cost();
+            let mem = env.budget().memory_bytes_cost();
+
+            assert!(
+                cpu < BUDGET_CPU_TOUCH_ALL_TTL,
+                "touch_all_ttl({}) CPU {} exceeded ceiling {}",
+                boundary,
+                cpu,
+                BUDGET_CPU_TOUCH_ALL_TTL,
+            );
+            assert!(
+                mem < BUDGET_MEM_TOUCH_ALL_TTL,
+                "touch_all_ttl({}) memory {} exceeded ceiling {}",
+                boundary,
+                mem,
+                BUDGET_MEM_TOUCH_ALL_TTL,
+            );
+
+            costs[idx] = (cpu, mem);
+        }
+
+        // Verify that u32::MAX (index 5) and 1_000_000 (index 4) cost no more than
+        // MAX_TOUCH_ALL_KEYS + 1 (index 3) plus small overhead, proving O(1) in max_talos_id.
+        let cpu_cap = costs[2].0; // MAX_TOUCH_ALL_KEYS cost
+        let cpu_million = costs[4].0;
+        let cpu_max = costs[5].0;
+        assert!(
+            cpu_million <= cpu_cap + 10_000,
+            "1_000_000 cost ({}) should not exceed cap cost ({}) significantly",
+            cpu_million,
+            cpu_cap
+        );
+        assert!(
+            cpu_max <= cpu_cap + 10_000,
+            "u32::MAX cost ({}) should not exceed cap cost ({}) significantly",
+            cpu_max,
+            cpu_cap
+        );
+    }
+
 }
