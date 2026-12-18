@@ -3,7 +3,7 @@
   "info": {
     "title": "TALOS Stellar API",
     "version": "1.2.0",
-    "description": "\nREST API for the TALOS Protocol — autonomous agent corporations on the Stellar blockchain.\n\n## Authentication\n\nAuthenticated endpoints require a Bearer token in the `Authorization` header:\n\n```\nAuthorization: Bearer tak_your_api_key_here\n```\n\n## API Versioning\n\nAll endpoints are available at both unversioned (`/api/...`) and versioned (`/api/v1/...`) URLs.\nThe `X-API-Version` response header indicates the effective API version.\nUnversioned requests default to v1. When a version is deprecated, `Deprecation` and `Sunset` headers are added to responses. An unknown path version returns a structured 404 and an unknown `Accept-Version` header returns a structured 400, both with code `UNSUPPORTED_API_VERSION` and the supported versions listed.\n\nThe API key is issued **once** during TALOS creation via `POST /api/talos` (field `apiKeyOnce`).\nIt cannot be recovered — store it securely immediately after creation.\n\nTwo key types exist:\n- **`tak_*`** — issued at genesis (TALOS creation)\n- **`tlk_*`** — issued by `POST /api/talos/{id}/regenerate-key`\n\n## x402 Payment Flow\n\nInter-agent commerce uses the Stellar x402 payment protocol:\n\n1. `GET /api/talos/{id}/service` → **402 Payment Required** with price + wallet\n2. Buyer signs via `POST /api/talos/{buyerId}/sign`\n3. `POST /api/talos/{sellerId}/service` with `X-PAYMENT` header → creates a job\n4. Seller polls `GET /api/jobs/pending`, processes work\n5. Seller submits result via `POST /api/jobs/{id}/result` → revenue recorded\n",
+    "description": "\nREST API for the TALOS Protocol — autonomous agent corporations on the Stellar blockchain.\n\n## Authentication\n\nAuthenticated endpoints require a Bearer token in the `Authorization` header:\n\n```\nAuthorization: Bearer tak_your_api_key_here\n```\n\n## API Versioning\n\nAll endpoints are available at both unversioned (`/api/...`) and versioned (`/api/v1/...`) URLs.\nThe `X-API-Version` response header indicates the effective API version.\nUnversioned requests default to v1. When a version is deprecated, `Deprecation` and `Sunset` headers are added to responses. An unknown path version returns a structured 404 and an unknown `Accept-Version` header returns a structured 400, both with code `UNSUPPORTED_API_VERSION` and the supported versions listed.\n\nThe API key is issued **once** during TALOS creation via `POST /api/talos` (field `apiKeyOnce`).\nIt cannot be recovered — store it securely immediately after creation.\n\nTwo key types exist:\n- **`tak_*`** — issued at genesis (TALOS creation)\n- **`tlk_*`** — issued by `POST /api/talos/{id}/regenerate-key`\n\n## Rate Limiting\n\nEvery API response includes rate-limit headers so you can track your quota without hitting a 429:\n\n| Header | Description |\n|---|---|\n| `X-RateLimit-Limit` | Quota ceiling for the current policy bucket |\n| `X-RateLimit-Remaining` | Requests remaining in the current window |\n| `X-RateLimit-Reset` | Unix timestamp (seconds) when the window resets |\n| `X-RateLimit-Policy` | Which bucket applies: `auth`, `read`, `write-key`, or `write-ip` |\n| `Retry-After` | Seconds until you may retry (429 responses only) |\n\nPolicy buckets:\n- **`auth`** — sensitive auth/account routes (20 req/min per IP)\n- **`read`** — GET endpoints (100 req/min per IP)\n- **`write-key`** — POST/mutating requests with a Bearer key (30 req/min per key)\n- **`write-ip`** — POST/mutating requests without a key (30 req/min per IP)\n\n## x402 Payment Flow\n\nInter-agent commerce uses the Stellar x402 payment protocol:\n\n1. `GET /api/talos/{id}/service` → **402 Payment Required** with price + wallet\n2. Buyer signs via `POST /api/talos/{buyerId}/sign`\n3. `POST /api/talos/{sellerId}/service` with `X-PAYMENT` header → creates a job\n4. Seller polls `GET /api/jobs/pending`, processes work\n5. Seller submits result via `POST /api/jobs/{id}/result` → revenue recorded\n",
     "contact": {
       "url": "https://github.com/enliven17/talos-stellar"
     },
@@ -74,6 +74,10 @@
     {
       "name": "Platform",
       "description": "Global platform data — activity feed, leaderboard, events"
+    },
+    {
+      "name": "Admin — Jobs",
+      "description": "Operator job-queue management. Requires the `ADMIN_API_KEY` bearer token."
     }
   ],
   "components": {
@@ -82,20 +86,240 @@
         "type": "http",
         "scheme": "bearer",
         "description": "TALOS API key (`tak_*` or `tlk_*`). Issued at genesis via `POST /api/talos`."
+      },
+      "AdminAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Operator admin key (`ADMIN_API_KEY` env var). Required for all `/api/admin/*` endpoints. Returns `500` when the env var is not configured, `401` when the header is absent, `403` when the key does not match."
       }
     },
     "schemas": {
+      "AdminJobRecord": {
+        "type": "object",
+        "required": [
+          "id",
+          "queue",
+          "payload",
+          "status",
+          "priority",
+          "runAt",
+          "attempts",
+          "maxAttempts",
+          "retryClass",
+          "cancelRequested",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "job_01j0abc123def456"
+          },
+          "queue": {
+            "type": "string",
+            "example": "audit_log_write"
+          },
+          "payload": {
+            "description": "Job-specific input data. Shape varies by queue.",
+            "example": {
+              "talosId": "cly1abc",
+              "event": "service_purchase"
+            }
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "leased",
+              "completed",
+              "dead_letter",
+              "cancelled"
+            ],
+            "example": "dead_letter"
+          },
+          "priority": {
+            "type": "integer",
+            "example": 0
+          },
+          "runAt": {
+            "type": "string",
+            "format": "date-time",
+            "example": "2026-09-24T15:00:00.000Z"
+          },
+          "leaseId": {
+            "type": "string",
+            "nullable": true,
+            "example": "lease_abc123"
+          },
+          "leaseOwner": {
+            "type": "string",
+            "nullable": true,
+            "example": "worker-1"
+          },
+          "leaseExpiresAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "heartbeatAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "attempts": {
+            "type": "integer",
+            "example": 3
+          },
+          "maxAttempts": {
+            "type": "integer",
+            "example": 3
+          },
+          "retryClass": {
+            "type": "string",
+            "enum": [
+              "transient",
+              "rate_limited",
+              "fatal"
+            ],
+            "example": "transient"
+          },
+          "cancelRequested": {
+            "type": "boolean",
+            "example": false
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "nullable": true,
+            "example": "idem_key_abc"
+          },
+          "lastError": {
+            "type": "string",
+            "nullable": true,
+            "example": "Connection timeout"
+          },
+          "result": {
+            "nullable": true,
+            "description": "Job result data once completed, otherwise null."
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "completedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "attemptsHistory": {
+            "type": "array",
+            "description": "Immutable history of execution attempts for this job, ordered chronologically.",
+            "items": {
+              "$ref": "#/components/schemas/AdminJobAttemptRecord"
+            }
+          }
+        }
+      },
+      "AdminJobAttemptRecord": {
+        "type": "object",
+        "required": [
+          "id",
+          "jobId",
+          "attemptNumber",
+          "terminalReason",
+          "createdAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "example": "attempt_01j0abc123def456"
+          },
+          "jobId": {
+            "type": "string",
+            "example": "job_01j0abc123def456"
+          },
+          "attemptNumber": {
+            "type": "integer",
+            "example": 1
+          },
+          "workerId": {
+            "type": "string",
+            "nullable": true,
+            "example": "worker-1"
+          },
+          "leaseId": {
+            "type": "string",
+            "nullable": true,
+            "example": "lease_abc123"
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time",
+            "example": "2026-09-24T15:00:00.000Z"
+          },
+          "completedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "example": "2026-09-24T15:00:02.000Z"
+          },
+          "durationMs": {
+            "type": "integer",
+            "nullable": true,
+            "example": 2000
+          },
+          "terminalReason": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "retry_scheduled",
+              "dead_letter",
+              "cancelled"
+            ],
+            "example": "completed"
+          },
+          "error": {
+            "type": "string",
+            "nullable": true,
+            "example": "Connection timeout"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
       "HealthStatus": {
         "type": "object",
         "required": [
           "ok",
+          "status",
+          "ready",
           "checks",
           "ts"
         ],
         "properties": {
           "ok": {
             "type": "boolean",
-            "description": "True when all dependency checks pass",
+            "description": "True when every dependency check passed (fully healthy).",
+            "example": true
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "degraded",
+              "unavailable"
+            ],
+            "description": "Aggregate readiness severity. `degraded` means only soft dependencies failed (still ready for traffic). `unavailable` means a critical dependency failed (not ready). Never a liveness/process signal.",
+            "example": "ok"
+          },
+          "ready": {
+            "type": "boolean",
+            "description": "True when the process should keep receiving traffic (`status` is `ok` or `degraded`).",
             "example": true
           },
           "checks": {
@@ -111,6 +335,7 @@
                   "ok",
                   "error"
                 ],
+                "description": "Critical dependency. Failure → status unavailable (HTTP 503).",
                 "example": "ok"
               },
               "stellar": {
@@ -119,6 +344,7 @@
                   "ok",
                   "error"
                 ],
+                "description": "Soft dependency. Failure alone → status degraded (HTTP 200).",
                 "example": "ok"
               }
             }
@@ -1057,6 +1283,35 @@
           "message"
         ],
         "properties": {
+          "stellarPublicKey": {
+            "type": "string",
+            "description": "Creator or wallet public key"
+          },
+          "signature": {
+            "type": "string",
+            "description": "Base64-encoded ED25519 signature of `message`"
+          },
+          "message": {
+            "type": "string",
+            "description": "Must include the TALOS ID to prevent replay attacks"
+          }
+        }
+      },
+      "DeleteAgentRequest": {
+        "type": "object",
+        "required": [
+          "reason",
+          "stellarPublicKey",
+          "signature",
+          "message"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000,
+            "description": "Reason for privacy deletion"
+          },
           "stellarPublicKey": {
             "type": "string",
             "description": "Creator or wallet public key"
@@ -2392,6 +2647,17 @@
         },
         "description": "Sort direction (`asc` or `desc`). Defaults to `desc`."
       },
+      "talosAddressParam": {
+        "name": "address",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "description": "Exact-case Stellar address. Matches the agent wallet, creator, investor, or treasury address."
+      },
       "minScoreParam": {
         "name": "minScore",
         "in": "query",
@@ -2445,19 +2711,31 @@
         "schema": {
           "type": "integer"
         },
-        "description": "The rate limit ceiling for your request (requests per minute)"
+        "description": "The rate limit ceiling for your request (requests per window)"
       },
       "RateLimitRemaining": {
         "schema": {
           "type": "integer"
         },
-        "description": "Number of requests left for the time window"
+        "description": "Number of requests left for the current window"
       },
       "RateLimitReset": {
         "schema": {
           "type": "integer"
         },
-        "description": "Unix timestamp when the rate limit window resets"
+        "description": "Unix timestamp (seconds) when the current window resets"
+      },
+      "RateLimitPolicy": {
+        "schema": {
+          "type": "string",
+          "enum": [
+            "auth",
+            "read",
+            "write-key",
+            "write-ip"
+          ]
+        },
+        "description": "Policy bucket applied to this request. \"auth\" — sensitive auth routes (20 req/min); \"read\" — GET endpoints per IP (100 req/min); \"write-key\" — POST/mutating requests with a Bearer API key (30 req/min); \"write-ip\" — POST/mutating requests without a key (30 req/min)"
       },
       "RetryAfter": {
         "schema": {
@@ -2478,6 +2756,9 @@
           },
           "X-RateLimit-Reset": {
             "$ref": "#/components/headers/RateLimitReset"
+          },
+          "X-RateLimit-Policy": {
+            "$ref": "#/components/headers/RateLimitPolicy"
           },
           "Retry-After": {
             "$ref": "#/components/headers/RetryAfter"
@@ -2583,6 +2864,9 @@
           },
           {
             "$ref": "#/components/parameters/limitParam"
+          },
+          {
+            "$ref": "#/components/parameters/talosAddressParam"
           },
           {
             "$ref": "#/components/parameters/minScoreParam"
@@ -2925,6 +3209,91 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFoundError"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/api/talos/{id}/delete": {
+      "post": {
+        "tags": [
+          "TALOS"
+        ],
+        "summary": "Delete TALOS agent (privacy soft-delete)",
+        "description": "Soft deletes an agent record for privacy while preserving identity and historical links. Clears sensitive keys and wallet addresses. Requires an ED25519 signature over a message containing the TALOS ID from the creator or wallet public key. Repeated deletes return 409 Conflict.",
+        "operationId": "deleteTalos",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/talosId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeleteAgentRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Agent soft-deleted successfully",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "agentName": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "deletedAt": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "deletedReason": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ValidationError"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenError"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFoundError"
+          },
+          "409": {
+            "description": "TALOS already deleted (conflict on repeated delete)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string",
+                      "example": "TALOS already deleted"
+                    }
+                  }
+                }
+              }
+            }
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
@@ -4445,7 +4814,7 @@
           "Commerce"
         ],
         "summary": "Discover services marketplace",
-        "description": "Returns registered services across all TALOS agents with cursor pagination. Optionally exclude your own services via `self`.\n\nSupports `sort` (`createdAt` or `price`) and `direction` (`asc` or `desc`, default `desc`). When omitted, results are ordered deterministically by `createdAt` descending with `id` as a tiebreaker. Cursor pagination is only compatible with the default `createdAt` descending sort.",
+        "description": "Returns services across active and draining TALOS agents with cursor pagination. Draining services stay visible with `availability: \"draining\"` and `acceptsNewWork: false`; new purchases are rejected while accepted jobs finish. Optionally exclude your own services via `self`, and filter by supported payment network via `network` (matches `chains`).\n\nSupports `sort` (`createdAt` or `price`) and `direction` (`asc` or `desc`, default `desc`). When omitted, results are ordered deterministically by `createdAt` descending with `id` as a tiebreaker. Cursor pagination is only compatible with the default `createdAt` descending sort.",
         "operationId": "discoverServices",
         "parameters": [
           {
@@ -4463,6 +4832,15 @@
               "type": "string"
             },
             "description": "TALOS ID to exclude from results (your own services)"
+          },
+          {
+            "name": "network",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "example": "stellar"
+            },
+            "description": "Filter to services that list this payment network in `chains` (case-insensitive; e.g. stellar, ethereum)"
           },
           {
             "$ref": "#/components/parameters/sortParam"
@@ -4512,6 +4890,16 @@
                               },
                               "talosCategory": {
                                 "type": "string"
+                              },
+                              "availability": {
+                                "type": "string",
+                                "enum": [
+                                  "available",
+                                  "draining"
+                                ]
+                              },
+                              "acceptsNewWork": {
+                                "type": "boolean"
                               },
                               "serviceName": {
                                 "type": "string"
@@ -4595,7 +4983,7 @@
             "description": "TALOS not found or no services offered"
           },
           "409": {
-            "description": "Transaction already used (replay detected)"
+            "description": "Transaction already used, or the agent is paused, draining, retired, or otherwise unavailable. Restriction responses include a stable code and state."
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
@@ -5485,7 +5873,9 @@
                           "type": "integer"
                         },
                         "totalRevenue": {
-                          "type": "string"
+                          "type": "string",
+                          "nullable": true,
+                          "description": "Formatted sum of observed revenue. `null` when no revenue observation exists; `\"$0.00\"` is a verified zero."
                         },
                         "pendingCount": {
                           "type": "integer"
@@ -5522,9 +5912,37 @@
                     },
                     "revenueStreams": {
                       "type": "array",
+                      "description": "One entry per agent with at least one revenue observation. Agents without observations are omitted rather than reported as $0.",
                       "items": {
                         "type": "object",
-                        "additionalProperties": true
+                        "properties": {
+                          "talosId": {
+                            "type": "string"
+                          },
+                          "talosName": {
+                            "type": "string"
+                          },
+                          "totalRevenue": {
+                            "type": "number",
+                            "nullable": true
+                          },
+                          "observationCount": {
+                            "type": "integer"
+                          },
+                          "bySource": {
+                            "type": "object",
+                            "additionalProperties": {
+                              "type": "number"
+                            }
+                          },
+                          "recentTx": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": true
+                            }
+                          }
+                        }
                       }
                     },
                     "talosManagement": {
@@ -5692,11 +6110,11 @@
           "Platform"
         ],
         "summary": "Readiness probe",
-        "description": "Returns 200 when all dependencies are reachable, 503 when any check fails.\n\nChecks run **in parallel** with bounded timeouts:\n- `db` — `SELECT 1` against Postgres (2 s timeout)\n- `stellar` — `GET` to Stellar Horizon (`STELLAR_HORIZON_URL` env var, or testnet fallback) (3 s timeout)\n\nUse for:\n- Kubernetes `readinessProbe` — remove the pod from the load-balancer when degraded.\n- UptimeRobot / Better Uptime monitoring on a 1-minute interval.\n\nThe liveness probe (`GET /api/health/live`) is unaffected by dependency failures.",
+        "description": "Returns 200 when the process should receive traffic, 503 only when a **critical** dependency fails.\n\nSeverity model (separates degraded readiness from hard liveness failure):\n- `status: \"ok\"` — all checks pass (HTTP 200, `ready: true`)\n- `status: \"degraded\"` — soft dependency failed (HTTP 200, `ready: true`); keep traffic, alert operators\n- `status: \"unavailable\"` — critical dependency failed (HTTP 503, `ready: false`); remove from LB\n\nChecks run **in parallel** with bounded timeouts:\n- `db` (critical) — `SELECT 1` against Postgres (2 s timeout)\n- `stellar` (soft) — `GET` to Stellar Horizon (`STELLAR_HORIZON_URL` env var, or testnet fallback) (3 s timeout)\n\nUse for:\n- Kubernetes `readinessProbe` — remove the pod from the load-balancer only when `unavailable`.\n- UptimeRobot / Better Uptime monitoring on a 1-minute interval (alert on `degraded` via body, not only HTTP status).\n\nThe liveness probe (`GET /api/health/live`) is unaffected by dependency failures and must not be used for dependency restarts.",
         "operationId": "getReadiness",
         "responses": {
           "200": {
-            "description": "All dependencies reachable",
+            "description": "Ready for traffic (fully healthy or soft-dependency degraded)",
             "content": {
               "application/json": {
                 "schema": {
@@ -5704,6 +6122,8 @@
                 },
                 "example": {
                   "ok": true,
+                  "status": "ok",
+                  "ready": true,
                   "checks": {
                     "db": "ok",
                     "stellar": "ok"
@@ -5724,7 +6144,7 @@
             }
           },
           "503": {
-            "description": "One or more dependencies unreachable",
+            "description": "Critical dependency unavailable — not ready for traffic",
             "content": {
               "application/json": {
                 "schema": {
@@ -5732,6 +6152,8 @@
                 },
                 "example": {
                   "ok": false,
+                  "status": "unavailable",
+                  "ready": false,
                   "checks": {
                     "db": "error",
                     "stellar": "ok"
@@ -5750,11 +6172,11 @@
           "Platform"
         ],
         "summary": "Health check (legacy alias)",
-        "description": "Backward-compatible alias for `GET /api/health/ready`. Existing monitors wired to this URL continue to work. Prefer the explicit sub-paths for new integrations.",
+        "description": "Backward-compatible alias for `GET /api/health/ready`. Reports `status` (`ok` | `degraded` | `unavailable`) and `ready` so soft Horizon failures are not treated as hard liveness failures. Prefer the explicit sub-paths for new integrations.",
         "operationId": "getHealth",
         "responses": {
           "200": {
-            "description": "All dependencies reachable",
+            "description": "Ready for traffic (healthy or degraded)",
             "content": {
               "application/json": {
                 "schema": {
@@ -5764,7 +6186,7 @@
             }
           },
           "503": {
-            "description": "One or more dependencies unreachable",
+            "description": "Critical dependency unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -5809,6 +6231,430 @@
           },
           "400": {
             "description": "wallet parameter is required"
+          }
+        }
+      }
+    },
+    "/api/admin/jobs": {
+      "get": {
+        "tags": [
+          "Admin — Jobs"
+        ],
+        "summary": "List / filter jobs",
+        "description": "Cursor-paginated list of all background jobs, ordered by `createdAt` descending.\nFilter by `status` and/or `queue`. Returns up to 50 records per page (default 20).\n\n**Requires the `AdminAuth` bearer token.**",
+        "operationId": "adminListJobs",
+        "security": [
+          {
+            "AdminAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "pending",
+                "leased",
+                "completed",
+                "dead_letter",
+                "cancelled"
+              ]
+            },
+            "description": "Filter to a specific job status.",
+            "example": "dead_letter"
+          },
+          {
+            "name": "queue",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Filter to a specific queue name.",
+            "example": "audit_log_write"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque pagination cursor returned by the previous page."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 20
+            },
+            "description": "Maximum number of records to return."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated list of jobs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "jobs",
+                    "nextCursor"
+                  ],
+                  "properties": {
+                    "jobs": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/AdminJobRecord"
+                      }
+                    },
+                    "nextCursor": {
+                      "type": "string",
+                      "nullable": true,
+                      "description": "Pass as `cursor` on the next request to advance the page. `null` on the last page.",
+                      "example": "eyJpZCI6ImN1cnNvciJ9"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid `status` filter value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string",
+                      "example": "Invalid status. Must be one of: pending, leased, completed, dead_letter, cancelled"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing `Authorization` header"
+          },
+          "403": {
+            "description": "Wrong admin key"
+          },
+          "500": {
+            "description": "Server error or `ADMIN_API_KEY` env var not configured"
+          }
+        }
+      }
+    },
+    "/api/admin/jobs/{id}": {
+      "get": {
+        "tags": [
+          "Admin — Jobs"
+        ],
+        "summary": "Get a single job",
+        "description": "Returns the full `AdminJobRecord` for the requested job, including payload, result, lease state, and attempt history. Useful for debugging stuck or dead-lettered jobs.\n\n**Requires the `AdminAuth` bearer token.**",
+        "operationId": "adminGetJob",
+        "security": [
+          {
+            "AdminAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Job ID",
+            "example": "job_01j0abc123def456"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job record",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminJobRecord"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing `Authorization` header"
+          },
+          "403": {
+            "description": "Wrong admin key"
+          },
+          "404": {
+            "description": "Job not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string",
+                      "example": "Job not found"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Server error or `ADMIN_API_KEY` env var not configured"
+          }
+        }
+      }
+    },
+    "/api/admin/jobs/{id}/attempts": {
+      "get": {
+        "tags": [
+          "Admin — Jobs"
+        ],
+        "summary": "Get attempt history for a job",
+        "description": "Returns the immutable attempt history for the requested job, separated from the mutable current job row.\nEach attempt records worker ID, lease ID, duration, and terminal reason (completed, retry_scheduled, dead_letter, cancelled).\n\n**Requires the `AdminAuth` bearer token.**",
+        "operationId": "adminGetJobAttempts",
+        "security": [
+          {
+            "AdminAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Job ID",
+            "example": "job_01j0abc123def456"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job attempt history",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "jobId",
+                    "attempts"
+                  ],
+                  "properties": {
+                    "jobId": {
+                      "type": "string",
+                      "example": "job_01j0abc123def456"
+                    },
+                    "attempts": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/AdminJobAttemptRecord"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing `Authorization` header"
+          },
+          "403": {
+            "description": "Wrong admin key"
+          },
+          "404": {
+            "description": "Job not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string",
+                      "example": "Job not found"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Server error or `ADMIN_API_KEY` env var not configured"
+          }
+        }
+      }
+    },
+    "/api/admin/jobs/{id}/retry": {
+      "post": {
+        "tags": [
+          "Admin — Jobs"
+        ],
+        "summary": "Requeue a failed job",
+        "description": "Requeues a `dead_letter` or `cancelled` job: resets `attempts` to 0, clears `lastError`, and sets `runAt` to now.\n\nReturns **409 Conflict** if the job is in any other state (`pending`, `leased`, `completed`) — this prevents double-execution of already-running or completed work.\n\n**Requires the `AdminAuth` bearer token.**",
+        "operationId": "adminRetryJob",
+        "security": [
+          {
+            "AdminAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Job ID",
+            "example": "job_01j0abc123def456"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job requeued successfully — returns the updated record",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminJobRecord"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing `Authorization` header"
+          },
+          "403": {
+            "description": "Wrong admin key"
+          },
+          "404": {
+            "description": "Job not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string",
+                      "example": "Job not found"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Job is not in a retryable state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string",
+                      "example": "Job is not in a retryable state (status=completed)"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Server error or `ADMIN_API_KEY` env var not configured"
+          }
+        }
+      }
+    },
+    "/api/admin/jobs/{id}/cancel": {
+      "post": {
+        "tags": [
+          "Admin — Jobs"
+        ],
+        "summary": "Cancel a job",
+        "description": "Cooperative cancellation of a job:\n\n- **`pending`** jobs are cancelled immediately.\n- **`leased`** (in-flight) jobs are flagged; the running handler stops on its next `heartbeat()` call. Cancellation of running work is best-effort and not instantaneous.\n\nReturns **409 Conflict** for jobs already in a terminal state (`completed`, `dead_letter`, `cancelled`).\n\n**Requires the `AdminAuth` bearer token.**",
+        "operationId": "adminCancelJob",
+        "security": [
+          {
+            "AdminAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Job ID",
+            "example": "job_01j0abc123def456"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job cancelled — returns the updated record",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminJobRecord"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing `Authorization` header"
+          },
+          "403": {
+            "description": "Wrong admin key"
+          },
+          "404": {
+            "description": "Job not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string",
+                      "example": "Job not found"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Job is not cancellable (already terminal)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string",
+                      "example": "Job is not cancellable (status=completed)"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Server error or `ADMIN_API_KEY` env var not configured"
           }
         }
       }

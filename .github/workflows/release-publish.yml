@@ -37,7 +37,7 @@ jobs:
           fetch-depth: 0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 20
 
@@ -127,7 +127,7 @@ jobs:
 
       - name: Setup Node.js
         if: matrix.release.name == 'sdk'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 20
           cache: pnpm
@@ -137,7 +137,15 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm --dir packages/sdk build
-          cd packages/sdk && npm pack
+
+      - name: Validate sdk published entry points
+        if: matrix.release.name == 'sdk'
+        run: node scripts/check-package-artifacts.mjs --package packages/sdk
+
+      - name: Pack sdk artifact
+        if: matrix.release.name == 'sdk'
+        working-directory: packages/sdk
+        run: npm pack
 
       # --- agent ---
       - name: Setup Python
@@ -148,7 +156,7 @@ jobs:
 
       - name: Setup uv
         if: matrix.release.name == 'agent'
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
 
       - name: Build agent artifact
         if: matrix.release.name == 'agent'
@@ -162,12 +170,64 @@ jobs:
         if: matrix.release.name == 'contracts'
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32v1-none
+
+      # Contract artifact cache (#635): warms
+      # contracts/target/wasm32v1-none/release keyed by OS +
+      # rustc fingerprint + strong hash of the contract build inputs
+      # (scripts/ci-contract-cache.sh key-hash). Release builds still
+      # always run cargo build and pass the verify gate before artifacts
+      # are signed/uploaded; corrupted cache entries are wiped and
+      # rebuilt (miss, not a failure), flaky restore/save steps are
+      # non-fatal, and missing key inputs or missing/invalid artifacts
+      # fail closed with an explicit ::error::. Only the wasm build
+      # output is cached — never secrets or configs.
+      #
+      # Local reproduction:
+      #   bash scripts/ci-contract-cache.test.sh
+      - name: Compute contract cache key
+        if: matrix.release.name == 'contracts'
+        id: cache-key
+        run: |
+          HASH=$(bash scripts/ci-contract-cache.sh key-hash contracts)
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$(rustc --version | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore contract artifact cache
+        if: matrix.release.name == 'contracts'
+        id: cache-restore
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: contracts/target/wasm32v1-none/release
+          key: ${{ runner.os }}-contracts-wasm-${{ steps.cache-key.outputs.toolchain }}-${{ steps.cache-key.outputs.hash }}
+          restore-keys: |
+            ${{ runner.os }}-contracts-wasm-${{ steps.cache-key.outputs.toolchain }}-
+
+      - name: Warn on contract cache restore failure
+        if: matrix.release.name == 'contracts' && steps.cache-restore.outcome == 'failure'
+        run: echo "::warning::Contract artifact cache restore failed (flaky step or backend error) — continuing with a full rebuild. The cache is an optimization only; artifacts are always built and verified before release."
+
+      - name: Validate restored contract artifacts
+        if: matrix.release.name == 'contracts'
+        run: bash scripts/ci-contract-cache.sh validate contracts/target/wasm32v1-none/release
 
       - name: Build contracts artifact
         if: matrix.release.name == 'contracts'
         working-directory: contracts
-        run: cargo build --target wasm32-unknown-unknown --release
+        run: cargo build --target wasm32v1-none --release
+
+      - name: Verify contract artifacts
+        if: matrix.release.name == 'contracts'
+        run: bash scripts/ci-contract-cache.sh verify contracts/target/wasm32v1-none/release
+
+      - name: Save contract artifact cache
+        if: matrix.release.name == 'contracts' && steps.cache-restore.outcome == 'success' && steps.cache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: contracts/target/wasm32v1-none/release
+          key: ${{ steps.cache-restore.outputs.cache-primary-key }}
 
       - name: Collect artifact paths
         id: artifacts
@@ -175,7 +235,7 @@ jobs:
           case "${{ matrix.release.name }}" in
             sdk) echo "paths=packages/sdk/*.tgz" >> "$GITHUB_OUTPUT" ;;
             agent) echo "paths=packages/prime-agent/dist/*" >> "$GITHUB_OUTPUT" ;;
-            contracts) echo "paths=contracts/target/wasm32-unknown-unknown/release/*.wasm" >> "$GITHUB_OUTPUT" ;;
+            contracts) echo "paths=contracts/target/wasm32v1-none/release/*.wasm" >> "$GITHUB_OUTPUT" ;;
             web) echo "paths=" >> "$GITHUB_OUTPUT" ;;
           esac
 

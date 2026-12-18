@@ -21,36 +21,25 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from talos_agent.circuit_breaker import CircuitBreakerRegistry
+from talos_agent.circuit_breaker import CircuitBreakerConfig, CircuitBreakerRegistry
+from talos_agent.redact import is_sensitive_key as _is_sensitive_key
 
 logger = logging.getLogger(__name__)
 
-# ── Sensitive-field matchers ──────────────────────────────────────────────────
-# Substrings (lowercase) that cause a metric label or value to be redacted.
-_SENSITIVE_LABEL_TOKENS = frozenset(
-    {
-        "api_key",
-        "api key",
-        "apikey",
-        "secret",
-        "token",
-        "password",
-        "private_key",
-        "private key",
-        "signature",
-        "stellar_secret",
-        "wallet_secret",
-        "prompt",
-        "user_prompt",
-        "system_prompt",
-    }
+# Circuit-breaker provider labels must remain bounded in telemetry snapshots.
+_ALLOWED_CIRCUIT_BREAKER_PROVIDERS = frozenset(
+    {*CircuitBreakerConfig.PROVIDER_DEFAULTS, "other"}
 )
 
 
-def _is_sensitive_key(key: str) -> bool:
-    """Return True if *key* suggests a sensitive dimension value."""
-    lower = key.lower()
-    return any(tok in lower for tok in _SENSITIVE_LABEL_TOKENS)
+def _normalize_circuit_breaker_provider(provider: str) -> str:
+    """Keep circuit-breaker provider labels within a closed allowlist."""
+    return provider if provider in _ALLOWED_CIRCUIT_BREAKER_PROVIDERS else "other"
+
+
+# ── Sensitive-field matchers ──────────────────────────────────────────────────
+# Delegated to the canonical redact module — kept here as re-exports for
+# backward compatibility with callers that import from telemetry.
 
 
 def _redact_if_sensitive(label: str, value: object) -> object:
@@ -131,6 +120,13 @@ class TelemetryReport:
     policy_deny_count: int = 0
     policy_escalate_count: int = 0
 
+    # ── Restore checksum / reconciliation (last pass) ────────────────
+    restore_checksum: str = ""
+    restore_checksum_algorithm: str = ""
+    restore_checksum_table_count: int = 0
+    restore_checksum_total_rows: int = 0
+    restore_reconciliation: dict = field(default_factory=dict)
+
     def to_dict(self) -> dict[str, Any]:
         """Return a plain dict safe for JSON serialisation.
 
@@ -148,9 +144,7 @@ class TelemetryReport:
 def _strip_empty(d: dict) -> dict:
     """Remove keys with ``None``, empty lists, or empty dicts for cleaner output."""
     return {
-        k: v
-        for k, v in d.items()
-        if v is not None and v != [] and v != {} and v != ""
+        k: v for k, v in d.items() if v is not None and v != [] and v != {} and v != ""
     }
 
 
@@ -202,6 +196,7 @@ class TelemetryCollector:
         self._collect_scheduler_tasks(report)
         self._collect_queue_depth(report)
         self._collect_content_performance(report)
+        self._collect_restore_reconciliation(report)
 
         if cb_registry is not None:
             self._collect_circuit_breakers(report, cb_registry)
@@ -284,7 +279,9 @@ class TelemetryCollector:
                 ).fetchone()
                 q.total_count = total["cnt"] if total else 0
             except Exception as exc:
-                logger.debug("Telemetry: failed to read queue depth for %s: %s", name, exc)
+                logger.debug(
+                    "Telemetry: failed to read queue depth for %s: %s", name, exc
+                )
 
             report.queues.append(q)
 
@@ -315,14 +312,17 @@ class TelemetryCollector:
             for k, v in metrics.items():
                 safe[k] = _redact_if_sensitive(k, v)
             report.circuit_breakers.append(
-                _strip_empty({**safe, "provider": provider_name})
+                _strip_empty(
+                    {
+                        **safe,
+                        "provider": _normalize_circuit_breaker_provider(provider_name),
+                    }
+                )
             )
 
     # ── Policy engine ────────────────────────────────────────────────
 
-    def _collect_policy_metrics(
-        self, report: TelemetryReport, engine: object
-    ) -> None:
+    def _collect_policy_metrics(self, report: TelemetryReport, engine: object) -> None:
         """Read policy-engine counters via its ``metrics`` property."""
         try:
             m = engine.metrics  # type: ignore[union-attr]
@@ -332,6 +332,47 @@ class TelemetryCollector:
                 report.policy_escalate_count = m.get("escalate_count", 0)
         except Exception as exc:
             logger.debug("Telemetry: policy engine metrics unavailable: %s", exc)
+
+    # ── Restore checksum / reconciliation ────────────────────────────
+
+    def _collect_restore_reconciliation(self, report: TelemetryReport) -> None:
+        """Attach last restore checksum + reconciliation telemetry if available.
+
+        Sourced from :func:`talos_agent.restore.get_last_reconciliation_telemetry`
+        which is populated by :func:`talos_agent.restore.reconcile_after_restore`.
+        Missing telemetry is a no-op (boundary-safe for agents that have not
+        restored yet).
+        """
+        try:
+            from talos_agent.restore import get_last_reconciliation_telemetry
+
+            telemetry = get_last_reconciliation_telemetry()
+        except Exception as exc:
+            logger.debug("Telemetry: restore reconciliation unavailable: %s", exc)
+            return
+
+        if not telemetry:
+            return
+
+        safe: dict[str, object] = {}
+        for key, value in telemetry.items():
+            safe[str(key)] = _redact_if_sensitive(str(key), value)
+
+        report.restore_reconciliation = safe  # type: ignore[assignment]
+        report.restore_checksum = str(safe.get("checksum") or "")
+        report.restore_checksum_algorithm = str(safe.get("checksum_algorithm") or "")
+        try:
+            report.restore_checksum_table_count = int(
+                safe.get("checksum_table_count") or 0
+            )
+        except (TypeError, ValueError):
+            report.restore_checksum_table_count = 0
+        try:
+            report.restore_checksum_total_rows = int(
+                safe.get("checksum_total_rows") or 0
+            )
+        except (TypeError, ValueError):
+            report.restore_checksum_total_rows = 0
 
     # ── Adapter health (optional) ────────────────────────────────────
 

@@ -40,6 +40,7 @@ _CHECKPOINT_TABLES = (
     "loan_repayments",
     "dividends_log",
     "retry_state",
+    "task_failure_history",
 )
 
 
@@ -111,7 +112,6 @@ def atomic_write(output_path: Path, data: bytes, max_size: int) -> None:
                 temporary_path.unlink(missing_ok=True)
 
 
-
 def open_readonly_database(path: Path) -> sqlite3.Connection:
     """Open an existing SQLite database without creating or modifying it."""
 
@@ -123,7 +123,6 @@ def open_readonly_database(path: Path) -> sqlite3.Connection:
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA query_only = ON")
     return connection
-
 
 
 def summarize_database(connection: sqlite3.Connection) -> dict[str, int]:
@@ -171,7 +170,6 @@ def parse_checkpoint(data: bytes) -> dict[str, object]:
         raise ValueError("Checkpoint must contain a top-level JSON object.")
 
     return checkpoint
-
 
 
 @click.group()
@@ -423,8 +421,7 @@ def format_checkpoint_summary(
 
     if tables:
         lines.extend(
-            f"  {table_name}: {row_count}"
-            for table_name, row_count in tables.items()
+            f"  {table_name}: {row_count}" for table_name, row_count in tables.items()
         )
     else:
         lines.append("  none")
@@ -534,6 +531,11 @@ def ensure_distinct_paths(source_path: Path, output_path: Path) -> None:
     help="Skip invariant checks.",
 )
 @click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Preview restore as a privacy-safe state diff without modifying active state.",
+)
+@click.option(
     "--json",
     "as_json",
     is_flag=True,
@@ -545,6 +547,7 @@ def restore_checkpoint(
     schema_version: int,
     max_size: int,
     no_verify_invariants: bool,
+    dry_run: bool,
     as_json: bool,
 ) -> None:
     """Restore agent state through transactional staging, validation, and rollback safety."""
@@ -575,6 +578,7 @@ def restore_checkpoint(
             allowed_schema_versions={validated_schema_version},
             require_agent_match=True,
             verify_invariants=not no_verify_invariants,
+            dry_run=dry_run,
         )
 
         res = perform_staged_restore_sync(
@@ -590,13 +594,50 @@ def restore_checkpoint(
                 "schema_version": res.schema_version,
                 "tables_restored": res.tables_restored,
                 "committed": res.committed,
+                "dry_run": res.dry_run,
                 "preflight_passed": res.preflight_passed,
                 "invariants_passed": res.invariants_passed,
                 "duration_ms": res.duration_ms,
             }
+            if res.state_diff is not None:
+                output_dict["state_diff"] = res.state_diff.to_dict()
             click.echo(json.dumps(output_dict, indent=2))
+        elif dry_run:
+            click.echo(
+                f"Dry-run restore for agent '{validated_agent_id}' "
+                f"completed in {res.duration_ms}ms (active state unchanged)"
+            )
+            if res.state_diff is None:
+                click.echo("State diff: unavailable")
+            else:
+                click.echo(
+                    f"Rows before={res.state_diff.total_rows_before} "
+                    f"after={res.state_diff.total_rows_after}"
+                )
+                click.echo("Changed tables:")
+                changed = (
+                    res.state_diff.tables_changed
+                    or res.state_diff.tables_added
+                    or res.state_diff.tables_removed
+                )
+                if changed:
+                    for tbl in changed:
+                        entry = next(
+                            (t for t in res.state_diff.tables if t.table == tbl), None
+                        )
+                        if entry is None:
+                            click.echo(f"  {tbl}")
+                        else:
+                            click.echo(
+                                f"  {tbl}: {entry.before_count} -> {entry.after_count} "
+                                f"(delta={entry.delta:+d})"
+                            )
+                else:
+                    click.echo("  none")
         else:
-            click.echo(f"Successfully restored checkpoint for agent '{validated_agent_id}' in {res.duration_ms}ms")
+            click.echo(
+                f"Successfully restored checkpoint for agent '{validated_agent_id}' in {res.duration_ms}ms"
+            )
             click.echo("Tables restored:")
             if res.tables_restored:
                 for tbl, cnt in res.tables_restored.items():
@@ -614,7 +655,14 @@ def restore_checkpoint(
             str(exc),
             CheckpointExitCode.VALIDATION_ERROR,
         ) from exc
-    except (StagingError, InvariantError, RollbackError, PermissionError, OSError, sqlite3.Error) as exc:
+    except (
+        StagingError,
+        InvariantError,
+        RollbackError,
+        PermissionError,
+        OSError,
+        sqlite3.Error,
+    ) as exc:
         raise CheckpointCLIError(
             f"Restore failed: {exc}",
             CheckpointExitCode.IO_ERROR,
@@ -724,26 +772,34 @@ def drill_checkpoint(
 
         if as_json:
             import json
-            click.echo(json.dumps({
-                "timestamp": report.timestamp,
-                "total": report.total,
-                "passed": report.passed,
-                "failed": report.failed,
-                "duration_ms": report.duration_ms,
-                "report_path": str(report_path),
-                "scenarios": [
+
+            click.echo(
+                json.dumps(
                     {
-                        "scenario": s.scenario,
-                        "passed": s.passed,
-                        "duration_ms": s.duration_ms,
-                        "detail": s.detail,
-                        "error": s.error,
-                    }
-                    for s in report.scenarios
-                ],
-            }, indent=2))
+                        "timestamp": report.timestamp,
+                        "total": report.total,
+                        "passed": report.passed,
+                        "failed": report.failed,
+                        "duration_ms": report.duration_ms,
+                        "report_path": str(report_path),
+                        "scenarios": [
+                            {
+                                "scenario": s.scenario,
+                                "passed": s.passed,
+                                "duration_ms": s.duration_ms,
+                                "detail": s.detail,
+                                "error": s.error,
+                            }
+                            for s in report.scenarios
+                        ],
+                    },
+                    indent=2,
+                )
+            )
         else:
-            click.echo(f"Restore drill complete: {report.passed}/{report.total} passed in {report.duration_ms}ms")
+            click.echo(
+                f"Restore drill complete: {report.passed}/{report.total} passed in {report.duration_ms}ms"
+            )
             click.echo(f"Report saved to {report_path}")
             if report.failed > 0:
                 click.echo()
@@ -767,4 +823,3 @@ def drill_checkpoint(
             f"Drill failed: {exc}",
             CheckpointExitCode.IO_ERROR,
         ) from exc
-

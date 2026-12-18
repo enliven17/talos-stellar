@@ -1,12 +1,13 @@
+import { withRequestId } from "@/lib/with-request-id";
 import { NextRequest } from "next/server";
 import { verifyAdminKey } from "@/lib/admin-auth";
-import { getJob, requestCancel } from "@/lib/jobs";
+import { CancellationConflictError, getJob, requestCancel } from "@/lib/jobs";
 
 // POST /api/admin/jobs/:id/cancel — cooperative cancellation. A pending job
 // is cancelled immediately; a leased (in-flight) job is flagged and stops
 // on its next heartbeat() call inside the handler — cancellation of running
 // work is best-effort, not instant, since we don't kill handler code.
-export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+async function _POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const auth = verifyAdminKey(request);
   if (!auth.ok) return auth.response;
 
@@ -23,7 +24,12 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       { status: 409 },
     );
   } catch (err) {
+    if (err instanceof CancellationConflictError) {
+      return Response.json({ error: err.message, code: err.code }, { status: 409 });
+    }
     console.error("[admin/jobs/:id/cancel POST]", err);
     return Response.json({ error: "Internal server error" }, { status: 500 });
   }
 }
+
+export const POST = withRequestId(_POST);

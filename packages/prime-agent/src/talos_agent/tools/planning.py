@@ -14,13 +14,16 @@ plan_purchase        — emit a canonical dry-run purchase plan (no writes)
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import logging
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from talos_agent.tools import context as _context
 from talos_agent.tools.registry import tool
 
 if TYPE_CHECKING:
@@ -34,6 +37,12 @@ if TYPE_CHECKING:
 _api: TalosAPIClient = None  # type: ignore[assignment]
 _db: LocalDB = None  # type: ignore[assignment]
 _settings: Settings = None  # type: ignore[assignment]
+
+
+def _deps():
+    """This agent's dependencies: the bound ToolContext, else this module's globals."""
+    return _context.resolve(globals())
+
 
 # ---------------------------------------------------------------------------
 # Validation constants
@@ -127,19 +136,19 @@ class ProviderNormalized:
     # Pricing
     price_usdc: float
     currency: str
-    price_valid: bool          # within (MIN_PRICE_USDC, MAX_PRICE_USDC]
+    price_valid: bool  # within (MIN_PRICE_USDC, MAX_PRICE_USDC]
 
     # Chain support
     chains: list[str]
-    chain_supported: bool      # at least one chain in SUPPORTED_CHAINS
+    chain_supported: bool  # at least one chain in SUPPORTED_CHAINS
 
     # Schema completeness
-    schema_complete: bool      # all REQUIRED_SERVICE_KEYS present + non-empty
+    schema_complete: bool  # all REQUIRED_SERVICE_KEYS present + non-empty
 
     # Candidate flags (set by CandidateMarker)
-    is_stale: bool = False           # price out of bounds or data looks stale
-    is_incomplete: bool = False      # missing required fields
-    is_unverified: bool = False      # talos_id format suspicious / identity unconfirmed
+    is_stale: bool = False  # price out of bounds or data looks stale
+    is_incomplete: bool = False  # missing required fields
+    is_unverified: bool = False  # talos_id format suspicious / identity unconfirmed
     is_policy_ineligible: bool = False  # violates agent spend policy
 
     # Evidence bag: human-readable reasons for each flag
@@ -173,7 +182,7 @@ class DryRunPlan:
 
     # Planning metadata
     assumptions: list[str]
-    confidence: float          # 0.0–1.0
+    confidence: float  # 0.0–1.0
     estimated_cost_usdc: float
 
     # Budget context (read from DB, never mutated)
@@ -182,10 +191,10 @@ class DryRunPlan:
     budget_headroom_usdc: float
 
     # Digest for plan identity / caching
-    plan_digest: str           # sha256 hex of canonical JSON
+    plan_digest: str  # sha256 hex of canonical JSON
 
     # Timestamp
-    planned_at: str            # ISO-8601 UTC
+    planned_at: str  # ISO-8601 UTC
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -249,8 +258,7 @@ class ProviderNormalizer:
 
         # Schema completeness: all required keys must be present + truthy
         schema_complete = all(
-            raw.get(k) not in (None, "", 0, [])
-            for k in REQUIRED_SERVICE_KEYS
+            raw.get(k) not in (None, "", 0, []) for k in REQUIRED_SERVICE_KEYS
         )
 
         return ProviderNormalized(
@@ -331,7 +339,9 @@ class CandidateMarker:
         """Flag providers with missing or empty required fields."""
         if not p.schema_complete:
             p.is_incomplete = True
-            p.evidence.append("schema_incomplete: one or more required fields are missing or empty")
+            p.evidence.append(
+                "schema_incomplete: one or more required fields are missing or empty"
+            )
         if not p.talos_id:
             p.is_incomplete = True
             p.evidence.append("missing_talos_id")
@@ -444,13 +454,15 @@ class PlanEmitter:
         ineligible = [p for p in providers if not p.is_eligible()]
 
         # Rank eligible providers: exact/partial service-name match first,
-        # then by ascending price (cheapest first within same relevance tier).
+        # then by ascending price (cheapest first within same relevance tier),
+        # then deterministically by talos_id and service_name so discovery
+        # order never affects ranking or plan_digest.
         target_lower = target_service.strip().lower()
 
-        def _rank_key(p: ProviderNormalized) -> tuple[int, float]:
+        def _rank_key(p: ProviderNormalized) -> tuple[int, float, str, str, str]:
             name_lower = p.service_name.lower()
             relevance = 0 if (target_lower and target_lower in name_lower) else 1
-            return (relevance, p.price_usdc)
+            return (relevance, p.price_usdc, p.talos_id, name_lower, p.service_name)
 
         ranked_eligible = sorted(eligible, key=_rank_key)
 
@@ -605,17 +617,17 @@ def _read_budget_context() -> tuple[float, float, float]:
     approval_threshold = 10.0
 
     try:
-        if _db is not None:
-            config = _db.get_talos_config()
+        if _deps().db is not None:
+            config = _deps().db.get_talos_config()
             if config:
                 gtm_budget = float(config.get("gtmBudget", DEFAULT_GTM_BUDGET))
-            spent_this_period = float(_db.get_spending_period(30))
+            spent_this_period = float(_deps().db.get_spending_period(30))
     except Exception:  # noqa: BLE001, S110  # planning must never crash; defaults are safe
         pass
 
     try:
-        if _settings is not None:
-            approval_threshold = float(_settings.approval_threshold)
+        if _deps().settings is not None:
+            approval_threshold = float(_deps().settings.approval_threshold)
     except Exception:  # noqa: BLE001, S110
         pass
 
@@ -625,19 +637,43 @@ def _read_budget_context() -> tuple[float, float, float]:
 async def _fetch_services(category: str, target: str) -> list[dict[str, Any]]:
     """Fetch services from the API.  Uses only the read-only discover_services endpoint."""
     # Explicitly assert no forbidden method is called
-    _assert_read_only("discover_services")  # will NOT raise — discover_services is allowed
+    _assert_read_only(
+        "discover_services"
+    )  # will NOT raise — discover_services is allowed
     # The check above is a no-op for allowed methods; the real guard is below
     # ensuring we never call any mutating method inside this module.
-    if _api is None:
+    if _deps().api is None:
         return []
     try:
-        services = await _api.discover_services(
+        services = await _deps().api.discover_services(
             category=category or None,
             target=target or None,
         )
         return services if isinstance(services, list) else []
     except Exception:  # noqa: BLE001  # network errors fall back to empty list
         return []
+
+
+def _record_planner_cancellation(tool_name: str, phase: str) -> None:
+    """Best-effort durable log of a planner cancellation.
+
+    Never raises — the cancellation itself must not be masked.
+    Privacy: only the tool name and phase are recorded; no secrets,
+    seeds, payment proofs, or sensitive media are logged.
+    """
+    try:
+        if _deps().db is not None:
+            _deps().db.add_activity(
+                "planner_cancelled",
+                f"Planner tool '{tool_name}' cancelled during {phase}",
+                "system",
+            )
+    except Exception:  # noqa: BLE001
+        pass
+    logging.getLogger(__name__).info(
+        "planner_cancelled",
+        extra={"tool": tool_name, "phase": phase},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -736,7 +772,11 @@ async def plan_purchase(
         plan_digest           sha256 of canonical plan JSON
         planned_at            ISO-8601 UTC timestamp
     """
-    raw_services = await _fetch_services(category, target_service)
+    try:
+        raw_services = await _fetch_services(category, target_service)
+    except asyncio.CancelledError:
+        _record_planner_cancellation("plan_purchase", "service_fetch")
+        raise
 
     gtm_budget, spent, approval_threshold = _read_budget_context()
     normalizer = ProviderNormalizer()
