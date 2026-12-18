@@ -43,6 +43,8 @@ import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { tlsQuotaConfigs, tlsQuotaScopeUsage, tlsQuotaUsage } from "@/db/schema";
 import { VALID_SCOPES, type Scope } from "@/lib/api-scopes";
 import type { db as appDb } from "@/db";
+import { logger } from "@/lib/logger";
+import type { OperationClass } from "@/lib/rate-limit-store";
 import {
   computeRetryAfterSeconds,
   formatResetEpochSeconds,
@@ -101,6 +103,14 @@ export type QuotaResource =
 
 /** Window granularity options. */
 export type WindowSize = "hourly" | "daily" | "monthly";
+
+/** Options for checkAndIncrementQuota, including operationClass and grace overrides. */
+export interface CheckQuotaOptions {
+  operationClass?: OperationClass;
+  graceTtlMs?: number;
+}
+
+export const DEFAULT_QUOTA_STORE_GRACE_TTL_MS = 60_000;
 
 /** API scopes that can appear in usage breakdowns. `admin` is an authorization
  * grant, not a resource scope, so it is intentionally not a usage bucket. */
@@ -328,6 +338,114 @@ export async function resolveQuotaConfig(
   };
 }
 
+// ─── Outage state tracking for quota store ───────────────────────────────────
+
+let _quotaStoreOutageStartTime: number | null = null;
+let _quotaStoreConsecutiveFailures = 0;
+
+/** Read current quota store outage status. */
+export function getQuotaStoreOutageStatus(): {
+  isOutage: boolean;
+  outageDurationMs: number;
+  consecutiveFailures: number;
+} {
+  const isOutage = _quotaStoreConsecutiveFailures > 0;
+  const outageDurationMs = _quotaStoreOutageStartTime ? Date.now() - _quotaStoreOutageStartTime : 0;
+  return { isOutage, outageDurationMs, consecutiveFailures: _quotaStoreConsecutiveFailures };
+}
+
+/** Reset quota store outage tracking (used in tests). */
+export function _resetQuotaStoreOutage(): void {
+  _quotaStoreOutageStartTime = null;
+  _quotaStoreConsecutiveFailures = 0;
+}
+
+function recordQuotaStoreSuccess(): void {
+  if (_quotaStoreOutageStartTime !== null || _quotaStoreConsecutiveFailures > 0) {
+    logger.info(
+      { previousFailures: _quotaStoreConsecutiveFailures },
+      "quota: store connection recovered from outage",
+    );
+    _quotaStoreOutageStartTime = null;
+    _quotaStoreConsecutiveFailures = 0;
+  }
+}
+
+function handleQuotaStoreFailure(
+  err: unknown,
+  talosId: string,
+  resource: QuotaResource,
+  opClass: OperationClass,
+  graceTtlMs: number,
+  fallbackLimit: number,
+  fallbackWindowSize: WindowSize,
+  clock: Date | number | undefined,
+): QuotaResult {
+  if (_quotaStoreOutageStartTime === null) {
+    _quotaStoreOutageStartTime = Date.now();
+  }
+  _quotaStoreConsecutiveFailures += 1;
+  const outageDurationMs = Date.now() - _quotaStoreOutageStartTime;
+
+  logger.warn(
+    {
+      err,
+      talosId,
+      resource,
+      opClass,
+      outageDurationMs,
+      consecutiveFailures: _quotaStoreConsecutiveFailures,
+    },
+    "quota: store unavailable, evaluating bounded grace outage policy",
+  );
+
+  const { resetAt } = computeQuotaWindow(clock ?? new Date(), fallbackWindowSize);
+  const closed = (explanation: string): QuotaResult => ({
+    ok: false,
+    limit: fallbackLimit,
+    remaining: 0,
+    used: fallbackLimit,
+    resetAt,
+    resource,
+    windowSize: fallbackWindowSize,
+    policy: "platform",
+    explanation,
+    incremented: false,
+  });
+
+  // Payment and privileged paths are strictly fail-closed during verified outages
+  if (opClass === "payment" || opClass === "privileged" || resource === "job_writes" || resource === "revenue_writes") {
+    logger.error(
+      { talosId, resource, opClass, outageDurationMs },
+      "quota: fail-closed enforced for payment/privileged path during store outage",
+    );
+    return closed("Quota store unavailable; payment and privileged requests fail closed.");
+  }
+
+  // Bounded grace window check
+  if (outageDurationMs > graceTtlMs) {
+    logger.error(
+      { talosId, resource, opClass, outageDurationMs, graceTtlMs },
+      "quota: outage exceeded bounded grace period, failing closed",
+    );
+    return closed("Quota store unavailable beyond the grace period; failing closed.");
+  }
+
+  // Within bounded grace period for standard/read/SSE operations: fail open
+  return {
+    ok: true,
+    limit: fallbackLimit,
+    remaining: 1,
+    used: 0,
+    resetAt,
+    resource,
+    windowSize: fallbackWindowSize,
+    policy: "platform",
+    explanation: "Quota store unavailable; admitted within the bounded grace period.",
+    incremented: false,
+  };
+}
+
 // ─── Core check + increment ──────────────────────────────────────────────────
 
 /**
@@ -342,26 +460,55 @@ export async function resolveQuotaConfig(
  * @param db       Drizzle DB instance
  * @param talosId  Agent being checked
  * @param resource Resource being consumed
- * @param scopeOrClock Optional per-scope label, or an injected clock
+ * @param scopeOrClock Optional per-scope label, an injected clock, or options
  * @param clock       Optional injected clock when a scope is provided
+ * @param options     Operation class and outage grace overrides
  * @returns        QuotaResult describing the outcome
  */
 export async function checkAndIncrementQuota(
   db: Db,
   talosId: string,
   resource: QuotaResource,
-  scopeOrClock: QuotaScope | Date | number = quotaScopeForResource(resource),
+  scopeOrClock: QuotaScope | Date | number | CheckQuotaOptions = quotaScopeForResource(resource),
   clock?: Date | number,
+  options?: CheckQuotaOptions,
 ): Promise<QuotaResult> {
-  const config = await resolveQuotaConfig(db, talosId, resource);
-  const scope = typeof scopeOrClock === "string" ? scopeOrClock : quotaScopeForResource(resource);
-  const effectiveClock = typeof scopeOrClock === "string" ? clock : scopeOrClock;
+  const isOptions =
+    typeof scopeOrClock === "object" && scopeOrClock !== null && !(scopeOrClock instanceof Date);
+  const opts: CheckQuotaOptions | undefined = isOptions ? (scopeOrClock as CheckQuotaOptions) : options;
+  const scopeArg = isOptions ? quotaScopeForResource(resource) : (scopeOrClock as QuotaScope | Date | number);
+  const scope = typeof scopeArg === "string" ? scopeArg : quotaScopeForResource(resource);
+  const effectiveClock = typeof scopeArg === "string" ? clock : scopeArg;
+
+  // Infer operation class: explicit option takes precedence, otherwise job_writes/revenue_writes default to payment
+  const opClass: OperationClass =
+    opts?.operationClass ??
+    (resource === "job_writes" || resource === "revenue_writes"
+      ? "payment"
+      : resource === "sse_connections"
+      ? "read"
+      : "standard");
+
+  const envGrace = process.env.QUOTA_STORE_GRACE_TTL_MS
+    ? parseInt(process.env.QUOTA_STORE_GRACE_TTL_MS, 10) || DEFAULT_QUOTA_STORE_GRACE_TTL_MS
+    : DEFAULT_QUOTA_STORE_GRACE_TTL_MS;
+  const graceTtlMs = opts?.graceTtlMs ?? envGrace;
+
+  let config: QuotaConfig;
+  try {
+    config = await resolveQuotaConfig(db, talosId, resource);
+  } catch (err) {
+    // An unsafe configured limit is a configuration error, not a store outage.
+    if (err instanceof QuotaConfigError) throw err;
+    return handleQuotaStoreFailure(err, talosId, resource, opClass, graceTtlMs, 10_000, "daily", effectiveClock);
+  }
   const breakdownScope = QUOTA_SCOPES.includes(scope) ? scope : quotaScopeForResource(resource);
   const boundaries = computeQuotaWindow(effectiveClock ?? new Date(), config.windowSize);
   const now = typeof effectiveClock === "number" ? new Date(effectiveClock) : effectiveClock ?? new Date();
   const policy = config.talosId === talosId ? "agent" : "platform";
 
   if (!config.enabled) {
+    recordQuotaStoreSuccess();
     // No-write path: disabled quotas must not touch tls_quota_usage.
     return {
       ok: true,
@@ -378,23 +525,38 @@ export async function checkAndIncrementQuota(
   }
 
   // Atomic upsert: increment counter, create row on first use within window
-  const [row] = await db
-    .insert(tlsQuotaUsage)
-    .values({
+  let row: { count: number } | undefined;
+  try {
+    [row] = await db
+      .insert(tlsQuotaUsage)
+      .values({
+        talosId,
+        resource,
+        windowStart: boundaries.windowStart,
+        count: 1,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: [tlsQuotaUsage.talosId, tlsQuotaUsage.resource, tlsQuotaUsage.windowStart],
+        set: {
+          count: sql`${tlsQuotaUsage.count} + 1`,
+          updatedAt: sql`now()`,
+        },
+      })
+      .returning({ count: tlsQuotaUsage.count });
+  } catch (err) {
+    return handleQuotaStoreFailure(
+      err,
       talosId,
       resource,
-      windowStart: boundaries.windowStart,
-      count: 1,
-      updatedAt: now,
-    })
-    .onConflictDoUpdate({
-      target: [tlsQuotaUsage.talosId, tlsQuotaUsage.resource, tlsQuotaUsage.windowStart],
-      set: {
-        count: sql`${tlsQuotaUsage.count} + 1`,
-        updatedAt: sql`now()`,
-      },
-    })
-    .returning({ count: tlsQuotaUsage.count });
+      opClass,
+      graceTtlMs,
+      config.maxCount,
+      config.windowSize,
+      effectiveClock,
+    );
+  }
+  recordQuotaStoreSuccess();
 
   const used = row?.count ?? 1;
 
