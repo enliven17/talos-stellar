@@ -53,7 +53,11 @@ def discover_agent_databases(directory: Path = APP_DIR) -> list[Path]:
     default = directory / "talos-agent.db"
     if default.is_file() and not default.is_symlink():
         paths.append(default)
-    paths.extend(path for path in sorted(directory.glob("agent-*.db")) if path.is_file() and not path.is_symlink())
+    paths.extend(
+        path
+        for path in sorted(directory.glob("agent-*.db"))
+        if path.is_file() and not path.is_symlink()
+    )
     return paths
 
 
@@ -75,16 +79,29 @@ def check_agent_database(path: Path) -> AgentIntegrityReport:
         quick = str(conn.execute("PRAGMA quick_check").fetchone()[0])
         fk_errors = len(conn.execute("PRAGMA foreign_key_check").fetchall())
         schema_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")}
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
         missing_tables = tuple(sorted(set(_REQUIRED_COLUMNS) - tables))
         missing_columns: list[str] = []
         for table, required in _REQUIRED_COLUMNS.items():
             if table not in tables:
                 continue
             columns = {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
-            missing_columns.extend(f"{table}.{column}" for column in set(required) - columns)
+            missing_columns.extend(
+                f"{table}.{column}" for column in set(required) - columns
+            )
 
-        healthy = quick.lower() == "ok" and fk_errors == 0 and not missing_tables and not missing_columns and schema_version >= _latest_schema_version()
+        healthy = (
+            quick.lower() == "ok"
+            and fk_errors == 0
+            and not missing_tables
+            and not missing_columns
+            and schema_version >= _latest_schema_version()
+        )
         return AgentIntegrityReport(
             agent_id=agent_id,
             path=str(path),
@@ -94,10 +111,19 @@ def check_agent_database(path: Path) -> AgentIntegrityReport:
             foreign_key_errors=fk_errors,
             missing_tables=missing_tables,
             missing_columns=tuple(sorted(missing_columns)),
-            error=(f"schema version {schema_version} is older than {_latest_schema_version()}" if schema_version < _latest_schema_version() else None),
+            error=(
+                f"schema version {schema_version} is older than {_latest_schema_version()}"
+                if schema_version < _latest_schema_version()
+                else None
+            ),
         )
     except (OSError, sqlite3.Error) as exc:
-        return AgentIntegrityReport(agent_id=agent_id, path=str(path), status="error", error=f"{type(exc).__name__}: {exc}")
+        return AgentIntegrityReport(
+            agent_id=agent_id,
+            path=str(path),
+            status="error",
+            error=f"{type(exc).__name__}: {exc}",
+        )
     finally:
         if conn is not None:
             conn.close()
@@ -108,4 +134,9 @@ def check_agent_databases(directory: Path = APP_DIR) -> list[AgentIntegrityRepor
     return [check_agent_database(path) for path in discover_agent_databases(directory)]
 
 
-__all__ = ["AgentIntegrityReport", "check_agent_database", "check_agent_databases", "discover_agent_databases"]
+__all__ = [
+    "AgentIntegrityReport",
+    "check_agent_database",
+    "check_agent_databases",
+    "discover_agent_databases",
+]

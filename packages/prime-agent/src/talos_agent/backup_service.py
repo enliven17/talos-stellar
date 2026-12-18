@@ -54,6 +54,7 @@ import shutil
 import sqlite3
 import stat
 import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -64,7 +65,7 @@ import structlog
 
 from talos_agent.config import APP_DIR
 from talos_agent.crypto import decrypt_with_password, encrypt_with_password
-from talos_agent.db import _MIGRATIONS, get_db_path
+from talos_agent.db import _MIGRATIONS
 
 log = structlog.get_logger(__name__)
 
@@ -76,6 +77,13 @@ BACKUP_ENCRYPTION_LABEL = "AES-256-GCM#PBKDF2-SHA256#200000"
 # against accidental disk-fill from rogue input.
 MAX_PLAINTEXT_BYTES = 10 * 1024 * 1024
 
+# Cap decompressed restore bytes: independently enforce a ceiling on the
+# cumulative size of all files extracted during restore. This prevents a
+# maliciously crafted artifact (compressed bomb, recursive expansion, or
+# manifest lying about file sizes) from exhausting disk or memory during
+# extraction. Set to match MAX_PLAINTEXT_BYTES so restore honors the same
+# envelope limit that backup enforces at creation time.
+MAX_DECOMPRESSED_RESTORE_BYTES = MAX_PLAINTEXT_BYTES
 # Every restored database must contain these core tables and columns before
 # it is allowed to replace live agent state.  Additional tables are fine:
 # this is a compatibility floor, not an exact-schema match.
@@ -240,6 +248,7 @@ def _get_schema_version(db_path: Path) -> int:
 def _get_current_schema_version() -> int:
     """Get the current schema version from the migrations module."""
     from talos_agent.db.migrations import _MIGRATIONS
+
     return max(m[0] for m in _MIGRATIONS)
 
 
@@ -275,7 +284,9 @@ def check_schema_compatibility(
             ),
         }
 
-    required_migrations = list(range(backup_schema_version + 1, current_schema_version + 1))
+    required_migrations = list(
+        range(backup_schema_version + 1, current_schema_version + 1)
+    )
     return {
         "compatible": True,
         "backup_schema_version": backup_schema_version,
@@ -424,6 +435,7 @@ def _get_active_db_path(agent_id: str | None = None) -> Path:
     """Return the active db path, honoring monkeypatched APP_DIR in backup_service or db."""
     try:
         from talos_agent.db import get_db_path
+
         p = get_db_path(agent_id)
         if not p.exists() and APP_DIR != Path("~/.talos-agent").expanduser():
             alt = APP_DIR / (f"agent-{agent_id}.db" if agent_id else "talos-agent.db")
@@ -740,6 +752,36 @@ def prune_backups(
     return deleted
 
 
+def preview_database_retention(
+    db_path: Path | None = None,
+    agent_id: str | None = None,
+    *,
+    record_class: str | None = None,
+    cutoff_iso: str | None = None,
+):
+    """Preview local SQLite database retention candidates grouped by record class (#1451).
+
+    Reads directly from the specified database (or default/per-agent DB) without modifying
+    or deleting any rows.
+    """
+    from talos_agent.db.facade import LocalDB
+    from talos_agent.db.retention import preview_state_retention
+
+    target = db_path or _get_active_db_path(agent_id)
+    if not target.exists():
+        raise BackupError(f"Database not found at {target}", code="BAD_INPUT")
+
+    db = LocalDB(path=target)
+    try:
+        return preview_state_retention(
+            db._conn,
+            record_class_filter=record_class,
+            cutoff_iso=cutoff_iso,
+        )
+    finally:
+        db.close()
+
+
 # ────────────────────────────────────────────────────────────────────
 # Verify
 # ────────────────────────────────────────────────────────────────────
@@ -951,7 +993,9 @@ def restore_backup(
     # This prevents unsupported downgrades without changing local state.
     schema_compat = verified.database.get("schemaCompatibility", {})
     for compat in schema_compat.values():
-        if not compat.get("compatible", True) and compat.get("unsupported_downgrade", False):
+        if not compat.get("compatible", True) and compat.get(
+            "unsupported_downgrade", False
+        ):
             raise BackupError(
                 f"Unsupported schema downgrade: {compat['message']}",
                 code="UNSUPPORTED_DOWNGRADE",
@@ -979,11 +1023,7 @@ def restore_backup(
     #                                not specify a target agent)
     # Never mixes state silently: mismatch fails closed.
     archive_agent_id = payload.get("agent_id")
-    if (
-        agent_id
-        and archive_agent_id
-        and agent_id != archive_agent_id
-    ):
+    if agent_id and archive_agent_id and agent_id != archive_agent_id:
         if not allow_agent_mismatch:
             raise BackupError(
                 f"Archive agent_id {archive_agent_id!r} does not match "
@@ -1006,6 +1046,7 @@ def restore_backup(
         )
         try:
             placed: list[tuple[Path, Path, int]] = []
+            cumulative_decompressed_bytes = 0
             target_paths: set[Path] = set()
             for name, meta in files_meta.items():
                 safe = _safe_filename(name)
@@ -1021,7 +1062,7 @@ def restore_backup(
                         code="BAD_INPUT",
                     )
                 raw = _b64_decode(body[safe])
-                
+
                 # Bound decompressed bytes independently of archive size.
                 # Check cumulative size BEFORE writing to disk to fail fast.
                 cumulative_decompressed_bytes += len(raw)
@@ -1031,7 +1072,7 @@ def restore_backup(
                         f"MAX_DECOMPRESSED_RESTORE_BYTES={MAX_DECOMPRESSED_RESTORE_BYTES}B",
                         code="BAD_INPUT",
                     )
-                
+
                 expected_sha = meta.get("sha256")
                 expected_size = meta.get("size_bytes")
                 if expected_sha:
@@ -1046,10 +1087,30 @@ def restore_backup(
                         f"Size mismatch for {safe}: expected {expected_size} got {len(raw)}",
                         code="BAD_INPUT",
                     )
-                # Place the file under `target_root/<relative-name>`.
+
                 rel = safe[len("db/") :]
-                target = (target_root / rel).resolve()
-                if not str(target).startswith(str(target_root.resolve())):
+                source_agent_id = _agent_id_from_db_name(rel)
+                if (
+                    expected_agent_id
+                    and source_agent_id
+                    and source_agent_id != expected_agent_id
+                ):
+                    raise BackupError(
+                        f"Artifact database belongs to agent {source_agent_id!r}, not "
+                        f"{expected_agent_id!r}",
+                        code="IDENTITY_MISMATCH",
+                    )
+
+                # An explicit --agent-id selects the destination database; an
+                # unqualified restore keeps using the artifact's filename as
+                # before (backwards compatible).
+                target_name = (
+                    f"agent-{expected_agent_id}.db"
+                    if expected_agent_id
+                    else Path(rel).name
+                )
+                target = (target_root / target_name).resolve()
+                if not target.is_relative_to(target_root.resolve()):
                     raise BackupError(
                         f"Refusing restore target outside restore_root: {target}",
                         code="BAD_INPUT",
@@ -1156,15 +1217,305 @@ async def trigger_web_backup(
     return response.json()
 
 
+# ────────────────────────────────────────────────────────────────────
+# Resumable chunked-archive verification (#1569)
+# ────────────────────────────────────────────────────────────────────
+#
+# An archive directory holds encrypted ``*.chunk`` files, each with a
+# ``<name>.meta`` JSON sidecar carrying its ``sha256``. Verification only
+# hashes ciphertext bytes, so no passphrase is needed. Progress is saved
+# after every chunk so an interrupted run resumes where it stopped; the
+# progress file holds only the archive path, chunk filenames and a timestamp.
+
+
+# ── Chunk result ──────────────────────────────────────────────────────────────
+
+
+@dataclass
+class ChunkResult:
+    """Verification outcome for one archive chunk."""
+
+    filename: str
+    """Chunk file name (not full path — basename only)."""
+
+    status: str  # "pass" | "fail" | "missing_meta"
+    """Verification status for this chunk."""
+
+    detail: str = ""
+    """Human-readable explanation, e.g. the expected vs actual checksum."""
+
+    def to_dict(self) -> dict:
+        return {"filename": self.filename, "status": self.status, "detail": self.detail}
+
+
+# ── Verification result ───────────────────────────────────────────────────────
+
+
+@dataclass
+class VerificationResult:
+    """Aggregate result of a (possibly resumed) verification pass."""
+
+    archive_dir: str
+    """Absolute path of the archive directory."""
+
+    total_chunks: int = 0
+    """Total number of chunk files found in the archive."""
+
+    chunks_verified: int = 0
+    """Chunks that passed verification (this run + prior runs via resume)."""
+
+    chunks_failed: int = 0
+    """Chunks that failed verification."""
+
+    chunks_skipped: int = 0
+    """Chunks skipped because they were already verified in a prior run."""
+
+    chunk_results: list[ChunkResult] = field(default_factory=list)
+    """Per-chunk outcomes for the current run only."""
+
+    completed: bool = False
+    """``True`` when every chunk in the archive has been verified."""
+
+    generated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+    def to_dict(self) -> dict:
+        return {
+            "archive_dir": self.archive_dir,
+            "total_chunks": self.total_chunks,
+            "chunks_verified": self.chunks_verified,
+            "chunks_failed": self.chunks_failed,
+            "chunks_skipped": self.chunks_skipped,
+            "chunk_results": [r.to_dict() for r in self.chunk_results],
+            "completed": self.completed,
+            "generated_at": self.generated_at.isoformat(),
+        }
+
+
+# ── Progress state ────────────────────────────────────────────────────────────
+
+
+@dataclass
+class _ProgressState:
+    archive_dir: str
+    chunks_verified: list[str] = field(default_factory=list)
+    chunks_failed: list[str] = field(default_factory=list)
+    last_updated: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "archive_dir": self.archive_dir,
+            "chunks_verified": self.chunks_verified,
+            "chunks_failed": self.chunks_failed,
+            "last_updated": self.last_updated,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "_ProgressState":
+        return cls(
+            archive_dir=data.get("archive_dir", ""),
+            chunks_verified=data.get("chunks_verified", []),
+            chunks_failed=data.get("chunks_failed", []),
+            last_updated=data.get("last_updated", ""),
+        )
+
+
+# ── Verifier ──────────────────────────────────────────────────────────────────
+
+_DEFAULT_CHUNK_GLOB = "*.chunk"
+_META_SUFFIX = ".meta"
+
+
+class BackupVerifier:
+    """Verifies encrypted archive chunks without restoring them.
+
+    Parameters
+    ----------
+    archive_dir:
+        Directory containing ``.chunk`` files and their ``.meta`` sidecars.
+    progress_dir:
+        Directory where the bounded progress file is stored.  Created if it
+        does not exist.  Must not be inside ``archive_dir``.
+    chunk_glob:
+        Glob pattern used to discover chunk files (default: ``"*.chunk"``).
+    hasher_factory:
+        Callable that returns a new hashlib-compatible hash object.  Defaults
+        to ``hashlib.sha256``.  Injected for testing without real files.
+    read_bytes:
+        Callable ``(path: Path) -> bytes`` used to read chunk content.
+        Defaults to ``Path.read_bytes``.  Injected for testing.
+    """
+
+    def __init__(
+        self,
+        archive_dir: str | Path,
+        progress_dir: str | Path,
+        chunk_glob: str = _DEFAULT_CHUNK_GLOB,
+        hasher_factory: Callable[[], Any] = hashlib.sha256,
+        read_bytes: Callable[[Path], bytes] | None = None,
+    ) -> None:
+        self._archive_dir = Path(archive_dir)
+        self._progress_dir = Path(progress_dir)
+        self._chunk_glob = chunk_glob
+        self._hasher_factory = hasher_factory
+        self._read_bytes: Callable[[Path], bytes] = read_bytes or (
+            lambda p: p.read_bytes()
+        )
+
+    # ── Progress file I/O ─────────────────────────────────────
+
+    def _progress_path(self) -> Path:
+        name = f"verify-{self._archive_dir.name}.json"
+        return self._progress_dir / name
+
+    def _load_progress(self) -> _ProgressState:
+        path = self._progress_path()
+        if path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if data.get("archive_dir") == str(self._archive_dir):
+                    return _ProgressState.from_dict(data)
+            except (json.JSONDecodeError, OSError):
+                pass
+        return _ProgressState(archive_dir=str(self._archive_dir))
+
+    def _save_progress(self, state: _ProgressState) -> None:
+        self._progress_dir.mkdir(parents=True, exist_ok=True)
+        state.last_updated = datetime.now(timezone.utc).isoformat()
+        self._progress_path().write_text(
+            json.dumps(state.to_dict(), indent=2), encoding="utf-8"
+        )
+
+    # ── Chunk verification ────────────────────────────────────
+
+    def _verify_chunk(self, chunk_path: Path) -> ChunkResult:
+        """Verify one chunk file against its metadata checksum.
+
+        Returns a :class:`ChunkResult` with status ``"pass"``, ``"fail"``, or
+        ``"missing_meta"``.  No decryption is performed.
+        """
+        filename = chunk_path.name
+        meta_path = chunk_path.with_suffix(chunk_path.suffix + _META_SUFFIX)
+
+        if not meta_path.exists():
+            return ChunkResult(
+                filename=filename,
+                status="missing_meta",
+                detail=f"Metadata file not found: {meta_path.name}",
+            )
+
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as exc:
+            return ChunkResult(
+                filename=filename,
+                status="fail",
+                detail=f"Could not read metadata: {exc}",
+            )
+
+        expected_checksum: str = meta.get("sha256", "")
+        if not expected_checksum:
+            return ChunkResult(
+                filename=filename,
+                status="fail",
+                detail="Metadata does not contain a sha256 field.",
+            )
+
+        try:
+            data = self._read_bytes(chunk_path)
+        except OSError as exc:
+            return ChunkResult(
+                filename=filename,
+                status="fail",
+                detail=f"Could not read chunk: {exc}",
+            )
+
+        h = self._hasher_factory()
+        h.update(data)
+        actual_checksum = h.hexdigest()
+
+        if actual_checksum == expected_checksum:
+            return ChunkResult(filename=filename, status="pass")
+
+        return ChunkResult(
+            filename=filename,
+            status="fail",
+            detail=f"Checksum mismatch: expected {expected_checksum}, got {actual_checksum}",
+        )
+
+    # ── Public API ────────────────────────────────────────────
+
+    def verify(self) -> VerificationResult:
+        """Run (or resume) the verification pass.
+
+        Chunks already recorded as verified in the progress file are skipped.
+        Progress is saved incrementally after each chunk so the run can be
+        interrupted and resumed at any point.
+
+        Returns
+        -------
+        VerificationResult
+            Aggregate outcome.  ``completed`` is ``True`` when every chunk
+            has been verified (pass or fail).
+        """
+        state = self._load_progress()
+        already_verified = set(state.chunks_verified)
+        already_failed = set(state.chunks_failed)
+        already_done = already_verified | already_failed
+
+        chunk_paths = sorted(self._archive_dir.glob(self._chunk_glob))
+        total = len(chunk_paths)
+
+        chunk_results: list[ChunkResult] = []
+        skipped = 0
+
+        for chunk_path in chunk_paths:
+            filename = chunk_path.name
+            if filename in already_done:
+                skipped += 1
+                continue
+
+            result = self._verify_chunk(chunk_path)
+            chunk_results.append(result)
+
+            if result.status == "pass":
+                state.chunks_verified.append(filename)
+            else:
+                state.chunks_failed.append(filename)
+
+            self._save_progress(state)
+
+        verified_count = len(state.chunks_verified)
+        failed_count = len(state.chunks_failed)
+        completed = (verified_count + failed_count) == total and total > 0
+
+        return VerificationResult(
+            archive_dir=str(self._archive_dir),
+            total_chunks=total,
+            chunks_verified=verified_count,
+            chunks_failed=failed_count,
+            chunks_skipped=skipped,
+            chunk_results=chunk_results,
+            completed=completed,
+        )
+
+    def reset_progress(self) -> None:
+        """Delete the progress file so the next ``verify()`` starts fresh."""
+        path = self._progress_path()
+        if path.exists():
+            path.unlink()
+
+
 # Re-export so callers can hit a single object.
 __all__ = [
     "BACKUP_ENCRYPTION_LABEL",
     "BACKUP_FORMAT_VERSION",
+    "MAX_DECOMPRESSED_RESTORE_BYTES",
     "MAX_PLAINTEXT_BYTES",
     "BackupBusyError",
     "BackupError",
     "BackupRun",
     "build_backup",
+    "check_schema_compatibility",
     "verify_backup",
     "restore_backup",
     "validate_restored_database",
@@ -1173,7 +1524,8 @@ __all__ = [
     "collect_agent_files",
     "default_backup_dir",
     "prune_backups",
-    "restore_backup",
-    "trigger_web_backup",
-    "verify_backup",
+    "preview_database_retention",
+    "BackupVerifier",
+    "ChunkResult",
+    "VerificationResult",
 ]

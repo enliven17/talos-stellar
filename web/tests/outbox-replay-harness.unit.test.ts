@@ -43,6 +43,7 @@ describe("outbox/replay-harness — runOutboxReplay", () => {
       dispatched: 2,
       retried: 0,
       deadLettered: 0,
+      quarantined: 0,
       reaped: 0,
       pruned: 0,
     });

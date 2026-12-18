@@ -20,6 +20,11 @@ const mocks = vi.hoisted(() => {
 
 const { mockDb } = mocks;
 
+// The jobs route reads the lifecycle event log tip (#1637); no history here.
+vi.mock("@/lib/governance/events", () => ({
+  currentStateFromLog: vi.fn(async () => null),
+}));
+
 vi.mock("@/db", () => ({
   db: mocks.mockDb,
 }));

@@ -30,6 +30,7 @@ BYPASS_ACTIONS: frozenset[str] = frozenset(
         "check_x_mentions",
         "check_post_performance",
         "poll_service_result",
+        "reconcile_purchases",
         "evaluate_marketplace_bid",
     }
 )
@@ -41,6 +42,7 @@ REGISTERED_COMPAT_ACTIONS: frozenset[str] = frozenset(
         "apply_playbook",
         "browse_page",
         "claim_job",
+        "compare_service_quotes",
         "compose_a2a_plan",
         "evict_expired_learnings",
         "evolve_strategy",
@@ -55,6 +57,7 @@ REGISTERED_COMPAT_ACTIONS: frozenset[str] = frozenset(
         "get_schedule_status",
         "measure_recent_posts",
         "post_to_x",
+        "preview_purchase",
         "record_performance",
         "record_post",
         "reply_on_channel",

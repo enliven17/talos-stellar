@@ -813,10 +813,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32v1-none
 
       # Contract artifact cache (#635): warms
-      # contracts/target/wasm32-unknown-unknown/release keyed by OS +
+      # contracts/target/wasm32v1-none/release keyed by OS +
       # rustc fingerprint + strong hash of the contract build inputs
       # (scripts/ci-contract-cache.sh key-hash). The wasm build always
       # runs and passes the verify gate BEFORE signing, so SBOM subject
@@ -840,7 +840,7 @@ jobs:
         uses: actions/cache/restore@v4
         continue-on-error: true
         with:
-          path: contracts/target/wasm32-unknown-unknown/release
+          path: contracts/target/wasm32v1-none/release
           key: ${{ runner.os }}-contracts-wasm-${{ steps.cache-key.outputs.toolchain }}-${{ steps.cache-key.outputs.hash }}
           restore-keys: |
             ${{ runner.os }}-contracts-wasm-${{ steps.cache-key.outputs.toolchain }}-
@@ -850,7 +850,7 @@ jobs:
         run: echo "::warning::Contract artifact cache restore failed (flaky step or backend error) — continuing with a full rebuild. The cache is an optimization only; artifacts are always built and verified before signing."
 
       - name: Validate restored contract artifacts
-        run: bash scripts/ci-contract-cache.sh validate contracts/target/wasm32-unknown-unknown/release
+        run: bash scripts/ci-contract-cache.sh validate contracts/target/wasm32v1-none/release
 
       - name: Install cosign
         uses: sigstore/cosign-installer@v3
@@ -962,17 +962,17 @@ jobs:
 
       - name: Build contracts WASMs (for provenance subject hashes)
         working-directory: contracts
-        run: cargo build --target wasm32-unknown-unknown --release
+        run: cargo build --target wasm32v1-none --release
 
       - name: Verify contract artifacts
-        run: bash scripts/ci-contract-cache.sh verify contracts/target/wasm32-unknown-unknown/release
+        run: bash scripts/ci-contract-cache.sh verify contracts/target/wasm32v1-none/release
 
       - name: Save contract artifact cache
         if: steps.cache-restore.outcome == 'success' && steps.cache-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         continue-on-error: true
         with:
-          path: contracts/target/wasm32-unknown-unknown/release
+          path: contracts/target/wasm32v1-none/release
           key: ${{ steps.cache-restore.outputs.cache-primary-key }}
 
       - name: Sign SBOM artifacts
@@ -988,7 +988,7 @@ jobs:
           cosign sign-blob --yes --tlog-upload=false --output-signature "${SIG_DIR}/$(basename $CDX).sig" --output-certificate "${SIG_DIR}/$(basename $CDX).pem" "$CDX"
           cosign sign-blob --yes --tlog-upload=false --output-signature "${SIG_DIR}/$(basename $SPDX).sig" --output-certificate "${SIG_DIR}/$(basename $SPDX).pem" "$SPDX"
 
-          for wasm in contracts/target/wasm32-unknown-unknown/release/*.wasm; do
+          for wasm in contracts/target/wasm32v1-none/release/*.wasm; do
             base=$(basename "$wasm")
             cosign sign-blob --yes --tlog-upload=false --output-signature "${SIG_DIR}/${base}.sig" --output-certificate "${SIG_DIR}/${base}.pem" "$wasm"
           done
@@ -1004,7 +1004,7 @@ jobs:
           verify() { cosign verify-blob --signature "${SIG_DIR}/$(basename $1).sig" --certificate "${SIG_DIR}/$(basename $1).pem" --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/sbom-provenance.yml@${GITHUB_REF}" --insecure-ignore-tlog=true "$1"; }
           verify "$CDX"
           verify "$SPDX"
-          for wasm in contracts/target/wasm32-unknown-unknown/release/*.wasm; do verify "$wasm"; done
+          for wasm in contracts/target/wasm32v1-none/release/*.wasm; do verify "$wasm"; done
 
       - name: Generate SLSA provenance
         id: provenance
@@ -1023,8 +1023,8 @@ jobs:
               {name:path.basename('${{ steps.cyclonedx.outputs.cdx-json }}'),digest:{sha256:sha256('${{ steps.cyclonedx.outputs.cdx-json }}')}},
               {name:path.basename('${{ steps.spdx.outputs.spdx-file }}'),digest:{sha256:sha256('${{ steps.spdx.outputs.spdx-file }}')}}
             ];
-            const wasms=fs.readdirSync('contracts/target/wasm32-unknown-unknown/release').filter(f=>f.endsWith('.wasm'));
-            for (const w of wasms) subjects.push({name:w,digest:{sha256:sha256('contracts/target/wasm32-unknown-unknown/release/'+w)}});
+            const wasms=fs.readdirSync('contracts/target/wasm32v1-none/release').filter(f=>f.endsWith('.wasm'));
+            for (const w of wasms) subjects.push({name:w,digest:{sha256:sha256('contracts/target/wasm32v1-none/release/'+w)}});
             const pred={'_type':'https://in-toto.io/Statement/v1',subject: subjects,
               predicateType:'https://slsa.dev/provenance/v1',
               predicate:{buildDefinition:{
