@@ -596,6 +596,15 @@ CREATE INDEX IF NOT EXISTS idx_task_failure_history_lookup
     ON task_failure_history(talos_id, task_name, recorded_at DESC);
         """,
     ),
+    (
+        16,
+        """
+ALTER TABLE approval_cache ADD COLUMN action_digest TEXT;
+ALTER TABLE approval_cache ADD COLUMN policy_digest TEXT;
+ALTER TABLE approval_cache ADD COLUMN canonical_action TEXT;
+ALTER TABLE approval_cache ADD COLUMN simulated_result_digest TEXT;
+        """,
+    ),
 ]
 
 

@@ -11,6 +11,7 @@ import os
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from talos_agent.db.migrations import DB_PATH, run_migrations
 from talos_agent.db.redacted_export import RedactedStateExport, build_redacted_export
@@ -162,8 +163,38 @@ class LocalDB:
 
     # ── Approval Cache ────────────────────────────────────────────────────
 
-    def cache_approval(self, approval_id: str, type_: str, title: str, description: str | None, amount: float | None) -> None:
-        self._spending.cache_approval(approval_id, type_, title, description, amount)
+    def cache_approval(
+        self,
+        approval_id: str,
+        type_: str,
+        title: str,
+        description: str | None,
+        amount: float | None,
+        action_digest: str | None = None,
+        policy_digest: str | None = None,
+        canonical_action: str | None = None,
+        simulated_result_digest: str | None = None,
+    ) -> None:
+        self._spending.cache_approval(
+            approval_id,
+            type_,
+            title,
+            description,
+            amount,
+            action_digest,
+            policy_digest,
+            canonical_action,
+            simulated_result_digest,
+        )
+
+    def get_approval(self, approval_id: str) -> dict | None:
+        return self._spending.get_approval(approval_id)
+
+    def save_policy_approval(self, approval: Any) -> None:
+        self._spending.save_policy_approval(approval)
+
+    def get_policy_approval(self, approval_id: str) -> Any | None:
+        return self._spending.get_policy_approval(approval_id)
 
     def get_pending_approvals(self) -> list[dict]:
         return self._spending.get_pending_approvals()
