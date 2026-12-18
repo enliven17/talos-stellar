@@ -270,6 +270,8 @@ async def polling_task(
         db=db,
         base_delay=settings.polling_interval,
         jitter_identity=settings.talos_id,
+        talos_id=settings.talos_id,
+        max_failure_history=settings.task_failure_max_history,
     )
     await _wait_for_restored_deadline(shutdown_event, backoff)
     while not shutdown_event.is_set():
@@ -319,7 +321,7 @@ async def polling_task(
                 if shutdown_event.is_set():
                     log.info("polling_attempt_interrupted_by_shutdown")
                 else:
-                    backoff.failure()
+                    backoff.failure(e)
                     if backoff.terminal:
                         logger.warning("polling_task: reached max_attempts — stopping task")
                         break
@@ -351,6 +353,8 @@ async def heartbeat_task(
         db=db,
         base_delay=settings.heartbeat_interval,
         jitter_identity=settings.talos_id,
+        talos_id=settings.talos_id,
+        max_failure_history=settings.task_failure_max_history,
     )
     await _wait_for_restored_deadline(shutdown_event, backoff)
     while not shutdown_event.is_set():
@@ -366,7 +370,7 @@ async def heartbeat_task(
             if shutdown_event.is_set():
                 log.info("heartbeat_attempt_interrupted_by_shutdown")
             else:
-                backoff.failure()
+                backoff.failure(e)
                 if backoff.terminal:
                     logger.warning("heartbeat_task: reached max_attempts — stopping task")
                     break
@@ -401,6 +405,8 @@ async def job_heartbeat_task(
         db=db,
         base_delay=settings.job_heartbeat_interval,
         jitter_identity=settings.talos_id,
+        talos_id=settings.talos_id,
+        max_failure_history=settings.task_failure_max_history,
     )
     await _wait_for_restored_deadline(shutdown_event, backoff)
     while True:
@@ -423,7 +429,7 @@ async def job_heartbeat_task(
             if shutdown_event.is_set():
                 log.info("job_heartbeat_attempt_interrupted_by_shutdown")
             else:
-                backoff.failure()
+                backoff.failure(e)
 
         if shutdown_drain_complete.is_set():
             break
@@ -462,6 +468,8 @@ async def activity_flush_task(
         db=db,
         base_delay=ACTIVITY_FLUSH_INTERVAL_SECONDS,
         jitter_identity=settings.talos_id,
+        talos_id=settings.talos_id,
+        max_failure_history=settings.task_failure_max_history,
     )
     await _wait_for_restored_deadline(shutdown_event, backoff)
     while not shutdown_event.is_set():
@@ -489,7 +497,7 @@ async def activity_flush_task(
                 if shutdown_event.is_set():
                     log.info("activity_flush_attempt_interrupted_by_shutdown")
                 else:
-                    backoff.failure()
+                    backoff.failure(e)
                     if backoff.terminal:
                         logger.warning("activity_flush_task: reached max_attempts — stopping task")
                         break
@@ -850,6 +858,8 @@ async def job_effect_dispatch_task(
         db=db,
         base_delay=settings.talos_job_effect_dispatch_interval,
         jitter_identity=settings.talos_id,
+        talos_id=settings.talos_id,
+        max_failure_history=settings.task_failure_max_history,
     )
     await _wait_for_restored_deadline(shutdown_event, backoff)
     while not shutdown_event.is_set():
@@ -872,12 +882,12 @@ async def job_effect_dispatch_task(
             except asyncio.CancelledError:
                 # Cancellation is not a failed attempt — never consume retry budget.
                 raise
-            except Exception:
+            except Exception as e:
                 if shutdown_event.is_set():
                     log.info("job_effect_dispatch_interrupted_by_shutdown")
                 else:
                     log.error("job_effect_dispatch_batch_failed", error_code="batch_failure")
-                    backoff.failure()
+                    backoff.failure(e, error_code="batch_failure")
         try:
             await asyncio.wait_for(
                 shutdown_event.wait(), timeout=backoff.delay_until_next_attempt()
