@@ -698,6 +698,58 @@ export interface FinalizeWebhookSecretRotationResult {
   rotationActive: false;
 }
 
+
+// ── Scoped API key types ──────────────────────────────────────────────────
+
+/**
+ * All permission scopes available on a Talos API key.
+ *
+ * Scope typos are compile-time errors — any string outside this union will be
+ * rejected by TypeScript before reaching the network.
+ */
+export type TalosScope =
+  | "activity:read"
+  | "activity:write"
+  | "revenue:read"
+  | "revenue:write"
+  | "approvals:read"
+  | "approvals:write"
+  | "service:read"
+  | "service:write"
+  | "wallet:read"
+  | "wallet:write"
+  | "playbooks:read"
+  | "playbooks:write"
+  | "keys:read"
+  | "keys:write";
+
+export interface ApiKey {
+  id: string;
+  talosId: string;
+  name: string;
+  scopes: TalosScope[];
+  /** Last 4 characters of the key value — full value never returned after creation. */
+  keyMasked: string;
+  createdAt: string;
+  lastUsedAt?: string;
+}
+
+/** Returned only once at creation time; the plaintext key is never logged or returned again. */
+export interface ApiKeyCreated extends ApiKey {
+  /** Full key value — store securely; not returned in any subsequent request. */
+  keyOnce: string;
+}
+
+export interface CreateApiKeyParams {
+  name: string;
+  scopes: TalosScope[];
+}
+
+export interface RegenerateKeyParams {
+  stellarPublicKey: string;
+  signature: string;
+  message: string;
+}
 // ── Webhook Deliveries ───────────────────────────────────────────
 
 export type WebhookDeliveryStatus =
@@ -729,3 +781,40 @@ export interface ListWebhookDeliveriesParams extends CursorRequestOptions {
 }
 
 export type WebhookDeliveryPage = CursorPage<WebhookDelivery>;
+
+// ── Endpoint capability negotiation ───────────────────────────────────────────
+
+/**
+ * Capabilities an endpoint advertises on a single response. Parsed from a
+ * bounded subset of response headers by {@link parseEndpointCapabilities}.
+ *
+ * - `apiVersion`: the API version the endpoint serves (e.g. `"v1"`), or
+ *   `undefined` when the endpoint did not advertise one.
+ * - `features`: feature flags the endpoint supports. Trimmed, deduplicated,
+ *   and bounded in count/length so a hostile or misconfigured endpoint cannot
+ *   exhaust memory. The array is frozen.
+ */
+export interface EndpointCapabilities {
+  /** Advertised API version string (e.g. `"v1"`), or `undefined` if absent. */
+  apiVersion?: string;
+  /** Advertised feature flags (trimmed, deduplicated, bounded). Frozen. */
+  features: readonly string[];
+}
+
+/**
+ * Capabilities a caller requires of an endpoint for a single request.
+ *
+ * - `apiVersion`: a single version string, or a list of acceptable versions.
+ *   The endpoint must advertise exactly one of them.
+ * - `features`: feature flags the endpoint must advertise. The endpoint must
+ *   advertise every listed flag.
+ *
+ * Matching is exact and case-sensitive after trimming whitespace; see
+ * {@link satisfiesCapabilities}.
+ */
+export interface RequiredCapabilities {
+  /** A single acceptable API version, or a list of acceptable versions. */
+  apiVersion?: string | string[];
+  /** Feature flags the endpoint must advertise. */
+  features?: string[];
+}

@@ -1,13 +1,17 @@
 import { Suspense } from "react";
 import { MarketplaceClient } from "./marketplace-client";
-import { t } from "@/lib/i18n";
+import { getServerTranslations } from "@/lib/i18n/server";
 
-export const metadata = {
-  title: t("marketplace.metadata.title"),
-  description: t("marketplace.metadata.description"),
-};
+export async function generateMetadata() {
+  const { t } = await getServerTranslations();
+  return {
+    title: t("marketplace.metadata.title"),
+    description: t("marketplace.metadata.description"),
+  };
+}
 
-export default function MarketplacePage() {
+export default async function MarketplacePage() {
+  const { t } = await getServerTranslations();
   return (
     <Suspense
       fallback={

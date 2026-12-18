@@ -123,7 +123,7 @@ See [EVENTS.md](./EVENTS.md) for the full contract event indexing specification.
   - `interface_id() -> BytesN<32>`: Stable 32-byte interface identifier.
   - `deployment_manifest_digest() -> BytesN<32>`: Manifest digest.
   - `supports_version(major, minor, patch) -> bool`: SemVer compatibility check.
-  - `interface_features() -> Vec<Symbol>`: Returns `["proposal_lifecycle", "vote_weighting", "config_admin", "interface_query", "quorum_state", "execution_receipts"]`.
+  - `interface_features() -> Vec<Symbol>`: Returns `["proposal_lifecycle", "vote_weighting", "config_admin", "interface_query", "quorum_state", "execution_receipts", "role_capabilities"]`.
 - **Events**:
   - `prop_crt`: `(symbol_short!("prop_crt"), proposal_id: u32)` → `EventProposalCreated { proposal_id, talos_id, proposer, snapshot_ledger, end_ledger }`.
   - `vote`: `(symbol_short!("vote"), proposal_id: u32)` → `EventVoteCast { proposal_id, voter, choice, weight }`.
@@ -173,6 +173,7 @@ See [EVENTS.md](./EVENTS.md) for the full contract event indexing specification.
 - **Entry Points**:
   - `initialize(admin, registry_contract) -> Result<(), ContractError>`: Initialize contract admin and registry contract address.
   - `commit_epoch(admin, talos_id, total_amount, expiry_secs) -> Result<u64, ContractError>`: Commit a new dividend epoch with total funds and expiry window (admin auth).
+  - `commit_epoch_manifest(admin, talos_id, funded_amount, entitlement_digest, expiry_secs) -> Result<u64, ContractError>`: Commit a round with an immutable funding amount and recipient entitlement digest.
   - `commit_epoch_idempotent(admin, idempotency_key, talos_id, total_amount, expiry_secs) -> Result<u64, ContractError>`: Commit a new dividend epoch bound to an administrator-supplied 32-byte key; returns the original epoch ID on identical replay and rejects conflicting key reuse with `IdempotencyConflict` (admin auth).
   - `claim_dividend(claimant, talos_id, epoch_id, patron_creator, patron_investor, patron_treasury, creator_share, investor_share, treasury_share) -> Result<i128, ContractError>`: Claim dividend allocation for a patron role (claimant auth).
   - `recover_expired(admin, talos_id, epoch_id) -> Result<i128, ContractError>`: Sweep unclaimed funds after epoch expiration (admin auth).
@@ -294,7 +295,7 @@ To add a new domain to an existing contract:
 ```bash
 # Install Rust
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 
 # Install Soroban CLI
 cargo install --locked soroban-cli
@@ -312,8 +313,8 @@ pnpm build
 # Build individual contracts
 pnpm build:registry
 pnpm build:name-service
-cargo build --target wasm32-unknown-unknown --release -p talos-governance
-cargo build --target wasm32-unknown-unknown --release -p talos-dividends
+cargo build --target wasm32v1-none --release -p talos-governance
+cargo build --target wasm32v1-none --release -p talos-dividends
 ```
 
 ## Deployment Guide
@@ -325,7 +326,7 @@ Before deploying, ensure all prerequisites are installed and configured:
 ```bash
 # 1. Install/update Rust and WASM target
 rustup update
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 
 # 2. Install Stellar CLI (replaces soroban-cli)
 cargo install --locked stellar-cli --features opt
@@ -351,13 +352,13 @@ From the `contracts/` directory:
 cd contracts
 
 # Build all contracts in release mode (optimized for WASM)
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 
 # Output location:
-# - target/wasm32-unknown-unknown/release/talos_registry.wasm
-# - target/wasm32-unknown-unknown/release/talos_name_service.wasm
-# - target/wasm32-unknown-unknown/release/talos_governance.wasm
-# - target/wasm32-unknown-unknown/release/talos_dividends.wasm
+# - target/wasm32v1-none/release/talos_registry.wasm
+# - target/wasm32v1-none/release/talos_name_service.wasm
+# - target/wasm32v1-none/release/talos_governance.wasm
+# - target/wasm32v1-none/release/talos_dividends.wasm
 ```
 
 **Testnet vs Mainnet**: The `--network` flag in deployment commands switches targets:
@@ -371,14 +372,14 @@ Option A: Manual Deployment (full control)
 ```bash
 # Deploy TalosRegistry
 REGISTRY_CONTRACT=$(stellar contract deploy \
-  --wasm target/wasm32-unknown-unknown/release/talos_registry.wasm \
+  --wasm target/wasm32v1-none/release/talos_registry.wasm \
   --network testnet \
   --source deployer)
 echo "TalosRegistry: $REGISTRY_CONTRACT"
 
 # Deploy TalosNameService
 NAME_SERVICE_CONTRACT=$(stellar contract deploy \
-  --wasm target/wasm32-unknown-unknown/release/talos_name_service.wasm \
+  --wasm target/wasm32v1-none/release/talos_name_service.wasm \
   --network testnet \
   --source deployer)
 echo "TalosNameService: $NAME_SERVICE_CONTRACT"
@@ -557,8 +558,8 @@ stellar contract invoke --id "$GOVERNANCE_CONTRACT" --network testnet -- version
 - [ ] Stellar CLI installed: `stellar --version`
 - [ ] Deployer keypair created: `stellar keys ls`
 - [ ] Deployer account has XLM: `stellar account info --source deployer --network testnet`
-- [ ] Contracts build successfully: `cargo build --target wasm32-unknown-unknown --release`
-- [ ] WASM files exist: `ls target/wasm32-unknown-unknown/release/*.wasm`
+- [ ] Contracts build successfully: `cargo build --target wasm32v1-none --release`
+- [ ] WASM files exist: `ls target/wasm32v1-none/release/*.wasm`
 - [ ] TalosRegistry deployed and `version()` returns `[1, 1, 0]`
 - [ ] TalosNameService initialized: `stellar contract invoke --id <NAME_SERVICE_ID> -- is_name_available --name test`
 - [ ] TalosGovernance deployed (initialized if `GOVERNANCE_ADMIN` + `GOVERNANCE_PULSE_TOKEN` env vars set)
@@ -572,7 +573,7 @@ stellar contract invoke --id "$GOVERNANCE_CONTRACT" --network testnet -- version
 |-------|-------|----------|
 | "Signature verification failed" | Wrong network | Verify `--network testnet\|mainnet` matches keypair |
 | "Account not found" | Deployer unfunded | Fund via lab.stellar.org or friendbot |
-| "Build failed" | Missing WASM target | Run `rustup target add wasm32-unknown-unknown` |
+| "Build failed" | Missing WASM target | Run `rustup target add wasm32v1-none` |
 | "Contract not initialized" | TalosNameService init skipped | Run initialize command with registry_id |
 | "WASM too large" | Optimization issue | Run release build only: `--release` flag |
 | "Timelock enabled: action must be scheduled" | min_delay > 0 | Use `schedule_action` then `execute_action` |
@@ -1424,13 +1425,13 @@ From the `contracts/` workspace:
 
 ```bash
 cd contracts
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 
 # Run all contract unit tests on the host test runtime
 cargo test
 
 # Build optimized WASM artifacts for deployment
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 
 # Run with output when debugging
 cargo test -- --nocapture

@@ -167,10 +167,15 @@ console.log("[compat:edge] sandbox excludes Node built-ins (process/Buffer/requi
 // concatenated ESM dist files as a script while shimming `export` semantics.
 // This is imperfect for import semantics, but matches what bundlers do and
 // catches any import-time Node API use that would break in Edge.
+// Not part of the edge library surface: `cli.js` is a self-contained Node-only
+// bundle (build:cli) and `testing/` holds test utilities; concatenating either
+// would redeclare identifiers the library modules already define.
+const EDGE_EXCLUDED = new Set([join(ESM_DIR, "cli.js"), join(ESM_DIR, "testing")]);
 const files = [];
 (function walk(dir) {
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
+    if (EDGE_EXCLUDED.has(full)) continue;
     const s = statSync(full);
     if (s.isDirectory()) walk(full);
     else if (full.endsWith(".js")) files.push(full);
