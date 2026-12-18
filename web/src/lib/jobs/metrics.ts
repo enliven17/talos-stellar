@@ -26,7 +26,8 @@ export type JobEvent =
   | "job_cancelled"
   | "job_lease_reaped"
   | "job_result_truncated"
-  | "job_error_truncated";
+  | "job_error_truncated"
+  | "job_lease_fenced";
 
 export interface JobLogFields {
   jobId: string;
@@ -40,6 +41,7 @@ export interface JobLogFields {
   reason?: string;
   actualBytes?: number;
   maxBytes?: number;
+  leaseGeneration?: number;
 }
 
 export function logJobEvent(event: JobEvent, fields: JobLogFields): void {

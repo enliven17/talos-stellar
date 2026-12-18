@@ -1,7 +1,8 @@
 import * as store from "./store";
+import { StaleLeaseError } from "./store";
 import { getHandler, registeredQueues } from "./registry";
 import { jobsConfig } from "./config";
-import type { JobRecord, RunOnceSummary } from "./types";
+import type { JobRecord, LeaseFence, RunOnceSummary } from "./types";
 
 export interface RunOnceOptions {
   /** Which queues to drain. Defaults to every registered handler's queue. */
@@ -71,13 +72,21 @@ export async function runOnce(opts: RunOnceOptions = {}): Promise<RunOnceSummary
 
 async function processJob(job: JobRecord, opts: RunOnceOptions, summary: RunOnceSummary): Promise<void> {
   const leaseId = job.leaseId!; // guaranteed by leaseBatch()
+  const leaseGeneration = job.leaseGeneration;
+  const fence: LeaseFence = { jobId: job.id, leaseId, leaseGeneration };
   const handler = getHandler(job.queue);
 
   if (!handler) {
     // Stale row for a queue nothing handles anymore (e.g. a removed
     // feature) — dead-letter instead of retrying forever against nothing.
-    await store.fail(job.id, leaseId, new Error(`No handler registered for queue "${job.queue}"`));
-    summary.deadLettered += 1;
+    const failed = await store.fail(
+      job.id,
+      leaseId,
+      new Error(`No handler registered for queue "${job.queue}"`),
+      undefined,
+      leaseGeneration,
+    );
+    if (failed) summary.deadLettered += 1;
     return;
   }
 
@@ -115,7 +124,7 @@ async function processJob(job: JobRecord, opts: RunOnceOptions, summary: RunOnce
 
     const effectiveDurationMs = requestedDurationMs ?? defaultLeaseDurationMs;
     const candidateExpiryMs = Date.now() + effectiveDurationMs;
-    const result = await store.heartbeat(job.id, leaseId, effectiveDurationMs);
+    const result = await store.heartbeat(job.id, leaseId, effectiveDurationMs, leaseGeneration);
     if (!result.ok) {
       lostLease = true;
     } else if (
@@ -155,6 +164,21 @@ async function processJob(job: JobRecord, opts: RunOnceOptions, summary: RunOnce
     return result;
   };
 
+  const applyEffect = async <T>(effect: (activeFence: LeaseFence) => Promise<T>): Promise<T> => {
+    if (lostLease || cancelled) {
+      throw new StaleLeaseError(fence);
+    }
+    try {
+      return await store.withLeaseFence(fence, effect, job.queue);
+    } catch (err) {
+      if (err instanceof StaleLeaseError) {
+        lostLease = true;
+        controller.abort();
+      }
+      throw err;
+    }
+  };
+
   const heartbeatTimer = setInterval(() => {
     void runHeartbeat();
   }, opts.heartbeatIntervalMs ?? jobsConfig.heartbeatIntervalMs);
@@ -170,6 +194,9 @@ async function processJob(job: JobRecord, opts: RunOnceOptions, summary: RunOnce
       attempts: job.attempts,
       maxAttempts: job.maxAttempts,
       payload: job.payload,
+      leaseId,
+      leaseGeneration,
+      applyEffect,
       signal: controller.signal,
       heartbeat: runHeartbeat,
       extendLease: runExtendLease,
@@ -190,9 +217,13 @@ async function processJob(job: JobRecord, opts: RunOnceOptions, summary: RunOnce
       return;
     }
 
-    const completed = await store.complete(job.id, leaseId, result, Date.now() - startedAt);
+    const completed = await store.complete(job.id, leaseId, result, Date.now() - startedAt, leaseGeneration);
     if (completed) summary.completed += 1;
   } catch (err) {
+    if (err instanceof StaleLeaseError) {
+      lostLease = true;
+    }
+
     if (lostLease || cancelled) {
       if (cancelled) {
         summary.cancelled += 1;
@@ -209,7 +240,7 @@ async function processJob(job: JobRecord, opts: RunOnceOptions, summary: RunOnce
       return;
     }
 
-    const failed = await store.fail(job.id, leaseId, err, Date.now() - startedAt);
+    const failed = await store.fail(job.id, leaseId, err, Date.now() - startedAt, leaseGeneration);
     if (failed?.status === "dead_letter") summary.deadLettered += 1;
     else if (failed?.status === "pending") summary.retried += 1;
   } finally {

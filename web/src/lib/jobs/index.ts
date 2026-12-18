@@ -23,6 +23,9 @@ export {
   release,
   requestCancel,
   requeue,
+  StaleLeaseError,
+  verifyLease,
+  withLeaseFence,
 } from "./store";
 export type { ExtendLeaseOptions } from "./store";
 export { registerHandler } from "./registry";
@@ -49,6 +52,7 @@ export type {
   JobRecord,
   JobStatus,
   LeaseExtensionRejectionReason,
+  LeaseFence,
   RetryClass,
   RunOnceSummary,
 } from "./types";
