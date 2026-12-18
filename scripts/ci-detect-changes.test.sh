@@ -410,7 +410,7 @@ echo "Test 18: Changes across all packages"
 (
   create_repo
   BASE=$(git rev-parse HEAD)
-  add_commit "web/src/app/page.tsx packages/sdk/src/index.ts packages/prime-agent/src/talos_agent/main.py contracts/talos_registry/src/lib.rs" "all packages change"
+  add_commit "web/src/app/page.tsx packages/sdk/src/index.ts packages/prime-agent/src/talos_agent/main.py packages/openclaw/src/agent.py contracts/talos_registry/src/lib.rs" "all packages change"
   HEAD=$(git rev-parse HEAD)
   RESULT=$(run_detect "$BASE" "$HEAD")
   assert_all_packages "$RESULT"
