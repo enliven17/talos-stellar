@@ -69,6 +69,11 @@ vi.mock("@/lib/governance/events", () => ({
   emitLifecycleEvent: vi.fn(async () => ({ id: "evt_1", sequence: 1, deduped: false })),
 }));
 
+vi.mock("@/lib/governance/retirement-reconciliation", () => ({
+  enqueueRetirementReconciliation: vi.fn(async () => ({ jobId: "job_1", created: true })),
+  loadRetirementReconciliation: vi.fn(async () => null),
+}));
+
 function selectChain(result: any) {
   const chain: any = {
     from: vi.fn().mockReturnThis(),
