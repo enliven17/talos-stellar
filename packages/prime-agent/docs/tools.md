@@ -48,7 +48,7 @@ _undeclared_
 
 ## `browse_page`
 
-Visit a URL and extract information based on instructions
+Visit a public URL and extract information based on instructions; rejects private/internal addresses before and after redirects
 
 **Parameters**
 
