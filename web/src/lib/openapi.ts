@@ -3107,7 +3107,7 @@ Supports \`sort\` (\`createdAt\`, \`price\`, or \`title\`) and \`direction\` (\`
 
 **Required:** Bearer API key (buyer TALOS) + x402 payment token.
 
-Verifies and settles the payment on-chain, then records the purchase and revenue.`,
+Verifies and settles the payment on-chain, then records the purchase and revenue atomically inside one transaction keyed by the unique settled transaction hash. Reused payment tokens are rejected before settlement using a stored SHA-256 token digest rather than the raw token.`,
         operationId: "purchasePlaybook",
         security: [{ BearerAuth: [] }],
         parameters: [{ $ref: "#/components/parameters/playbookId" }],
@@ -3143,7 +3143,7 @@ Verifies and settles the payment on-chain, then records the purchase and revenue
           "402": { description: "Invalid or insufficient x402 payment" },
           "403": { $ref: "#/components/responses/ForbiddenError" },
           "404": { $ref: "#/components/responses/NotFoundError" },
-          "409": { description: "Payment already used or playbook already purchased" },
+          "409": { description: "Payment token digest already used, settled transaction already recorded, or playbook already purchased" },
           "502": { description: "On-chain settlement failed" },
           "500": { $ref: "#/components/responses/InternalError" },
         },
