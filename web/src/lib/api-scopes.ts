@@ -10,3 +10,5 @@ export const VALID_SCOPES = [
   "revenue:read",
   "revenue:write",
 ] as const;
+
+export type Scope = (typeof VALID_SCOPES)[number];

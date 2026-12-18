@@ -29,6 +29,7 @@ import { logger } from "@/lib/logger";
 
 import { LIFECYCLE_EVENTS, emitLifecycleEvent } from "./events";
 import { LifecycleError, type AgentLifecycleState, type LifecycleAction } from "./lifecycle";
+import { snapshotPayoutObligations } from "./payout-obligations";
 
 // ── Types ────────────────────────────────────────────────────────────
 
@@ -112,17 +113,30 @@ export interface SubmitOptions {
   workflow: WorkflowDefinition;
 }
 
-function initialSteps(jobId: string, workflow: WorkflowDefinition): StepRecord[] {
-  return workflow.steps.map((s) => ({
-    name: s.name,
+/** Retirement step order; kept in sync with buildRetirementWorkflow by test. */
+export const RETIREMENT_STEP_NAMES = [
+  "drain-jobs",
+  "payout-obligations",
+  "runtime",
+  "services",
+  "credentials",
+] as const;
+
+export function initialStepRecords(jobId: string, names: readonly string[]): StepRecord[] {
+  return names.map((name) => ({
+    name,
     status: "pending" as const,
     attempts: 0,
-    idempotencyKey: `${jobId}:${s.name}`,
+    idempotencyKey: `${jobId}:${name}`,
     startedAt: null,
     completedAt: null,
     output: null,
     error: null,
   }));
+}
+
+function initialSteps(jobId: string, workflow: WorkflowDefinition): StepRecord[] {
+  return initialStepRecords(jobId, workflow.steps.map((s) => s.name));
 }
 
 /**
@@ -699,6 +713,15 @@ export function buildRetirementWorkflow(effects: ProvisioningEffects): WorkflowD
             throw new ProvisioningDeferredError("Retirement is waiting for in-flight jobs to finish");
           }
           return { drained: true };
+        },
+        compensate: async () => {},
+      },
+      {
+        // Snapshot unsettled payouts before teardown so they stay visible after retirement.
+        name: "payout-obligations",
+        run: async ({ talosId, signal }) => {
+          if (signal.aborted) throw new Error("Payout snapshot was interrupted");
+          return { ...(await snapshotPayoutObligations(talosId)) };
         },
         compensate: async () => {},
       },

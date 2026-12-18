@@ -51,7 +51,7 @@ RUN set -eux; \
     chmod +x /tmp/rustup-init; \
     /tmp/rustup-init -y --profile minimal --default-toolchain stable --no-modify-path; \
     rm -f /tmp/rustup-init; \
-    rustup target add wasm32-unknown-unknown; \
+    rustup target add wasm32v1-none; \
     rustup component add rustfmt clippy; \
     chmod -R a+w ${RUSTUP_HOME} ${CARGO_HOME}
 

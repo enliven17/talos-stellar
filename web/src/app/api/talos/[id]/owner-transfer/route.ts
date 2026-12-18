@@ -15,6 +15,7 @@
  *
  *   POST 200  { agentId, previousOwner, newOwner, transferredAt }
  *   POST 400  { error: string }  — validation failure
+ *   POST 401  { error: string }  — missing or invalid owner signature
  *   POST 403  { error: string }  — not authorised
  *   POST 404  { error: "TALOS not found" }
  *   POST 409  { error: string, code: "LIFECYCLE_CONFLICT" }  — owner mismatch
@@ -25,7 +26,16 @@ import { db } from "@/db";
 import { tlsTalos, tlsCommerceJobs, tlsRevenues, tlsDividends, tlsPatrons } from "@/db/schema";
 import { and, eq, not, inArray, sql, gt } from "drizzle-orm";
 import { withTraceContext } from "@/lib/tracing";
-import { buildOwnerTransferPreview } from "@/lib/governance/owner-transfer";
+import { buildOwnerTransferPreview, ownerTransferMessage } from "@/lib/governance/owner-transfer";
+
+async function signatureIsValid(publicKey: string, message: string, signature: string): Promise<boolean> {
+  try {
+    const { Keypair } = await import("@stellar/stellar-sdk");
+    return Keypair.fromPublicKey(publicKey).verify(Buffer.from(message, "utf8"), Buffer.from(signature, "base64"));
+  } catch {
+    return false;
+  }
+}
 
 const TERMINAL_JOB_STATUSES = ["completed", "failed", "cancelled"] as const;
 
@@ -140,7 +150,7 @@ async function handlePost(
       return Response.json({ error: "Request body must be an object" }, { status: 400 });
     }
 
-    const { expectedOwner, newOwner, requestedBy } = body as Record<string, unknown>;
+    const { expectedOwner, newOwner, requestedBy, signature } = body as Record<string, unknown>;
 
     // Validate required fields
     if (typeof newOwner !== "string" || !/^G[A-Z2-7]{55}$/.test(newOwner)) {
@@ -174,6 +184,16 @@ async function handlePost(
       );
     }
 
+    // requestedBy is caller-supplied, so it must be proven with a signature over
+    // the exact transfer. shortcut: no nonce, so an A->B signature could replay
+    // after ownership returns to A; add a nonce/version if round-trips matter.
+    if (typeof signature !== "string" || signature.length === 0) {
+      return Response.json({ error: "signature is required" }, { status: 401 });
+    }
+    if (!(await signatureIsValid(requestedBy, ownerTransferMessage(id, expectedOwner, newOwner), signature))) {
+      return Response.json({ error: "Invalid owner signature" }, { status: 401 });
+    }
+
     const result = await db.transaction(async (tx) => {
       const agent = await tx
         .select({
@@ -198,11 +218,6 @@ async function handlePost(
         } as const;
       }
 
-      // Authorisation: only the current owner may initiate a transfer
-      if (agent.creatorPublicKey !== requestedBy) {
-        return { error: "Unauthorized: requestedBy does not match the current owner", status: 403 } as const;
-      }
-
       // Optimistic concurrency: reject if ownership has changed since the preview
       if (agent.creatorPublicKey !== expectedOwner) {
         return {
@@ -213,18 +228,32 @@ async function handlePost(
         } as const;
       }
 
+      // Authorisation: only the current owner may initiate a transfer
+      if (agent.creatorPublicKey !== requestedBy) {
+        return { error: "Unauthorized: requestedBy does not match the current owner", status: 403 } as const;
+      }
+
       const [updated] = await tx
         .update(tlsTalos)
         .set({
           creatorPublicKey: newOwner,
           updatedAt: new Date(),
         })
-        .where(eq(tlsTalos.id, id))
+        // Compare-and-set so a concurrent transfer between the read and the write loses.
+        .where(and(eq(tlsTalos.id, id), eq(tlsTalos.creatorPublicKey, expectedOwner)))
         .returning({
           id: tlsTalos.id,
           creatorPublicKey: tlsTalos.creatorPublicKey,
           updatedAt: tlsTalos.updatedAt,
         });
+
+      if (!updated) {
+        return {
+          error: "Owner has changed since the preview was fetched — re-fetch GET /owner-transfer and retry",
+          code: "LIFECYCLE_CONFLICT",
+          status: 409,
+        } as const;
+      }
 
       return { data: { previousOwner: expectedOwner, updated } } as const;
     });

@@ -30,7 +30,7 @@
 /** Stellar USDC uses 7 decimal places (1 USDC = 10_000_000 stroops). */
 export const USDC_DECIMALS = 7;
 
-const USDC_SCALE = 10n ** BigInt(USDC_DECIMALS);
+const USDC_SCALE = BigInt(10) ** BigInt(USDC_DECIMALS);
 const STRICT_NON_NEGATIVE_DECIMAL_RE = /^\d+(?:\.\d+)?$/;
 
 export type PriceRangeField = "minPrice" | "maxPrice";

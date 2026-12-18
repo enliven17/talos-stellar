@@ -69,7 +69,6 @@ vi.mock("@/lib/governance/events", () => ({
   emitLifecycleEvent: vi.fn(async () => ({ id: "evt_1", sequence: 1, deduped: false })),
 }));
 
-// Retirement reconciliation (#1669) is covered by retire-reconciliation-route.unit.test.ts.
 vi.mock("@/lib/governance/retirement-reconciliation", () => ({
   enqueueRetirementReconciliation: vi.fn(async () => ({ jobId: "job_1", created: true })),
   loadRetirementReconciliation: vi.fn(async () => null),
@@ -212,6 +211,11 @@ describe("Retire and Lifecycle Checklist Routes", () => {
       const message = `Retire TALOS agent_1`;
       const signature = mockCreatorKeypair.sign(Buffer.from(message, "utf8")).toString("base64");
 
+      // #1605 readiness pre-check sees no obligations; the job appears inside the
+      // transaction, so the in-transaction drain check is what is exercised here.
+      mocks.mockSelect.mockImplementation(() => ({
+        from: () => ({ where: () => Promise.resolve([{ count: 0, total: "0" }]) }),
+      }));
       mocks.mockTransaction.mockImplementation(async (callback: any) => {
         const tx = {
           query: {
@@ -263,6 +267,11 @@ describe("Retire and Lifecycle Checklist Routes", () => {
         supersededBy: null,
       };
 
+      // #1605 readiness pre-check sees no obligations; the job appears inside the
+      // transaction, so the in-transaction drain check is what is exercised here.
+      mocks.mockSelect.mockImplementation(() => ({
+        from: () => ({ where: () => Promise.resolve([{ count: 0, total: "0" }]) }),
+      }));
       mocks.mockTransaction.mockImplementation(async (callback: any) => {
         const tx = {
           query: {

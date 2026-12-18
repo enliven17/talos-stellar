@@ -2,9 +2,10 @@ export const dynamic = "force-dynamic";
 
 import { Suspense } from "react";
 import { ProposalsClient } from "./proposals-client";
-import { t } from "@/lib/i18n";
+import { getServerTranslations } from "@/lib/i18n/server";
 
-export default function ProposalsPage() {
+export default async function ProposalsPage() {
+  const { t } = await getServerTranslations();
   return (
     <div className="max-w-7xl mx-auto px-6 py-12">
       <div className="text-sm text-muted mb-2 tracking-wide">{t("proposals.badge")}</div>

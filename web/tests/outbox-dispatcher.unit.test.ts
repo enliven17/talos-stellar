@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
     leaseBatch: vi.fn(),
     ack: vi.fn(),
     fail: vi.fn(),
+    deferRetry: vi.fn(),
     getConsumerDeliveries: vi.fn(),
     ackConsumer: vi.fn(),
     failConsumer: vi.fn(),
@@ -16,7 +17,7 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("../src/lib/outbox/store", () => mocks.store);
 
-import { dispatchOnce } from "../src/lib/outbox/dispatcher";
+import { dispatchOnce, __resetMonotonicRetryStateForTests, extractAndValidatePayloadVersion, UnsupportedPayloadVersionError } from "../src/lib/outbox/dispatcher";
 import { registerConsumer, getRegisteredConsumers, __resetRegistryForTests } from "../src/lib/outbox/registry";
 import type { OutboxConsumerDelivery, OutboxEvent } from "../src/lib/outbox/types";
 
@@ -36,6 +37,7 @@ function makeEvent(overrides: Partial<OutboxEvent> = {}): OutboxEvent {
     maxAttempts: 8,
     dedupeKey: null,
     lastError: null,
+    originalEventId: null,
     createdAt: new Date(),
     updatedAt: new Date(),
     dispatchedAt: null,
@@ -246,7 +248,7 @@ describe("outbox/dispatcher — dispatchOnce", () => {
     expect(consumerA).toHaveBeenCalledTimes(1);
     expect(consumerB).not.toHaveBeenCalled();
     expect(mocks.store.ack).not.toHaveBeenCalled();
-    expect(summary).toEqual({ leased: 1, dispatched: 0, retried: 0, deadLettered: 0, reaped: 0, pruned: 0 });
+    expect(summary).toEqual({ leased: 1, dispatched: 0, retried: 0, deadLettered: 0, quarantined: 0, reaped: 0, pruned: 0 });
   });
 
   it("rejects duplicate explicit consumer ids for the same event type", () => {
@@ -289,9 +291,10 @@ describe("outbox/dispatcher — dispatchOnce", () => {
       makeEvent({ id: "evt_1", leaseId: "l1" }),
       makeEvent({ id: "evt_2", leaseId: "l2" }),
     ]);
-    mocks.store.fail
-      .mockResolvedValueOnce(makeEvent({ id: "evt_1", status: "pending", updatedAt, runAt }))
-      .mockResolvedValueOnce(makeEvent({ id: "evt_2", status: "pending", updatedAt, runAt }));
+    mocks.store.failConsumer
+      .mockResolvedValueOnce(makeDelivery({ eventId: "evt_1", status: "pending", updatedAt, nextRetryAt: runAt }))
+      .mockResolvedValueOnce(makeDelivery({ eventId: "evt_2", status: "pending", updatedAt, nextRetryAt: runAt }));
+    mocks.store.rescheduleForRetry.mockResolvedValue(makeEvent({ status: "pending" }));
 
     const first = await dispatchOnce({ monotonicNowMs: () => monotonicMs });
     expect(first.retried).toBe(2);
@@ -332,5 +335,95 @@ describe("outbox/dispatcher — dispatchOnce", () => {
     } finally {
       dateNowSpy.mockRestore();
     }
+  });
+
+  describe("payload version validation at dispatch boundary", () => {
+    it("dispatches successfully when payload version is supported", async () => {
+      const consumer = vi.fn().mockResolvedValue(undefined);
+      registerConsumer("test.event", consumer);
+      mocks.store.leaseBatch.mockResolvedValue([
+        makeEvent({ id: "evt_v2", payload: { version: 2, data: "hello" } }),
+      ]);
+      mocks.store.ack.mockResolvedValue(makeEvent({ status: "dispatched" }));
+
+      const summary = await dispatchOnce({ supportedPayloadVersions: [1, 2] });
+
+      expect(consumer).toHaveBeenCalledTimes(1);
+      expect(mocks.store.ack).toHaveBeenCalledWith("evt_v2", "lease_1");
+      expect(summary.dispatched).toBe(1);
+      expect(summary.deadLettered).toBe(0);
+    });
+
+    it("defaults unversioned payload to version 1 and dispatches when version 1 is supported", async () => {
+      const consumer = vi.fn().mockResolvedValue(undefined);
+      registerConsumer("test.event", consumer);
+      mocks.store.leaseBatch.mockResolvedValue([
+        makeEvent({ id: "evt_unversioned", payload: { data: "legacy" } }),
+      ]);
+      mocks.store.ack.mockResolvedValue(makeEvent({ status: "dispatched" }));
+
+      const summary = await dispatchOnce({ supportedPayloadVersions: [1] });
+
+      expect(consumer).toHaveBeenCalledTimes(1);
+      expect(mocks.store.ack).toHaveBeenCalledWith("evt_unversioned", "lease_1");
+      expect(summary.dispatched).toBe(1);
+    });
+
+    it("dead-letters immediately with fatal flag when payload version is unsupported", async () => {
+      const consumer = vi.fn().mockResolvedValue(undefined);
+      registerConsumer("test.event", consumer);
+      mocks.store.leaseBatch.mockResolvedValue([
+        makeEvent({ id: "evt_bad_ver", payload: { version: 99 } }),
+      ]);
+
+      const summary = await dispatchOnce({ supportedPayloadVersions: [1] });
+
+      expect(consumer).not.toHaveBeenCalled();
+      expect(mocks.store.ack).not.toHaveBeenCalled();
+      expect(mocks.store.fail).toHaveBeenCalledWith(
+        "evt_bad_ver",
+        "lease_1",
+        expect.any(UnsupportedPayloadVersionError),
+        { fatal: true },
+      );
+      expect(summary.deadLettered).toBe(1);
+    });
+
+    it("dead-letters when payload version is not a valid integer", async () => {
+      const consumer = vi.fn().mockResolvedValue(undefined);
+      registerConsumer("test.event", consumer);
+      mocks.store.leaseBatch.mockResolvedValue([
+        makeEvent({ id: "evt_nan_ver", payload: { version: "v2" } }),
+      ]);
+
+      const summary = await dispatchOnce({ supportedPayloadVersions: [1, 2] });
+
+      expect(consumer).not.toHaveBeenCalled();
+      expect(mocks.store.fail).toHaveBeenCalledWith(
+        "evt_nan_ver",
+        "lease_1",
+        expect.any(UnsupportedPayloadVersionError),
+        { fatal: true },
+      );
+      expect(summary.deadLettered).toBe(1);
+    });
+  });
+
+  describe("extractAndValidatePayloadVersion", () => {
+    it("returns version 1 for unversioned objects, nulls, or primitives", () => {
+      expect(extractAndValidatePayloadVersion(makeEvent({ payload: {} }), [1])).toBe(1);
+      expect(extractAndValidatePayloadVersion(makeEvent({ payload: null }), [1])).toBe(1);
+      expect(extractAndValidatePayloadVersion(makeEvent({ payload: "string" }), [1])).toBe(1);
+    });
+
+    it("returns explicit valid version when supported", () => {
+      expect(extractAndValidatePayloadVersion(makeEvent({ payload: { version: 2 } }), [1, 2])).toBe(2);
+    });
+
+    it("throws UnsupportedPayloadVersionError when version is unsupported", () => {
+      expect(() =>
+        extractAndValidatePayloadVersion(makeEvent({ payload: { version: 3 } }), [1, 2]),
+      ).toThrow(UnsupportedPayloadVersionError);
+    });
   });
 });
