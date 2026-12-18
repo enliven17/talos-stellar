@@ -47,17 +47,30 @@ cron or scheduled workflow (see `docs/DR_RUNBOOK.md` § Wiring backups).
 └─────────────────┘                 └─────────────────┘
 ```
 
-Both backups share the same encryption envelope so a maintainer can inspect
+Both backups share the same versioned encryption envelope so a maintainer can inspect
 either with `backup-doctor` years later without source code:
 
 ```
-"ENC::" + base64(salt[16] | nonce[12] | AES-256-GCM(ct) | gcmTag[16])
+v2 (default):
+  "ENC::" + base64(version[1=0x02] | kdfId[1=0x01] | iterations[4 uint32 BE] |
+                   salt[16] | nonce[12] | AES-256-GCM(ct, aad=header[0..34]) | gcmTag[16])
+
+v1 (legacy prime-agent, decrypt-compatible):
+  "ENC::" + base64(version[1=0x01] | salt[16] | nonce[12] | AES-256-GCM(ct) | gcmTag[16])
+
+legacy unversioned (pre-v2 web, decrypt-compatible):
+  "ENC::" + base64(salt[16] | nonce[12] | AES-256-GCM(ct) | gcmTag[16])
 ```
 
-KDF: PBKDF2-HMAC-SHA256, 200 000 iterations, 32-byte derived key.
+KDF: PBKDF2-HMAC-SHA256 (`kdfId = 1`), 200 000 default iterations (v2 records the
+iteration count in the header and bounds decryption to 100 000..2 000 000), 32-byte
+derived key. In v2, the full 34-byte serialized header (`version || kdfId || iterations ||
+salt || nonce`) is authenticated as AES-GCM associated data (AAD), so tampering with any
+header field fails authentication.
 
 This format is **wire-compatible** between `web/src/lib/backup-crypto.ts`
-and `packages/prime-agent/src/talos_agent/crypto.py`.
+and `packages/prime-agent/src/talos_agent/crypto.py`, locked down by shared
+cross-language vectors in `web/tests/fixtures/backup-restore/crypto-test-vectors.json`.
 
 ---
 
