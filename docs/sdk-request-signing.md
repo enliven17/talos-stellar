@@ -85,6 +85,28 @@ latency; `INVALID_RESULT` indicates a provider contract bug. Clock or replay
 rejections are server verification concerns. FormData and streaming bodies are
 rejected because they cannot be replayed and canonicalized safely.
 
+## Server-side verification
+
+The web app verifies `talos-request-v1` signatures in
+`web/src/lib/security/request-signature.ts`. It rebuilds the canonical
+request from the published signing vectors, rejects timestamps outside a
+five-minute clock-skew window, and claims each nonce once per key ID after
+the signature verifies, so forged requests cannot burn a client's nonce.
+Rejections are `401` responses with a distinct, privacy-safe `code`:
+`signature_missing`, `signature_malformed`,
+`signature_unsupported_version`, `signature_unknown_key`,
+`signature_stale_timestamp`, `signature_replayed_nonce`, or
+`signature_invalid`. Hop-by-hop transport headers added by fetch runtimes
+and proxies after signing are dropped before canonicalization.
+
+Enforcement is opt-in per route and defaults to off. List route paths in
+`TALOS_REQUEST_SIGNATURE_ROUTES` (comma separated; a trailing `/*` covers a
+subtree), for example `TALOS_REQUEST_SIGNATURE_ROUTES=/api/jobs/*`. Routes
+not listed keep accepting unsigned API-key clients. By default the
+`X-Talos-Key-Id` header must be the signer's Stellar public key; routes can
+inject a resolver for named key IDs. The default nonce store is
+process-local, so inject a durable store before enforcing across replicas.
+
 ## Limitations
 
 This release signs SDK HTTP requests and exposes raw
