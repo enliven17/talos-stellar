@@ -16,6 +16,7 @@ export {
   isProviderFailure,
   extractHttpStatus,
   isTrustedObservation,
+  extractObservationSource,
 } from "./horizon";
 export { applyRepair } from "./repair";
 export {
@@ -28,6 +29,17 @@ export {
   describeProposedRepair,
 } from "./plan";
 export type { DryRunPlanDeps, ExecutePlanDeps } from "./plan";
+export {
+  recordEvidence,
+  getEvidenceTrail,
+  clearEvidenceTrail,
+  getEvidenceCount,
+  truncateTxHash,
+  sanitizeEvidenceMetadata,
+  DEFAULT_MAX_EVIDENCE_ENTRIES,
+  MAX_READ_LIMIT,
+  DEFAULT_READ_LIMIT,
+} from "./evidence";
 export {
   computeTransition,
   transitionFromPending,
@@ -48,6 +60,7 @@ export {
   getObservationAge,
   isObservationStale,
   getPaymentObservation,
+  buildFinalityEvidence,
 } from "./state-machine";
 export type {
   FinalityStatus,
@@ -74,4 +87,6 @@ export type {
   RepairPlanExecutionResult,
   ObservationStatus,
   PaymentObservation,
+  FinalityEvidence,
+  ObservationSource,
 } from "./types";

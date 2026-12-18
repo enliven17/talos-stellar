@@ -254,6 +254,7 @@ export async function pollTransaction(
         successful: true,
         networkPassphrase,
         observedAt,
+        source: "horizon",
       };
     } else {
       // Transaction was included in a ledger but the operation set failed
@@ -266,6 +267,7 @@ export async function pollTransaction(
         detail,
         networkPassphrase,
         observedAt,
+        source: "horizon",
       };
     }
   } catch (err) {
@@ -273,7 +275,7 @@ export async function pollTransaction(
 
     if (httpStatus === 404) {
       // Transaction not yet on chain (or was never submitted)
-      return { outcome: "not_found", networkPassphrase };
+      return { outcome: "not_found", networkPassphrase, source: "horizon" };
     }
 
     // 429 rate-limit or 5xx transient: retryable
@@ -288,8 +290,19 @@ export async function pollTransaction(
       retryable,
       networkPassphrase,
       reasonCode,
+      source: "horizon",
     };
   }
+}
+
+/**
+ * Extract observation source from a Horizon poll result, defaulting to "horizon".
+ */
+export function extractObservationSource(pollResult?: HorizonPollResult | null): string {
+  if (pollResult && "source" in pollResult && typeof pollResult.source === "string" && pollResult.source) {
+    return pollResult.source;
+  }
+  return "horizon";
 }
 
 /**

@@ -45,6 +45,7 @@ export function loadReconcilerConfig(): ReconcilerConfig {
       "RECONCILER_STALE_OBSERVATION_THRESHOLD",
       parseInt(process.env.RECONCILER_MAX_LEDGER_GAP || "120", 10) || 120,
     ),
+    maxEvidenceEntries: parseIntEnv("RECONCILER_MAX_EVIDENCE_ENTRIES", 500),
   };
 }
 

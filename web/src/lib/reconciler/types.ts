@@ -123,14 +123,41 @@ export type HorizonFailureCategory =
   | "provider_failure"
   | "unknown";
 
+// ─── Evidence Trail ─────────────────────────────────────────────────────────
+
+/** Observation sources recognized during payment finality reconciliation. */
+export type ObservationSource =
+  | "horizon"
+  | "wall_clock"
+  | "ledger_gap"
+  | "reconciler";
+
+/**
+ * Immutable evidence record capturing a payment finality decision:
+ *   - The closed ledger sequence number observed or evaluated
+ *   - The observation source (e.g., horizon, wall_clock, ledger_gap, reconciler)
+ *   - The transition reason explaining the state machine decision
+ */
+export interface FinalityEvidence {
+  txHash?: string;
+  txHashTruncated?: string;
+  ledger: number | null;
+  observationSource: string;
+  transitionReason: string;
+  fromStatus: FinalityStatus;
+  toStatus: FinalityStatus;
+  decidedAt: Date;
+  metadata?: Record<string, unknown>;
+}
+
 // ─── Horizon Poll Result ──────────────────────────────────────────────────────
 
 /** Discriminated union returned by the Horizon polling layer. */
 export type HorizonPollResult =
-  | { outcome: "confirmed"; ledger: number; successful: true; networkPassphrase?: string; observedAt?: Date }
-  | { outcome: "failed";    ledger: number; successful: false; detail?: string; networkPassphrase?: string; observedAt?: Date }
-  | { outcome: "not_found"; networkPassphrase?: string }
-  | { outcome: "error";     message: string; retryable: boolean; networkPassphrase?: string; reasonCode?: HorizonProviderFailureReasonCode };
+  | { outcome: "confirmed"; ledger: number; successful: true; networkPassphrase?: string; observedAt?: Date; source?: string }
+  | { outcome: "failed";    ledger: number; successful: false; detail?: string; networkPassphrase?: string; observedAt?: Date; source?: string }
+  | { outcome: "not_found"; networkPassphrase?: string; source?: string }
+  | { outcome: "error";     message: string; retryable: boolean; networkPassphrase?: string; reasonCode?: HorizonProviderFailureReasonCode; source?: string };
 
 // ─── Observation Status ───────────────────────────────────────────────────────
 
@@ -165,6 +192,9 @@ export interface TxRecordUpdate {
   reasonCode?: HorizonProviderFailureReasonCode;
   repairApplied?: boolean;
   updatedAt?: Date;
+  evidence?: FinalityEvidence;
+  observationSource?: string;
+  transitionReason?: string;
 }
 
 // ─── Repair Result ────────────────────────────────────────────────────────────
@@ -254,6 +284,11 @@ export interface ReconcilerConfig {
    * Default: 120 (matches maxLedgerGap).
    */
   staleObservationThreshold?: number;
+  /**
+   * Maximum number of evidence trail entries retained in memory.
+   * Default: 500.
+   */
+  maxEvidenceEntries?: number;
 }
 
 // ─── Scheduler State (in-process singleton) ──────────────────────────────────

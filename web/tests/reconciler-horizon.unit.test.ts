@@ -220,7 +220,7 @@ describe("reconciler/horizon - pollTransaction integration with reason codes", (
     });
 
     const result = await pollTransaction("tx_hash_123", "https://horizon-testnet.stellar.org");
-    expect(result).toEqual({ outcome: "not_found" });
+    expect(result).toEqual({ outcome: "not_found", source: "horizon" });
   });
 
   it("attaches UNAUTHORIZED reason code and retryable=false on HTTP 401", async () => {
@@ -232,6 +232,7 @@ describe("reconciler/horizon - pollTransaction integration with reason codes", (
     const result = await pollTransaction("tx_hash_123", "https://horizon-testnet.stellar.org");
     expect(result).toEqual({
       outcome: "error",
+      source: "horizon",
       message: "Invalid Horizon API Key",
       retryable: false,
       reasonCode: "UNAUTHORIZED",
@@ -247,6 +248,7 @@ describe("reconciler/horizon - pollTransaction integration with reason codes", (
     const result = await pollTransaction("tx_hash_123", "https://horizon-testnet.stellar.org");
     expect(result).toEqual({
       outcome: "error",
+      source: "horizon",
       message: "Forbidden: IP not allowlisted",
       retryable: false,
       reasonCode: "FORBIDDEN",
@@ -262,6 +264,7 @@ describe("reconciler/horizon - pollTransaction integration with reason codes", (
     const result = await pollTransaction("tx_hash_123", "https://horizon-testnet.stellar.org");
     expect(result).toEqual({
       outcome: "error",
+      source: "horizon",
       message: "Rate limit exceeded. Try again later.",
       retryable: true,
       reasonCode: "RATE_LIMITED",
@@ -277,6 +280,7 @@ describe("reconciler/horizon - pollTransaction integration with reason codes", (
     const result = await pollTransaction("tx_hash_123", "https://horizon-testnet.stellar.org");
     expect(result).toEqual({
       outcome: "error",
+      source: "horizon",
       message: "Horizon undergoing maintenance",
       retryable: true,
       reasonCode: "PROVIDER_UNAVAILABLE",
@@ -292,6 +296,7 @@ describe("reconciler/horizon - pollTransaction integration with reason codes", (
     const result = await pollTransaction("tx_hash_123", "https://horizon-testnet.stellar.org");
     expect(result).toEqual({
       outcome: "error",
+      source: "horizon",
       message: "Internal server error in ingestion loop",
       retryable: true,
       reasonCode: "PROVIDER_ERROR",
@@ -304,6 +309,7 @@ describe("reconciler/horizon - pollTransaction integration with reason codes", (
     const result = await pollTransaction("tx_hash_123", "https://horizon-testnet.stellar.org");
     expect(result).toEqual({
       outcome: "error",
+      source: "horizon",
       message: "fetch failed: ECONNREFUSED 127.0.0.1:8000",
       retryable: true,
       reasonCode: "NETWORK_ERROR",
@@ -319,6 +325,7 @@ describe("reconciler/horizon - pollTransaction integration with reason codes", (
     const result = await pollTransaction("tx_hash_123", "https://horizon-testnet.stellar.org");
     expect(result).toEqual({
       outcome: "confirmed",
+      source: "horizon",
       ledger: 10450,
       // #1529 stamps the trusted observation time.
       observedAt: expect.any(Date),
@@ -340,6 +347,7 @@ describe("reconciler/horizon - pollTransaction integration with reason codes", (
     const result = await pollTransaction("tx_hash_123", "https://horizon-testnet.stellar.org");
     expect(result).toEqual({
       outcome: "failed",
+      source: "horizon",
       ledger: 10450,
       successful: false,
       detail: "tx_insufficient_balance",
