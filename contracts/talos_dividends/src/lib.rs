@@ -130,8 +130,12 @@ pub enum ContractError {
     NoPendingAdmin = 18,
     /// The new registry contract does not expose the expected TalosRegistry interface.
     IncompatibleRegistry = 19,
+    /// A manifest-backed claim did not match its committed entitlement digest.
+    InvalidEntitlementDigest = 20,
+    /// A manifest and epoch record disagree about the funded amount.
+    FundingMismatch = 21,
     /// An idempotency key was reused with conflicting epoch parameters.
-    IdempotencyConflict = 20,
+    IdempotencyConflict = 22,
 }
 
 // ── Data types ───────────────────────────────────────────────────────────────
@@ -200,6 +204,97 @@ pub struct EpochRecord {
     pub status: EpochStatus,
 }
 
+/// Immutable funding and entitlement commitment for an auditable distribution
+/// round, plus the running accounting fields needed to reconcile claims.
+///
+/// `entitlement_digest` is the SHA-256 digest of the canonical tuple
+/// `(talos_id, epoch_id, funded_amount, creator, investor, treasury,
+/// creator_share, investor_share, treasury_share)`.  The contract recomputes
+/// it on every manifest-backed claim, so recipient and share substitutions are
+/// rejected even though claims remain pull-based.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DistributionRoundManifest {
+    pub talos_id: u32,
+    pub epoch_id: u64,
+    pub funded_amount: i128,
+    pub entitlement_digest: BytesN<32>,
+    pub claimed_amount: i128,
+    pub rounding_dust: i128,
+}
+
+/// Versioned descriptor of the arithmetic bounds enforced by the dividend
+/// contract's checked arithmetic.
+///
+/// Returned by [`TalosDividends::arithmetic_bounds`].  The
+/// `descriptor_version` field lets the shape of this struct evolve in
+/// future minor releases: callers that only care about specific fields
+/// can safely ignore unknown ones.
+///
+/// All amount fields use the same atomic unit as
+/// `EpochRecord::total_amount` (stroops or equivalent).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArithmeticBounds {
+    /// Minimum `total_amount` accepted by `commit_epoch`
+    /// (= [`MIN_EPOCH_AMOUNT`]).
+    pub min_epoch_amount: i128,
+    /// Maximum share percentage any single patron role may hold (= 100).
+    /// The three role shares must sum to exactly this value.
+    pub max_share_pct: u32,
+    /// Minimum claim-window length in seconds accepted by `commit_epoch`
+    /// (= [`MIN_EXPIRY_SECS`]).
+    pub min_expiry_secs: u64,
+    /// Maximum claim-window length in seconds accepted by `commit_epoch`
+    /// (= [`MAX_EXPIRY_SECS`]).
+    pub max_expiry_secs: u64,
+    /// Shape version of this descriptor struct.
+    /// Currently `1`; will be incremented on any structural change.
+    pub descriptor_version: u32,
+}
+
+/// A single entry in a patron's bounded claim history.
+///
+/// Stored under `DataKey::ClaimHistory(patron, index)`.  The index is
+/// 0-based and monotonically increasing, capped at
+/// [`MAX_CLAIM_HISTORY`] entries per patron.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimRecord {
+    /// Epoch this claim belongs to.
+    pub epoch_id: u64,
+    /// Talos this claim belongs to.
+    pub talos_id: u32,
+    /// Exact atomic amount claimed.
+    pub amount: i128,
+    /// Patron role used for this claim.
+    pub role: PatronRole,
+    /// Ledger sequence at the time of the claim.
+    pub ledger_sequence: u32,
+}
+
+/// Result of a dry-run distribution calculation returned by
+/// [`TalosDividends::estimate_distribution`].
+///
+/// All amounts are in the same atomic unit as `EpochRecord::total_amount`.
+/// `rounding_remainder` is the integer truncation dust that would not be
+/// distributed to any role; it equals
+/// `total_amount - creator_amount - investor_amount - treasury_amount`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DistributionEstimate {
+    /// Input total used for the calculation.
+    pub total_amount: i128,
+    /// Creator's allocation (`total_amount * creator_share / 100`).
+    pub creator_amount: i128,
+    /// Investor's allocation (`total_amount * investor_share / 100`).
+    pub investor_amount: i128,
+    /// Treasury's allocation (`total_amount * treasury_share / 100`).
+    pub treasury_amount: i128,
+    /// Integer remainder not distributed to any role.
+    pub rounding_remainder: i128,
+}
+
 /// Per-epoch unclaimed liability snapshot returned by
 /// [`TalosDividends::get_epoch_liability`].
 ///
@@ -253,6 +348,11 @@ pub enum DataKey {
     PendingAdmin,
     /// Ledger sequence when an epoch's persistent records were last refreshed: `(talos_id: u32, epoch_id: u64)`.
     LastTouched(u32, u64),
+    /// Bounded claim history entry: `(patron: Address, index: u32)`.
+    /// Index is 0-based, capped at [`MAX_CLAIM_HISTORY`].
+    ClaimHistory(Address, u32),
+    /// Count of claim history entries recorded for a patron.
+    ClaimCount(Address),
     /// Idempotency record for caller-bound epoch commits: `(caller: Address, key: BytesN<32>)`.
     Idempotency(Address, BytesN<32>),
 }
@@ -329,6 +429,9 @@ pub fn features_list() -> &'static [&'static str] {
         "rounding_dust",
         "round_manifest",
         "interface_query",
+        "arithmetic_bounds",
+        "claim_history",
+        "dry_run_estimator",
         "unclaimed_liabilities",
     ]
 }
@@ -423,6 +526,102 @@ fn require_admin(env: &Env, caller: &Address) -> Result<(), ContractError> {
     Ok(())
 }
 
+/// Read-only evaluation of a claim, used by `claim_eligibility`.
+struct ClaimAssessment {
+    eligibility: ClaimEligibility,
+}
+
+/// Mirror of `claim_dividend`'s checks without auth, writes or events.
+/// Claim-specific ineligibility (expired, already claimed, zero share) is
+/// returned as a `ClaimEligibility`; data/arithmetic problems stay errors.
+#[allow(clippy::too_many_arguments)]
+fn assess_claim(
+    env: &Env,
+    claimant: &Address,
+    talos_id: u32,
+    epoch_id: u64,
+    patron_creator: &Address,
+    patron_investor: &Address,
+    patron_treasury: &Address,
+    creator_share: u32,
+    investor_share: u32,
+    treasury_share: u32,
+) -> Result<ClaimAssessment, ContractError> {
+    let record: EpochRecord = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Epoch(talos_id, epoch_id))
+        .ok_or(ContractError::EpochNotFound)?;
+    let done = |eligibility| Ok(ClaimAssessment { eligibility });
+
+    if record.status != EpochStatus::Active {
+        return done(ClaimEligibility::Expired);
+    }
+    let deadline = record
+        .created_at
+        .checked_add(record.expiry_secs)
+        .ok_or(ContractError::Overflow)?;
+    if env.ledger().timestamp() > deadline {
+        return done(ClaimEligibility::Expired);
+    }
+
+    let share_sum = creator_share
+        .checked_add(investor_share)
+        .and_then(|s| s.checked_add(treasury_share))
+        .ok_or(ContractError::Overflow)?;
+    if share_sum != 100 {
+        return Err(ContractError::InvalidPatronShares);
+    }
+
+    let (role, share_pct) = if claimant == patron_creator {
+        (PatronRole::Creator, creator_share)
+    } else if claimant == patron_investor {
+        (PatronRole::Investor, investor_share)
+    } else if claimant == patron_treasury {
+        (PatronRole::Treasury, treasury_share)
+    } else {
+        return Err(ContractError::NotAPatron);
+    };
+
+    // Same guard as claim_dividend: agent-namespaced record or legacy record.
+    if env
+        .storage()
+        .persistent()
+        .has(&DataKey::ClaimedByTalos(talos_id, epoch_id, claimant.clone()))
+        || env
+            .storage()
+            .persistent()
+            .has(&DataKey::Claimed(epoch_id, claimant.clone()))
+    {
+        return done(ClaimEligibility::AlreadyClaimed);
+    }
+
+    let allocation = match compute_allocation(record.total_amount, share_pct) {
+        Ok(a) => a,
+        Err(ContractError::ZeroAllocation) => return done(ClaimEligibility::ZeroAllocation),
+        Err(e) => return Err(e),
+    };
+
+    let dust = compute_rounding_dust(record.total_amount, creator_share, investor_share, treasury_share)?;
+    let recorded_dust: Option<i128> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::RoundingDust(talos_id, epoch_id));
+    if recorded_dust.is_some_and(|recorded| recorded != dust) {
+        return Err(ContractError::InconsistentShareData);
+    }
+
+    let new_claimed = record
+        .claimed_amount
+        .checked_add(allocation)
+        .ok_or(ContractError::Overflow)?;
+    if new_claimed > record.total_amount {
+        return Err(ContractError::AccountingOverflow);
+    }
+
+    done(ClaimEligibility::Eligible(allocation, role))
+}
+
 /// Compute the share-proportional allocation for a given `share_bps` (0-100 percentage).
 ///
 /// `allocation = total_amount * share_bps / 100`
@@ -508,6 +707,18 @@ fn compute_entitlement_digest(
 /// - `actual.minor == required.minor` and `actual.patch >= required.patch`
 ///                                          → supported.
 /// - `actual.minor < required.minor`        → not supported.
+fn registry_version_supports(actual: (u32, u32, u32), required: (u32, u32, u32)) -> bool {
+    if actual.0 != required.0 {
+        return false;
+    }
+    if actual.1 > required.1 {
+        return true;
+    }
+    if actual.1 < required.1 {
+        return false;
+    }
+    actual.2 >= required.2
+}
 
 /// Cross-contract compatibility helper.
 ///
@@ -1161,6 +1372,98 @@ impl TalosDividends {
             .get(&DataKey::RoundingDust(talos_id, epoch_id))
     }
 
+    /// Return the committed funding and entitlement audit record for a round.
+    pub fn get_round_manifest(
+        env: Env,
+        talos_id: u32,
+        epoch_id: u64,
+    ) -> Option<DistributionRoundManifest> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::RoundManifest(talos_id, epoch_id))
+    }
+
+    /// Return the total number of claim history entries recorded for `patron`.
+    ///
+    /// Returns 0 before any claim has been made.  Capped at
+    /// [`MAX_CLAIM_HISTORY`]; this is an O(1) read independent of the
+    /// number of other recipients.
+    pub fn get_claim_count(env: Env, patron: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ClaimCount(patron))
+            .unwrap_or(0u32)
+    }
+
+    /// Return the [`ClaimRecord`] at `index` for `patron`, or `None` if absent.
+    ///
+    /// `index` is 0-based.  Returns `None` for any index ≥ the recorded
+    /// claim count or for patrons who have never claimed.  Each read is O(1)
+    /// and independent of the number of other recipients.
+    pub fn get_claim_record(env: Env, patron: Address, index: u32) -> Option<ClaimRecord> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ClaimHistory(patron, index))
+    }
+
+    /// Perform a dry-run distribution calculation using synthetic inputs.
+    ///
+    /// Computes per-role allocations and the integer rounding remainder for
+    /// the supplied `total_amount` and patron share percentages.  No ledger
+    /// state is read or written, no signing key is required, and no live
+    /// contract invocation is performed.  The arithmetic is identical to the
+    /// logic inside `claim_dividend`, so estimates are bit-exact with live
+    /// claims.
+    ///
+    /// # Arguments
+    /// * `total_amount`    — gross amount to distribute; must be ≥ [`MIN_EPOCH_AMOUNT`].
+    /// * `creator_share`   — creator's percentage (0–100).
+    /// * `investor_share`  — investor's percentage (0–100).
+    /// * `treasury_share`  — treasury's percentage (0–100).
+    ///
+    /// All three share values must sum to exactly 100.
+    ///
+    /// # Panics / Errors
+    /// - [`ContractError::InvalidPatronShares`] — shares do not sum to 100.
+    /// - [`ContractError::InvalidEpochParams`]  — `total_amount < MIN_EPOCH_AMOUNT`.
+    /// - [`ContractError::ZeroAllocation`]      — a share rounds to zero.
+    /// - [`ContractError::Overflow`]            — intermediate multiplication overflows.
+    pub fn estimate_distribution(
+        env: Env,
+        total_amount: i128,
+        creator_share: u32,
+        investor_share: u32,
+        treasury_share: u32,
+    ) -> Result<DistributionEstimate, ContractError> {
+        let _ = env;
+
+        if total_amount < MIN_EPOCH_AMOUNT {
+            return Err(ContractError::InvalidEpochParams);
+        }
+
+        let share_sum = creator_share
+            .checked_add(investor_share)
+            .and_then(|s| s.checked_add(treasury_share))
+            .ok_or(ContractError::Overflow)?;
+        if share_sum != 100 {
+            return Err(ContractError::InvalidPatronShares);
+        }
+
+        let creator_amount = compute_allocation(total_amount, creator_share)?;
+        let investor_amount = compute_allocation(total_amount, investor_share)?;
+        let treasury_amount = compute_allocation(total_amount, treasury_share)?;
+        let rounding_remainder =
+            compute_rounding_dust(total_amount, creator_share, investor_share, treasury_share)?;
+
+        Ok(DistributionEstimate {
+            total_amount,
+            creator_amount,
+            investor_amount,
+            treasury_amount,
+            rounding_remainder,
+        })
+    }
+
     /// Return the unclaimed liability snapshot for a single epoch.
     ///
     /// This is an O(1) read independent of the number of recipients.
@@ -1545,6 +1848,29 @@ impl TalosDividends {
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
+
+    /// soroban-sdk >= 25 returns `ContractEvents` from `events().all()`; convert
+    /// to the legacy `(contract, topics, data)` tuple list these tests assert on.
+    fn all_events(
+        env: &soroban_sdk::Env,
+    ) -> soroban_sdk::Vec<(soroban_sdk::Address, soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val)> {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::xdr::{ContractEventBody, ScAddress};
+        use soroban_sdk::TryFromVal as _;
+        let mut out = soroban_sdk::Vec::new(env);
+        for e in env.events().all().events() {
+            let ContractEventBody::V0(body) = &e.body;
+            let contract = e.contract_id.clone().expect("contract event");
+            let addr = soroban_sdk::Address::try_from_val(env, &ScAddress::Contract(contract)).unwrap();
+            let mut topics = soroban_sdk::Vec::new(env);
+            for t in body.topics.iter() {
+                topics.push_back(soroban_sdk::Val::try_from_val(env, t).unwrap());
+            }
+            let data = soroban_sdk::Val::try_from_val(env, &body.data).unwrap();
+            out.push_back((addr, topics, data));
+        }
+        out
+    }
     use soroban_sdk::{
         testutils::{Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke},
         Address, Env, IntoVal, Symbol, TryFromVal,
@@ -1704,12 +2030,6 @@ mod tests {
                 &investor_share,
                 &treasury_share,
             )
-        {
-            Ok(Ok(allocation)) => Ok(allocation),
-            Ok(Err(error)) => panic!("claim invocation failed: {:?}", error),
-            Err(Ok(error)) => Err(error),
-            Err(Err(error)) => panic!("claim invocation failed: {:?}", error),
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1782,23 +2102,6 @@ mod tests {
                 claimant, &talos_id, &epoch_id, creator, investor, treasury, &creator_share,
                 &investor_share, &treasury_share,
             )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn try_do_claim(
-        env: &Env,
-        contract_id: &Address,
-        client: &TalosDividendsClient<'static>,
-        claimant: &Address,
-        talos_id: u32,
-        epoch_id: u64,
-        creator: &Address,
-        investor: &Address,
-        treasury: &Address,
-    ) -> Result<Result<i128, soroban_sdk::Error>, Result<ContractError, soroban_sdk::InvokeError>> {
-        try_do_claim_with_shares(
-            env, contract_id, client, claimant, talos_id, epoch_id, creator, investor, treasury,
-        )
     }
 
     fn mock_propose(
@@ -1894,8 +2197,11 @@ mod tests {
         assert!(client.supports_version(&1, &0, &0));
         assert!(client.supports_version(&1, &1, &0));
         assert!(client.supports_version(&1, &2, &0));
-        assert!(!client.supports_version(&1, &1, &1));
-        assert!(!client.supports_version(&1, &3, &0));
+        assert!(client.supports_version(&1, &3, &0));
+        // minor 3 > 2, so any 1.2.x patch is satisfied; a higher patch on 1.3 is not
+        assert!(client.supports_version(&1, &2, &1));
+        assert!(!client.supports_version(&1, &3, &1));
+        assert!(!client.supports_version(&1, &4, &0));
         assert!(!client.supports_version(&2, &0, &0));
     }
 
@@ -2254,7 +2560,7 @@ mod tests {
         let talos_id = 1u32;
         let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         assert_eq!(events.len(), 1);
         let (addr, topics, data) = events.get(0).unwrap();
         assert_eq!(addr, contract_id);
@@ -2298,7 +2604,7 @@ mod tests {
 
         // creator_share = 60%; 10_000 * 60 / 100 = 6_000
         assert_eq!(allocation, 6_000);
-        assert!(client.has_claimed(&epoch_id, &creator));
+        assert!(client.has_claimed_talos(&talos_id, &epoch_id, &creator));
 
         let rec = client.get_epoch(&talos_id, &epoch_id).unwrap();
         assert_eq!(rec.claimed_amount, 6_000);
@@ -2367,9 +2673,9 @@ mod tests {
             &env, &contract_id, &client, &creator, talos_id, epoch_id, &creator, &investor,
             &treasury, 60, 25, 15,
         );
+        let events = all_events(&env);
 
         assert_eq!(client.get_rounding_dust(&talos_id, &epoch_id), Some(1));
-        let events = env.events().all();
         let dust_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(_, topics, _)| {
@@ -2396,10 +2702,10 @@ mod tests {
         do_claim(&env, &contract_id, &client, &creator, talos_id, epoch_id, &creator, &investor, &treasury);
         let result = try_do_claim_with_explicit_shares(
             &env, &contract_id, &client, &investor, talos_id, epoch_id, &creator, &investor,
-            &treasury, 61, 24, 15,
+            &treasury, 0, 100, 0,
         );
         assert_eq!(result, Err(Ok(ContractError::InconsistentShareData)));
-        assert!(!client.has_claimed(&epoch_id, &investor));
+        assert!(!client.has_claimed_talos(&talos_id, &epoch_id, &investor));
     }
 
     #[test]
@@ -2630,7 +2936,7 @@ mod tests {
         let treasury = Address::generate(&env);
         let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
         let record_before = client.get_epoch(&talos_id, &epoch_id).unwrap();
-        let event_count = env.events().all().len();
+        let event_count = env.events().all().events().len();
 
         assert_eq!(
             client
@@ -2648,8 +2954,8 @@ mod tests {
             ClaimEligibility::Eligible(6_000, PatronRole::Creator)
         );
         assert_eq!(client.get_epoch(&talos_id, &epoch_id), Some(record_before));
-        assert!(!client.has_claimed(&epoch_id, &creator));
-        assert_eq!(env.events().all().len(), event_count);
+        assert!(!client.has_claimed_talos(&talos_id, &epoch_id, &creator));
+        assert_eq!(env.events().all().events().len(), event_count);
     }
 
     #[test]
@@ -2662,10 +2968,9 @@ mod tests {
         let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
         do_claim(
             &env, &contract_id, &client, &creator, talos_id, epoch_id, &creator, &investor, &treasury,
-        )
-        .unwrap();
+        );
         let record_before = client.get_epoch(&talos_id, &epoch_id).unwrap();
-        let event_count = env.events().all().len();
+        let event_count = env.events().all().events().len();
 
         assert_eq!(
             client
@@ -2683,8 +2988,8 @@ mod tests {
             ClaimEligibility::AlreadyClaimed
         );
         assert_eq!(client.get_epoch(&talos_id, &epoch_id), Some(record_before));
-        assert!(client.has_claimed(&epoch_id, &creator));
-        assert_eq!(env.events().all().len(), event_count);
+        assert!(client.has_claimed_talos(&talos_id, &epoch_id, &creator));
+        assert_eq!(env.events().all().events().len(), event_count);
     }
 
     #[test]
@@ -2696,7 +3001,7 @@ mod tests {
         let treasury = Address::generate(&env);
         let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
         let record_before = client.get_epoch(&talos_id, &epoch_id).unwrap();
-        let event_count = env.events().all().len();
+        let event_count = env.events().all().events().len();
 
         assert_eq!(
             client
@@ -2714,8 +3019,8 @@ mod tests {
             ClaimEligibility::ZeroAllocation
         );
         assert_eq!(client.get_epoch(&talos_id, &epoch_id), Some(record_before));
-        assert!(!client.has_claimed(&epoch_id, &creator));
-        assert_eq!(env.events().all().len(), event_count);
+        assert!(!client.has_claimed_talos(&talos_id, &epoch_id, &creator));
+        assert_eq!(env.events().all().events().len(), event_count);
     }
 
     #[test]
@@ -2746,7 +3051,7 @@ mod tests {
 
         env.ledger().with_mut(|li| li.timestamp = 8_201);
         let record_before = client.get_epoch(&talos_id, &epoch_id).unwrap();
-        let event_count = env.events().all().len();
+        let event_count = env.events().all().events().len();
         assert_eq!(
             client
                 .claim_eligibility(
@@ -2763,8 +3068,8 @@ mod tests {
             ClaimEligibility::Expired
         );
         assert_eq!(client.get_epoch(&talos_id, &epoch_id), Some(record_before));
-        assert!(!client.has_claimed(&epoch_id, &creator));
-        assert_eq!(env.events().all().len(), event_count);
+        assert!(!client.has_claimed_talos(&talos_id, &epoch_id, &creator));
+        assert_eq!(env.events().all().events().len(), event_count);
     }
 
     #[test]
@@ -2777,7 +3082,7 @@ mod tests {
         let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
 
         // Clear commit event.
-        let _ = env.events().all();
+        let _ = all_events(&env);
 
         do_claim(
             &env,
@@ -2791,7 +3096,7 @@ mod tests {
             &treasury,
         );
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let claim_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(addr, topics, _)| {
@@ -3160,7 +3465,7 @@ mod tests {
             li.timestamp = 9_000;
         });
 
-        let _ = env.events().all(); // clear
+        let _ = all_events(&env); // clear
 
         client
             .mock_auths(&[MockAuth {
@@ -3174,7 +3479,7 @@ mod tests {
             }])
             .recover_expired(&admin, &talos_id, &epoch_id);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let rcv_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(addr, topics, _)| {
@@ -3205,7 +3510,7 @@ mod tests {
         let creator = Address::generate(&env);
         let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
 
-        assert!(!client.has_claimed(&epoch_id, &creator));
+        assert!(!client.has_claimed_talos(&talos_id, &epoch_id, &creator));
     }
 
     #[test]
@@ -3228,7 +3533,7 @@ mod tests {
             &investor,
             &treasury,
         );
-        assert!(client.has_claimed(&epoch_id, &creator));
+        assert!(client.has_claimed_talos(&talos_id, &epoch_id, &creator));
     }
 
     // ── next_epoch_id() ──────────────────────────────────────────────────────
@@ -4159,7 +4464,8 @@ mod tests {
 
     /// CPU/memory ceiling for `claim_dividend` (single claim, 60 % share).
     const BUDGET_CPU_CLAIM: u64 = 800_000;
-    const BUDGET_MEM_CLAIM: u64 = 130_000;
+    // Raised from 130_000: manifest digest verification (#1524) plus the claim-history write (#1587) run on every claim.
+    const BUDGET_MEM_CLAIM: u64 = 160_000;
 
     /// CPU/memory ceiling for `get_epoch` (read-only).
     const BUDGET_CPU_GET_EPOCH: u64 = 200_000;
@@ -4383,11 +4689,11 @@ mod tests {
 
         // Propose new admin
         mock_propose(&env, &client, &contract_id, &admin, &new_admin);
+        let events = all_events(&env);
         assert_eq!(client.pending_admin(), Some(new_admin.clone()));
         assert_eq!(client.get_admin(), Some(admin.clone()));
 
         // Check adm_prp event
-        let events = env.events().all();
         let prop_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(addr, topics, _)| {
@@ -4406,11 +4712,11 @@ mod tests {
 
         // Accept new admin
         mock_accept(&env, &client, &contract_id, &new_admin);
+        let events = all_events(&env);
         assert_eq!(client.get_admin(), Some(new_admin.clone()));
         assert_eq!(client.pending_admin(), None);
 
         // Check adm_acc event
-        let events = env.events().all();
         let acc_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(addr, topics, _)| {
@@ -4545,11 +4851,11 @@ mod tests {
 
         // Cancel
         mock_cancel(&env, &client, &contract_id, &admin);
+        let events = all_events(&env);
         assert_eq!(client.pending_admin(), None);
         assert_eq!(client.get_admin(), Some(admin.clone()));
 
         // Check adm_cnl event
-        let events = env.events().all();
         let cnl_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(addr, topics, _)| {
@@ -5018,11 +5324,11 @@ mod tests {
                 },
             }])
             .set_registry_contract(&admin, &new_registry);
+        let events = all_events(&env);
 
         assert_eq!(client.get_registry(), Some(new_registry.clone()));
 
         // Verify the event was emitted
-        let events = env.events().all();
         let reg_upd_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(addr, topics, _)| {
@@ -5063,6 +5369,583 @@ mod tests {
         // The contract will fail when trying to invoke the interface_id method
         // on a non-existent contract, which results in an error
         assert!(res.is_err());
+    }
+
+    // ── arithmetic_bounds() ──────────────────────────────────────────────────
+
+    #[test]
+    fn arithmetic_bounds_returns_correct_values() {
+        let (env, _, _, _, client) = setup();
+        let bounds = client.arithmetic_bounds();
+        assert_eq!(bounds.min_epoch_amount, 1_i128);
+        assert_eq!(bounds.max_share_pct, 100u32);
+        assert_eq!(bounds.min_expiry_secs, 3_600u64);
+        assert_eq!(bounds.max_expiry_secs, 31_536_000u64);
+        assert_eq!(bounds.descriptor_version, 1u32);
+        let _ = env;
+    }
+
+    #[test]
+    fn arithmetic_bounds_descriptor_version_is_one() {
+        let (env, _, _, _, client) = setup();
+        assert_eq!(client.arithmetic_bounds().descriptor_version, 1u32);
+        let _ = env;
+    }
+
+    #[test]
+    fn arithmetic_bounds_min_epoch_amount_is_positive() {
+        let (env, _, _, _, client) = setup();
+        assert!(client.arithmetic_bounds().min_epoch_amount >= 1);
+        let _ = env;
+    }
+
+    #[test]
+    fn arithmetic_bounds_max_share_pct_is_100() {
+        let (env, _, _, _, client) = setup();
+        assert_eq!(client.arithmetic_bounds().max_share_pct, 100u32);
+        let _ = env;
+    }
+
+    #[test]
+    fn arithmetic_bounds_expiry_range_is_ordered() {
+        let (env, _, _, _, client) = setup();
+        let bounds = client.arithmetic_bounds();
+        assert!(bounds.min_expiry_secs < bounds.max_expiry_secs);
+        let _ = env;
+    }
+
+    #[test]
+    fn interface_features_includes_arithmetic_bounds() {
+        let (env, _, _, _, client) = setup();
+        let features = client.interface_features();
+        let target = soroban_sdk::Symbol::new(&env, "arithmetic_bounds");
+        let mut found = false;
+        for i in 0..features.len() {
+            if features.get(i).unwrap() == target {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "expected 'arithmetic_bounds' in interface_features");
+    }
+
+    #[test]
+    fn version_returns_1_3_0() {
+        let (env, _, _, _, client) = setup();
+        assert_eq!(client.version(), (1u32, 3u32, 0u32));
+        let _ = env;
+    }
+
+    #[test]
+    fn interface_id_golden_vector_matches_1_3_0() {
+        let (env, _, _, _, client) = setup();
+        let id = client.interface_id();
+        // Build expected bytes using the §6 derivation rule:
+        // bytes[0..14]  = "TalosDividends"
+        // bytes[14..16] = 0x00 0x00 (zero-pad to 16)
+        // bytes[16..20] = major=1 big-endian
+        // bytes[20..24] = minor=3 big-endian
+        // bytes[24..28] = patch=0 big-endian
+        // bytes[28..32] = 0x00 0x00 0x00 0x00 reserved
+        let expected: [u8; 32] = [
+            0x54, 0x61, 0x6C, 0x6F, 0x73, 0x44, 0x69, 0x76,
+            0x69, 0x64, 0x65, 0x6E, 0x64, 0x73, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x03,
+            0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(id, soroban_sdk::BytesN::from_array(&env, &expected));
+    }
+
+    #[test]
+    fn arithmetic_bounds_consistent_with_commit_epoch_validation() {
+        // Verify that the bounds descriptor aligns with what commit_epoch
+        // actually enforces: amounts below min and expiry outside range
+        // must be rejected.
+        let (env, contract_id, admin, _, client) = setup();
+        let bounds = client.arithmetic_bounds();
+
+        // amount below min_epoch_amount → InvalidEpochParams
+        let res = client
+            .mock_auths(&[soroban_sdk::testutils::MockAuth {
+                address: &admin,
+                invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "commit_epoch",
+                    args: (admin.clone(), 1u32, (bounds.min_epoch_amount - 1), 7_200_u64)
+                        .into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_commit_epoch(&admin, &1u32, &(bounds.min_epoch_amount - 1), &7_200_u64);
+        assert_eq!(res, Err(Ok(ContractError::InvalidEpochParams)));
+
+        // expiry below min_expiry_secs → InvalidEpochParams
+        let res2 = client
+            .mock_auths(&[soroban_sdk::testutils::MockAuth {
+                address: &admin,
+                invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "commit_epoch",
+                    args: (admin.clone(), 1u32, 1_000_i128, (bounds.min_expiry_secs - 1))
+                        .into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_commit_epoch(&admin, &1u32, &1_000_i128, &(bounds.min_expiry_secs - 1));
+        assert_eq!(res2, Err(Ok(ContractError::InvalidEpochParams)));
+    }
+
+    // ── get_claim_count() / get_claim_record() ───────────────────────────────
+
+    #[test]
+    fn get_claim_count_returns_zero_before_any_claim() {
+        let (env, _, _, _, client) = setup();
+        let patron = Address::generate(&env);
+        assert_eq!(client.get_claim_count(&patron), 0u32);
+    }
+
+    #[test]
+    fn get_claim_count_increments_after_claim() {
+        let (env, contract_id, admin, _, client) = setup();
+        let talos_id = 1u32;
+        let creator = Address::generate(&env);
+        let investor = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
+
+        assert_eq!(client.get_claim_count(&creator), 0u32);
+        do_claim(&env, &contract_id, &client, &creator, talos_id, epoch_id, &creator, &investor, &treasury);
+        assert_eq!(client.get_claim_count(&creator), 1u32);
+    }
+
+    #[test]
+    fn get_claim_record_returns_none_for_unclaimed() {
+        let (env, _, _, _, client) = setup();
+        let patron = Address::generate(&env);
+        assert_eq!(client.get_claim_record(&patron, &0u32), None);
+    }
+
+    #[test]
+    fn get_claim_record_returns_correct_record_after_claim() {
+        let (env, contract_id, admin, _, client) = setup();
+        let talos_id = 1u32;
+        let creator = Address::generate(&env);
+        let investor = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
+
+        do_claim(&env, &contract_id, &client, &creator, talos_id, epoch_id, &creator, &investor, &treasury);
+
+        let record = client.get_claim_record(&creator, &0u32).unwrap();
+        assert_eq!(record.epoch_id, epoch_id);
+        assert_eq!(record.talos_id, talos_id);
+    }
+
+    #[test]
+    fn claim_record_role_is_correct() {
+        let (env, contract_id, admin, _, client) = setup();
+        let talos_id = 1u32;
+        let creator = Address::generate(&env);
+        let investor = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
+
+        do_claim(&env, &contract_id, &client, &creator, talos_id, epoch_id, &creator, &investor, &treasury);
+        do_claim(&env, &contract_id, &client, &investor, talos_id, epoch_id, &creator, &investor, &treasury);
+        do_claim(&env, &contract_id, &client, &treasury, talos_id, epoch_id, &creator, &investor, &treasury);
+
+        assert_eq!(client.get_claim_record(&creator, &0u32).unwrap().role, PatronRole::Creator);
+        assert_eq!(client.get_claim_record(&investor, &0u32).unwrap().role, PatronRole::Investor);
+        assert_eq!(client.get_claim_record(&treasury, &0u32).unwrap().role, PatronRole::Treasury);
+    }
+
+    #[test]
+    fn claim_record_amount_is_exact() {
+        let (env, contract_id, admin, _, client) = setup();
+        let talos_id = 1u32;
+        let creator = Address::generate(&env);
+        let investor = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
+
+        do_claim(&env, &contract_id, &client, &creator, talos_id, epoch_id, &creator, &investor, &treasury);
+        // creator = 60% of 10_000 = 6_000
+        assert_eq!(client.get_claim_record(&creator, &0u32).unwrap().amount, 6_000);
+    }
+
+    #[test]
+    fn multiple_epochs_accumulate_in_history() {
+        let (env, contract_id, admin, _, client) = setup();
+        let talos_id = 1u32;
+        let creator = Address::generate(&env);
+        let investor = Address::generate(&env);
+        let treasury = Address::generate(&env);
+
+        let epoch1 = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
+        let epoch2 = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
+
+        do_claim(&env, &contract_id, &client, &creator, talos_id, epoch1, &creator, &investor, &treasury);
+        do_claim(&env, &contract_id, &client, &creator, talos_id, epoch2, &creator, &investor, &treasury);
+
+        assert_eq!(client.get_claim_count(&creator), 2u32);
+        assert_eq!(client.get_claim_record(&creator, &0u32).unwrap().epoch_id, epoch1);
+        assert_eq!(client.get_claim_record(&creator, &1u32).unwrap().epoch_id, epoch2);
+    }
+
+    #[test]
+    fn get_claim_count_independent_per_patron() {
+        let (env, contract_id, admin, _, client) = setup();
+        let talos_id = 1u32;
+        let creator = Address::generate(&env);
+        let investor = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
+
+        do_claim(&env, &contract_id, &client, &creator, talos_id, epoch_id, &creator, &investor, &treasury);
+
+        // Only creator claimed; others still at 0.
+        assert_eq!(client.get_claim_count(&creator), 1u32);
+        assert_eq!(client.get_claim_count(&investor), 0u32);
+        assert_eq!(client.get_claim_count(&treasury), 0u32);
+    }
+
+    #[test]
+    fn interface_features_includes_claim_history() {
+        let (env, _, _, _, client) = setup();
+        let features = client.interface_features();
+        let target = soroban_sdk::Symbol::new(&env, "claim_history");
+        let mut found = false;
+        for i in 0..features.len() {
+            if features.get(i).unwrap() == target {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "expected 'claim_history' in interface_features");
+    }
+
+    #[test]
+    fn claim_history_bounded_at_max_entries() {
+        // Commit MAX_CLAIM_HISTORY + 1 epochs and claim from one patron;
+        // the count must be capped at MAX_CLAIM_HISTORY.
+        let (env, contract_id, admin, _, client) = setup();
+        let talos_id = 1u32;
+        let creator = Address::generate(&env);
+        let investor = Address::generate(&env);
+        let treasury = Address::generate(&env);
+
+        let limit = MAX_CLAIM_HISTORY + 1;
+        for _ in 0..limit {
+            let eid = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
+            do_claim(&env, &contract_id, &client, &creator, talos_id, eid, &creator, &investor, &treasury);
+        }
+
+        assert_eq!(client.get_claim_count(&creator), MAX_CLAIM_HISTORY);
+        // Index at MAX_CLAIM_HISTORY must be absent.
+        assert_eq!(client.get_claim_record(&creator, &MAX_CLAIM_HISTORY), None);
+    }
+
+    // ── estimate_distribution() ──────────────────────────────────────────────
+
+    #[test]
+    fn estimate_distribution_happy_path_60_25_15() {
+        let (env, _, _, _, client) = setup();
+        let est = client
+            .estimate_distribution(&10_000_i128, &60u32, &25u32, &15u32);
+        assert_eq!(est.total_amount, 10_000);
+        assert_eq!(est.creator_amount, 6_000);
+        assert_eq!(est.investor_amount, 2_500);
+        assert_eq!(est.treasury_amount, 1_500);
+        assert_eq!(est.rounding_remainder, 0);
+        let _ = env;
+    }
+
+    #[test]
+    fn estimate_distribution_with_rounding() {
+        let (env, _, _, _, client) = setup();
+        // 101 * 60/100 = 60, 101 * 25/100 = 25, 101 * 15/100 = 15 → sum=100, remainder=1
+        let est = client
+            .estimate_distribution(&101_i128, &60u32, &25u32, &15u32);
+        assert_eq!(est.total_amount, 101);
+        assert_eq!(est.creator_amount + est.investor_amount + est.treasury_amount + est.rounding_remainder, 101);
+        assert!(est.rounding_remainder > 0);
+        let _ = env;
+    }
+
+    #[test]
+    fn estimate_distribution_invalid_shares_not_100() {
+        let (env, _, _, _, client) = setup();
+        let res = client.try_estimate_distribution(&10_000_i128, &60u32, &25u32, &14u32);
+        assert_eq!(res, Err(Ok(ContractError::InvalidPatronShares)));
+        let _ = env;
+    }
+
+    #[test]
+    fn estimate_distribution_invalid_total_amount_zero() {
+        let (env, _, _, _, client) = setup();
+        let res = client.try_estimate_distribution(&0_i128, &60u32, &25u32, &15u32);
+        assert_eq!(res, Err(Ok(ContractError::InvalidEpochParams)));
+        let _ = env;
+    }
+
+    #[test]
+    fn estimate_distribution_sums_to_total_plus_remainder() {
+        let (env, _, _, _, client) = setup();
+        for total in [100_i128, 999, 10_000, 1_000_003] {
+            let est = client
+                .estimate_distribution(&total, &60u32, &25u32, &15u32);
+            assert_eq!(
+                est.creator_amount + est.investor_amount + est.treasury_amount + est.rounding_remainder,
+                total
+            );
+        }
+        let _ = env;
+    }
+
+    #[test]
+    fn estimate_distribution_does_not_modify_state() {
+        let (env, _, _, _, client) = setup();
+        // Call twice; no state to observe. Verify both return identical results.
+        let est1 = client
+            .estimate_distribution(&10_000_i128, &60u32, &25u32, &15u32);
+        let est2 = client
+            .estimate_distribution(&10_000_i128, &60u32, &25u32, &15u32);
+        assert_eq!(est1, est2);
+        let _ = env;
+    }
+
+    #[test]
+    fn estimate_distribution_min_amount() {
+        let (env, _, _, _, client) = setup();
+        // total=100, shares 60/25/15 → exact distribution, remainder=0
+        let est = client
+            .estimate_distribution(&100_i128, &60u32, &25u32, &15u32);
+        assert_eq!(est.creator_amount, 60);
+        assert_eq!(est.investor_amount, 25);
+        assert_eq!(est.treasury_amount, 15);
+        assert_eq!(est.rounding_remainder, 0);
+        let _ = env;
+    }
+
+    #[test]
+    fn estimate_distribution_large_amount() {
+        let (env, _, _, _, client) = setup();
+        // Use a large but safe value: i128::MAX / 100 avoids overflow in * 60
+        let large = i128::MAX / 100;
+        let est = client
+            .estimate_distribution(&large, &60u32, &25u32, &15u32);
+        assert_eq!(
+            est.creator_amount + est.investor_amount + est.treasury_amount + est.rounding_remainder,
+            large
+        );
+        let _ = env;
+    }
+
+    #[test]
+    fn interface_features_includes_dry_run_estimator() {
+        let (env, _, _, _, client) = setup();
+        let features = client.interface_features();
+        let target = soroban_sdk::Symbol::new(&env, "dry_run_estimator");
+        let mut found = false;
+        for i in 0..features.len() {
+            if features.get(i).unwrap() == target {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "expected 'dry_run_estimator' in interface_features");
+    }
+
+    #[test]
+    fn estimate_distribution_no_signing_required() {
+        let (env, _, _, _, client) = setup();
+        // No mock_auths — read-only, no auth needed.
+        let est = client
+            .estimate_distribution(&10_000_i128, &60u32, &25u32, &15u32);
+        assert_eq!(est.creator_amount, 6_000);
+        let _ = env;
+    }
+
+    // ── get_epoch_liability() ────────────────────────────────────────────────
+
+    #[test]
+    fn get_epoch_liability_returns_not_exists_for_missing_epoch() {
+        let (env, _, _, _, client) = setup();
+        let liability = client.get_epoch_liability(&99u32, &999u64);
+        assert!(!liability.exists);
+        assert_eq!(liability.total_amount, 0);
+        assert_eq!(liability.claimed_amount, 0);
+        assert_eq!(liability.unclaimed_amount, 0);
+        assert!(!liability.is_empty_round);
+        assert!(!liability.is_fully_claimed);
+        let _ = env;
+    }
+
+    #[test]
+    fn get_epoch_liability_returns_full_unclaimed_before_any_claim() {
+        let (env, contract_id, admin, _, client) = setup();
+        let talos_id = 1u32;
+        let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
+
+        let liability = client.get_epoch_liability(&talos_id, &epoch_id);
+        assert!(liability.exists);
+        assert_eq!(liability.total_amount, 10_000);
+        assert_eq!(liability.claimed_amount, 0);
+        assert_eq!(liability.unclaimed_amount, 10_000);
+        assert!(liability.is_empty_round);
+        assert!(!liability.is_fully_claimed);
+        assert_eq!(liability.status, EpochStatus::Active);
+    }
+
+    #[test]
+    fn get_epoch_liability_returns_partial_unclaimed_after_one_claim() {
+        let (env, contract_id, admin, _, client) = setup();
+        let talos_id = 1u32;
+        let creator = Address::generate(&env);
+        let investor = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
+
+        do_claim(&env, &contract_id, &client, &creator, talos_id, epoch_id, &creator, &investor, &treasury);
+
+        let liability = client.get_epoch_liability(&talos_id, &epoch_id);
+        assert!(liability.exists);
+        assert_eq!(liability.total_amount, 10_000);
+        assert_eq!(liability.claimed_amount, 6_000); // creator: 60%
+        assert_eq!(liability.unclaimed_amount, 4_000);
+        assert!(!liability.is_empty_round);
+        assert!(!liability.is_fully_claimed);
+    }
+
+    #[test]
+    fn get_epoch_liability_is_fully_claimed_after_all_three_claim() {
+        let (env, contract_id, admin, _, client) = setup();
+        let talos_id = 1u32;
+        let creator = Address::generate(&env);
+        let investor = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
+
+        do_claim(&env, &contract_id, &client, &creator, talos_id, epoch_id, &creator, &investor, &treasury);
+        do_claim(&env, &contract_id, &client, &investor, talos_id, epoch_id, &creator, &investor, &treasury);
+        do_claim(&env, &contract_id, &client, &treasury, talos_id, epoch_id, &creator, &investor, &treasury);
+
+        let liability = client.get_epoch_liability(&talos_id, &epoch_id);
+        assert!(liability.exists);
+        assert_eq!(liability.unclaimed_amount, 0);
+        assert!(!liability.is_empty_round);
+        assert!(liability.is_fully_claimed);
+    }
+
+    #[test]
+    fn get_epoch_liability_distinguishes_empty_round_from_fully_claimed() {
+        let (env, contract_id, admin, _, client) = setup();
+        let talos_id = 1u32;
+        let creator = Address::generate(&env);
+        let investor = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
+
+        // Before any claim: empty round.
+        let before = client.get_epoch_liability(&talos_id, &epoch_id);
+        assert!(before.is_empty_round);
+        assert!(!before.is_fully_claimed);
+
+        // After all claims: fully claimed, not empty.
+        do_claim(&env, &contract_id, &client, &creator, talos_id, epoch_id, &creator, &investor, &treasury);
+        do_claim(&env, &contract_id, &client, &investor, talos_id, epoch_id, &creator, &investor, &treasury);
+        do_claim(&env, &contract_id, &client, &treasury, talos_id, epoch_id, &creator, &investor, &treasury);
+
+        let after = client.get_epoch_liability(&talos_id, &epoch_id);
+        assert!(!after.is_empty_round);
+        assert!(after.is_fully_claimed);
+    }
+
+    #[test]
+    fn get_epoch_liability_recovered_epoch_has_recovered_status() {
+        let (env, contract_id, admin, _, client) = setup();
+        let talos_id = 1u32;
+        let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
+
+        env.ledger().with_mut(|li| li.timestamp = 9_000);
+        client
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "recover_expired",
+                    args: (admin.clone(), talos_id, epoch_id).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .recover_expired(&admin, &talos_id, &epoch_id);
+
+        let liability = client.get_epoch_liability(&talos_id, &epoch_id);
+        assert!(liability.exists);
+        assert_eq!(liability.status, EpochStatus::Recovered);
+    }
+
+    // ── get_total_unclaimed() ────────────────────────────────────────────────
+
+    #[test]
+    fn get_total_unclaimed_returns_zero_before_any_epochs() {
+        let (env, _, _, _, client) = setup();
+        assert_eq!(client.get_total_unclaimed(&1u32), 0);
+        let _ = env;
+    }
+
+    #[test]
+    fn get_total_unclaimed_sums_across_multiple_epochs() {
+        let (env, contract_id, admin, _, client) = setup();
+        let talos_id = 1u32;
+        // Commit two epochs.
+        commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
+        commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
+
+        // No claims yet: total unclaimed = 10_000 + 10_000 = 20_000.
+        assert_eq!(client.get_total_unclaimed(&talos_id), 20_000);
+    }
+
+    #[test]
+    fn get_total_unclaimed_excludes_recovered_epochs() {
+        let (env, contract_id, admin, _, client) = setup();
+        let talos_id = 1u32;
+        let epoch_id = commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
+        commit_default_epoch(&env, &contract_id, &client, &admin, talos_id);
+
+        // Recover first epoch.
+        env.ledger().with_mut(|li| li.timestamp = 9_000);
+        client
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "recover_expired",
+                    args: (admin.clone(), talos_id, epoch_id).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .recover_expired(&admin, &talos_id, &epoch_id);
+
+        // Only the second active epoch counts.
+        assert_eq!(client.get_total_unclaimed(&talos_id), 10_000);
+    }
+
+    #[test]
+    fn interface_features_includes_unclaimed_liabilities() {
+        let (env, _, _, _, client) = setup();
+        let features = client.interface_features();
+        let target = soroban_sdk::Symbol::new(&env, "unclaimed_liabilities");
+        let mut found = false;
+        for i in 0..features.len() {
+            if features.get(i).unwrap() == target {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "expected 'unclaimed_liabilities' in interface_features");
     }
 
     #[test]
@@ -5256,4 +6139,3 @@ mod tests {
         assert_eq!(res, Err(Ok(ContractError::AlreadyClaimed)));
     }
 }
-

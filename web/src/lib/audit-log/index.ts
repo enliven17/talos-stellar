@@ -1,18 +1,18 @@
 export {
-  listAuditLogs,
-  getAgentAuditReviewBundle,
-  verifyAuditChainRange,
   exportAuditCheckpointBundle,
+  getAgentAuditReviewBundle,
+  listAuditLogs,
+  verifyAuditChainRange,
   exportAuditLogs,
   serializeAuditLogExport,
   type AuditLogExport,
   applyAuditRetention,
   AuditRetentionConflictError,
   type ExportAuditCheckpointFilter,
-  type VerifyAuditChainRangeFilter,
   type ApplyAuditRetentionOptions,
   type ApplyAuditRetentionResult,
 } from "./store";
+export type { VerifyAuditChainRangeFilter } from "./store";
 export {
   planAuditRetention,
   normalizeAuditRetentionPolicy,

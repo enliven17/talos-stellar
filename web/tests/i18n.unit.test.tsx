@@ -183,7 +183,6 @@ describe("i18n translator & interpolation", () => {
       const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
       const translate = createTranslator("en");
-      // @ts-expect-error Testing non-existent key runtime behavior
       const missingResult = translate("nonexistent.key.test");
 
       expect(missingResult).toBe("nonexistent.key.test");

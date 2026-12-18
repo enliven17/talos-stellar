@@ -17,7 +17,7 @@
 
 import { eq, and, inArray } from "drizzle-orm";
 import { db } from "@/db";
-import { tlsCommerceJobs, tlsStellarTxRecords, tlsTokenPurchases } from "@/db/schema";
+import { tlsCommerceJobs, tlsTokenPurchases, tlsStellarTxRecords } from "@/db/schema";
 import { logger } from "@/lib/logger";
 import { canCreditJob, formatAssociationConflictError } from "./state-machine";
 import type { TxAssociation, TxRecord, RepairOutcome } from "./types";

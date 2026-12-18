@@ -157,9 +157,16 @@
       "breakpoints": true
     },
     {
-      "idx": 21,
+      "idx": 22,
       "version": "7",
       "when": 1754247600000,
+      "tag": "0023_add_reconciler_network_passphrase",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1754334000000,
       "tag": "0023_add_outbox_deliveries",
       "breakpoints": true
     }

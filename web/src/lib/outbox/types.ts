@@ -51,6 +51,10 @@ export interface OutboxEvent<TPayload = unknown> {
   dedupeKey: string | null;
   lastError: string | null;
   originalEventId: string | null;
+  /** Declared payload schema version the event was validated against (null = no schema registered). */
+  schemaVersion?: number | null;
+  /** Bounded validation summary; set only when the event was quarantined. */
+  validationSummary?: PayloadValidationSummary | null;
   createdAt: Date;
   updatedAt: Date;
   dispatchedAt: Date | null;
