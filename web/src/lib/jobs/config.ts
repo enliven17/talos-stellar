@@ -60,6 +60,16 @@ export const jobsConfig = {
    * slower queues are not starved by a high-volume one.
    */
   fairBatchPerQueue: envInt("JOBS_FAIR_BATCH_PER_QUEUE", 0),
+
+  /**
+   * Maximum age a pending job may wait before being transitioned to
+   * dead_letter without consuming a retry attempt. Set via
+   * JOBS_QUEUE_AGE_DEADLINE_MS. Default 0 (disabled).
+   *
+   * When 0, expireAgedPendingJobs() is a no-op and pending jobs are
+   * never expired by age alone — only by lease reaping or manual action.
+   */
+  queueAgeDeadlineMs: envInt("JOBS_QUEUE_AGE_DEADLINE_MS", 0),
 };
 
 /** Bearer token for /api/admin/jobs/* inspection endpoints. */
