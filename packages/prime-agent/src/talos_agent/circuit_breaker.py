@@ -244,10 +244,13 @@ def _resolve_provider_from_url(url: str) -> str:
     except (TypeError, ValueError):
         hostname = None
 
-    if not hostname:
+    if not isinstance(hostname, str) or not hostname:
         return "talos_web_api"
 
-    host = hostname.rstrip(".").lower()
+    # A single terminal dot is valid DNS absolute-name notation; do not strip
+    # arbitrary dots, which could normalize an invalid hostname into a match.
+    host = hostname[:-1] if hostname.endswith(".") else hostname
+    host = host.lower()
     if _host_matches_domain(host, "groq.com"):
         return "groq"
     if _host_matches_domain(host, "openai.com"):
