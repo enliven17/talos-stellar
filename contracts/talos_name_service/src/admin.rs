@@ -48,3 +48,11 @@ pub const DEFAULT_GRACE_PERIOD: u64 = 604_800;
 
 /// Maximum minimum delay: 30 days in seconds.
 pub const MAX_MIN_DELAY: u64 = 2_592_000;
+
+/// Maximum grace period: 30 days in seconds. Mirrors
+/// `admin_controls::MAX_GRACE_PERIOD`.
+pub const MAX_GRACE_PERIOD: u64 = 2_592_000;
+
+/// Maximum scheduling delay: 30 days in seconds. Mirrors
+/// `admin_controls::MAX_DELAY`.
+pub const MAX_DELAY: u64 = 2_592_000;
