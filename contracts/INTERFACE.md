@@ -134,6 +134,7 @@ time, and an expired proposal cannot be accepted.
 | `execution_receipts` | `get_proposal_action_digest` / `get_execution_receipt`; canonical action digest checked before execution. |
 | `proposal_threshold`| `create_proposal` requires the proposer's snapshot voting power to meet `proposal_threshold` (default `0` preserves prior behavior). |
 | `role_capabilities` | `role_capabilities` / `role_can` — read-only role introspection. |
+| `execution_timelock`| Opt-in delay for proposals that carry an action (#1373): `set_execution_timelock` / `remove_execution_timelock` / `get_execution_timelock` (admin), `queue_proposal` (permissionless), `cancel_queued_proposal` (admin, before `eta`), `get_queued_action` / `get_queue_cancellation`. With no timelock set, approved proposals execute immediately as before. |
 
 ### Role catalogue (TalosGovernance)
 
@@ -144,10 +145,10 @@ read-only; they do NOT replace enforcement in the write entry-points.
 
 | Role       | Permitted actions                                                                               |
 |------------|-------------------------------------------------------------------------------------------------|
-| `Admin`    | `cache_token_balance`, `config_admin`, `delegate`, `extend_ttl_batch`, `pause_domain`, `record_dividend_snapshot`, `touch_all_ttl`, `unpause_domain`, `update_voting_power` |
+| `Admin`    | `cache_token_balance`, `cancel_queued_proposal`, `config_admin`, `delegate`, `execution_timelock`, `extend_ttl_batch`, `pause_domain`, `record_dividend_snapshot`, `touch_all_ttl`, `unpause_domain`, `update_voting_power` |
 | `Proposer` | `create_proposal`                                                                               |
 | `Voter`    | `delegate`, `vote`                                                                              |
-| `Anyone`   | All read-only entry-points: `get_proposal`, `get_vote`, `get_config`, `get_admin`, `version`, `interface_id`, `interface_features`, `supports_version`, `role_capabilities`, `role_can`, `finalize_proposal`, `execute_proposal`, `touch_proposal`, etc. |
+| `Anyone`   | All read-only entry-points: `get_proposal`, `get_vote`, `get_config`, `get_admin`, `version`, `interface_id`, `interface_features`, `supports_version`, `role_capabilities`, `role_can`, `finalize_proposal`, `execute_proposal`, `queue_proposal`, `get_execution_timelock`, `get_queued_action`, `get_queue_cancellation`, `touch_proposal`, etc. |
 
 ### TalosDividends
 
