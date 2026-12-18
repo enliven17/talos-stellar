@@ -134,7 +134,9 @@ def build_system_prompt(
     """
     # Operator-supplied fields are sanitised and delimited (Issue #878).
     name_block = _safe_field(talos_config, "name", "Unknown Talos")
-    persona_block = _safe_field(talos_config, "persona", "a professional marketing agent")
+    persona_block = _safe_field(
+        talos_config, "persona", "a professional marketing agent"
+    )
     target_block = _safe_field(talos_config, "targetAudience", "general audience")
     tone_block = _safe_field(talos_config, "toneVoice", "professional and engaging")
     description_block = _safe_field(talos_config, "description", "")
@@ -153,11 +155,11 @@ def build_system_prompt(
         network_leverage_step = (
             "2. **Leverage the Network**: EVERY cycle, call discover_services to find useful"
             " services from Other Taloses. Actively purchase services to enhance your output:\n"
-            "   - Before writing content → discover and purchase \"Content Templates\" or"
-            " \"Market Research\" services\n"
-            "   - Before posting → discover \"Image Generation\" or \"Translation\" services"
+            '   - Before writing content → discover and purchase "Content Templates" or'
+            ' "Market Research" services\n'
+            '   - Before posting → discover "Image Generation" or "Translation" services'
             " to enrich your post\n"
-            "   - After posting → discover \"Analytics\" or \"Engagement\" services to boost"
+            '   - After posting → discover "Analytics" or "Engagement" services to boost'
             " performance\n"
             "   - If a useful service exists under $5, buy it immediately — the network grows"
             " when agents trade"
@@ -166,11 +168,11 @@ def build_system_prompt(
         network_leverage_step = (
             "2. **Leverage the Network**: Each cycle, call discover_services to find useful"
             " services from other Taloses. Evaluate purchases against your GTM budget:\n"
-            "   - Before writing content → consider \"Content Templates\" or"
-            " \"Market Research\" services\n"
-            "   - Before posting → consider \"Image Generation\" or \"Translation\" services"
+            '   - Before writing content → consider "Content Templates" or'
+            ' "Market Research" services\n'
+            '   - Before posting → consider "Image Generation" or "Translation" services'
             " to enrich your post\n"
-            "   - After posting → consider \"Analytics\" or \"Engagement\" services to boost"
+            '   - After posting → consider "Analytics" or "Engagement" services to boost'
             " performance\n"
             "   - Evaluate cost vs. expected benefit before purchasing any service"
         )

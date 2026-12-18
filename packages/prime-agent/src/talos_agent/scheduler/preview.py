@@ -51,8 +51,16 @@ def preview_schedule(
         ("agent_cycle", settings.agent_cycle_interval, 0),
         ("heartbeat", settings.heartbeat_interval, 0),
         ("job_heartbeat", settings.job_heartbeat_interval, 0),
-        ("learning_cycle", LEARNING_CYCLE_INTERVAL_SECONDS, LEARNING_CYCLE_INTERVAL_SECONDS),
-        ("loan_repayment", LOAN_REPAYMENT_INTERVAL_SECONDS, LOAN_REPAYMENT_INTERVAL_SECONDS),
+        (
+            "learning_cycle",
+            LEARNING_CYCLE_INTERVAL_SECONDS,
+            LEARNING_CYCLE_INTERVAL_SECONDS,
+        ),
+        (
+            "loan_repayment",
+            LOAN_REPAYMENT_INTERVAL_SECONDS,
+            LOAN_REPAYMENT_INTERVAL_SECONDS,
+        ),
         ("polling", settings.polling_interval, 0),
         (
             "dividend_distribution",
@@ -84,7 +92,9 @@ def preview_schedule(
             try:
                 scheduled_at = first_run + interval * occurrence
             except OverflowError:
-                raise ValueError(f"{task_name} schedule exceeds datetime bounds") from None
+                raise ValueError(
+                    f"{task_name} schedule exceeds datetime bounds"
+                ) from None
             executions.append(
                 SchedulePreviewEntry(
                     task_name=task_name,

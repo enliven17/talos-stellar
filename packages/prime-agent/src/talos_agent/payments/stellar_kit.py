@@ -48,7 +48,9 @@ def _validate_account_id(account_id: str) -> bool:
     keys, contract IDs, etc. — so that callers never interpolate untrusted
     input into a Horizon URL.
     """
-    return StrKey.is_valid_ed25519_public_key(account_id) or StrKey.is_valid_med25519_public_key(account_id)
+    return StrKey.is_valid_ed25519_public_key(
+        account_id
+    ) or StrKey.is_valid_med25519_public_key(account_id)
 
 
 console = Console()
@@ -103,17 +105,23 @@ class StellarKit:
         """Resolve the configured USDC issuer account ID."""
         if self._usdc_issuer is not None:
             return self._usdc_issuer.strip()
-        settings = getattr(self._api, "_settings", None) or getattr(self._api, "settings", None)
+        settings = getattr(self._api, "_settings", None) or getattr(
+            self._api, "settings", None
+        )
         if settings is not None:
             configured = getattr(settings, "stellar_usdc_issuer", None)
             if isinstance(configured, str) and configured.strip():
                 return configured.strip()
-        env_issuer = os.getenv("STELLAR_USDC_ISSUER") or os.getenv("NEXT_PUBLIC_STELLAR_USDC_ISSUER")
+        env_issuer = os.getenv("STELLAR_USDC_ISSUER") or os.getenv(
+            "NEXT_PUBLIC_STELLAR_USDC_ISSUER"
+        )
         if env_issuer and env_issuer.strip():
             return env_issuer.strip()
         network = os.getenv("STELLAR_NETWORK", "").lower()
         horizon_url = os.getenv("STELLAR_HORIZON_URL", _HORIZON_URL)
-        if network == "mainnet" or ("horizon.stellar.org" in horizon_url and "testnet" not in horizon_url):
+        if network == "mainnet" or (
+            "horizon.stellar.org" in horizon_url and "testnet" not in horizon_url
+        ):
             return USDC_MAINNET_ISSUER
         return USDC_TESTNET_ISSUER
 
@@ -170,8 +178,14 @@ class StellarKit:
             if r.status_code == 200:
                 data = r.json()
                 balance = data.get("balances", [])
-                xlm_balance = next((b for b in balance if b.get("asset_type") == "native"), None)
-                bal_dec = to_stellar_amount(xlm_balance["balance"]) if xlm_balance else Decimal(0)
+                xlm_balance = next(
+                    (b for b in balance if b.get("asset_type") == "native"), None
+                )
+                bal_dec = (
+                    to_stellar_amount(xlm_balance["balance"])
+                    if xlm_balance
+                    else Decimal(0)
+                )
                 return {
                     "balance_xlm": format_stellar_amount(bal_dec),
                     "balance_xlm_decimal": bal_dec,
@@ -242,7 +256,9 @@ class StellarKit:
             else:
                 parsed_code = token_id
 
-            explicit_issuer = issuer.strip() if (issuer is not None and issuer.strip()) else None
+            explicit_issuer = (
+                issuer.strip() if (issuer is not None and issuer.strip()) else None
+            )
 
             # Detect conflicting issuer arguments
             if parsed_issuer and explicit_issuer and parsed_issuer != explicit_issuer:
@@ -284,14 +300,19 @@ class StellarKit:
                 balances = data.get("balances", [])
 
                 code_matches = [
-                    b for b in balances
+                    b
+                    for b in balances
                     if b.get("asset_code") == parsed_code
-                    or (isinstance(b.get("asset_code"), str) and b.get("asset_code").upper() == parsed_code.upper())
+                    or (
+                        isinstance(b.get("asset_code"), str)
+                        and b.get("asset_code").upper() == parsed_code.upper()
+                    )
                 ]
 
                 if target_issuer:
                     matching = [
-                        b for b in code_matches
+                        b
+                        for b in code_matches
                         if b.get("asset_issuer") == target_issuer
                     ]
                     if len(matching) > 1:
@@ -312,7 +333,11 @@ class StellarKit:
                             "indeterminate": False,
                             "terminal": True,
                         }
-                    bal_dec = to_stellar_amount(matching[0]["balance"]) if matching else Decimal(0)
+                    bal_dec = (
+                        to_stellar_amount(matching[0]["balance"])
+                        if matching
+                        else Decimal(0)
+                    )
                     return {
                         "balance": float(bal_dec),
                         "balance_decimal": bal_dec,
@@ -324,7 +349,11 @@ class StellarKit:
 
                 # When target_issuer is not specified:
                 if len(code_matches) > 1:
-                    matching_issuers = [b.get("asset_issuer", "") for b in code_matches if b.get("asset_issuer")]
+                    matching_issuers = [
+                        b.get("asset_issuer", "")
+                        for b in code_matches
+                        if b.get("asset_issuer")
+                    ]
                     return {
                         "error": (
                             f"Ambiguous token identifier '{token_id}': multiple assets match code "
@@ -373,7 +402,6 @@ class StellarKit:
                 None,
                 classify_stellar_failure(exc=exc),
             )
-
 
     async def transfer_xlm(self, to_account: str, amount: float) -> dict[str, Any]:
         """Request XLM transfer via Web API (Web handles signing).

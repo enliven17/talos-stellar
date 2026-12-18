@@ -15,7 +15,9 @@ class CommerceRepo:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
 
-    def add_commerce_job(self, job_id: str, talos_id: str, service_type: str, payload: dict | None = None) -> None:
+    def add_commerce_job(
+        self, job_id: str, talos_id: str, service_type: str, payload: dict | None = None
+    ) -> None:
         self._conn.execute(
             "INSERT OR IGNORE INTO commerce_queue (job_id, talos_id, service_type, payload) VALUES (?, ?, ?, ?)",
             (job_id, talos_id, service_type, json.dumps(payload) if payload else None),
@@ -47,7 +49,9 @@ class CommerceRepo:
             except sqlite3.Error:
                 # Retention is best-effort; do not turn a recorded purchase
                 # completion into an apparent failure if cleanup is delayed.
-                logger.warning("Could not prune expired commerce payloads", exc_info=True)
+                logger.warning(
+                    "Could not prune expired commerce payloads", exc_info=True
+                )
 
     def prune_completed_payloads(self, retention_days: int = 30) -> int:
         """Remove private fulfillment payloads while retaining financial/job metadata.
@@ -99,7 +103,10 @@ class CommerceRepo:
                 payload = json.loads(job.get("payload") or "null")
             except ValueError:
                 continue
-            if isinstance(payload, dict) and payload.get("_canonical") == canonical_payload:
+            if (
+                isinstance(payload, dict)
+                and payload.get("_canonical") == canonical_payload
+            ):
                 job["idempotency_key"] = payload.get("_idempotency_key")
                 return job
         return None
@@ -111,7 +118,11 @@ class CommerceRepo:
         return row["cnt"] if row else 0
 
     def get_commerce_jobs(self, limit: int = 25) -> list[dict]:
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 25:
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= 25
+        ):
             raise ValueError("limit must be an integer from 1 to 25")
         rows = self._conn.execute(
             """SELECT job_id, talos_id, service_type, status, created_at

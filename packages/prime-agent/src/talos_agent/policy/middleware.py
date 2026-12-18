@@ -22,6 +22,7 @@ from talos_agent.policy.schema import ActionSpec, PolicyDecision, PolicyResult
 
 logger = logging.getLogger(__name__)
 
+
 class PolicyViolationError(Exception):
     """Raised when a policy evaluation blocks or escalates an action.
 
@@ -177,11 +178,11 @@ class PolicyMiddleware:
             params = dict(kwargs)
             # Attempt to map positional args to parameter names
             import inspect
+
             try:
                 sig = inspect.signature(tool_fn)
                 param_names = [
-                    n for n, p in sig.parameters.items()
-                    if n not in ("self", "cls")
+                    n for n, p in sig.parameters.items() if n not in ("self", "cls")
                 ]
                 for i, val in enumerate(args):
                     if i < len(param_names):

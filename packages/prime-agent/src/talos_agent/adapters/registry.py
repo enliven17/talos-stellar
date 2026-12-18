@@ -205,7 +205,9 @@ class AdapterRecoveryQueue:
         - RuntimeError: If attempting silent retry or invalid state transition.
         """
         disp_value = (
-            disposition.value if isinstance(disposition, OperatorDisposition) else str(disposition).lower().strip()
+            disposition.value
+            if isinstance(disposition, OperatorDisposition)
+            else str(disposition).lower().strip()
         )
         valid_dispositions = {d.value for d in OperatorDisposition}
         if disp_value not in valid_dispositions:
@@ -224,11 +226,15 @@ class AdapterRecoveryQueue:
             ).fetchone()
 
             if row is None:
-                raise ValueError(f"Operation ID {operation_id!r} not found in adapter invocations")
+                raise ValueError(
+                    f"Operation ID {operation_id!r} not found in adapter invocations"
+                )
 
             current_state = row["state"]
             lease_expires_at = row["lease_expires_at"]
-            is_expired_running = current_state == "running" and self._is_expired(lease_expires_at)
+            is_expired_running = current_state == "running" and self._is_expired(
+                lease_expires_at
+            )
 
             if current_state not in ("indeterminate", "running"):
                 raise ValueError(
@@ -243,7 +249,10 @@ class AdapterRecoveryQueue:
             if disp_value == OperatorDisposition.RESOLVE_SUCCEEDED.value:
                 target_state = "succeeded"
                 action_taken = "Marked succeeded by operator confirmation"
-            elif disp_value in (OperatorDisposition.RESOLVE_FAILED.value, OperatorDisposition.ABANDON.value):
+            elif disp_value in (
+                OperatorDisposition.RESOLVE_FAILED.value,
+                OperatorDisposition.ABANDON.value,
+            ):
                 target_state = "failed"
                 action_taken = (
                     "Marked failed by operator disposition"
@@ -306,7 +315,11 @@ class AdapterRecoveryQueue:
 
     def _is_expired(self, lease_expires_at: str) -> bool:
         try:
-            val = lease_expires_at.replace("Z", "+00:00") if lease_expires_at.endswith("Z") else lease_expires_at
+            val = (
+                lease_expires_at.replace("Z", "+00:00")
+                if lease_expires_at.endswith("Z")
+                else lease_expires_at
+            )
             exp = datetime.fromisoformat(val)
             now = datetime.now(timezone.utc)
             if exp.tzinfo is None:
@@ -361,7 +374,9 @@ class AdapterReloadPreview:
     @property
     def has_changes(self) -> bool:
         """Return True if any channel was added, removed, or modified."""
-        return bool(self.added_channels or self.removed_channels or self.modified_channels)
+        return bool(
+            self.added_channels or self.removed_channels or self.modified_channels
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -371,7 +386,9 @@ class AdapterReloadPreview:
             "removed_channels": list(self.removed_channels),
             "modified_channels": list(self.modified_channels),
             "unchanged_channels": list(self.unchanged_channels),
-            "capability_diff": {k: v.to_dict() for k, v in self.capability_diff.items()},
+            "capability_diff": {
+                k: v.to_dict() for k, v in self.capability_diff.items()
+            },
             "affected_scheduled_tasks": list(self.affected_scheduled_tasks),
             "validation_errors": list(self.validation_errors),
         }
@@ -450,7 +467,10 @@ class AdapterRegistry:
         """Access the adapter recovery queue if configured, or from sandbox store."""
         if self._recovery_queue is not None:
             return self._recovery_queue
-        if self._sandbox is not None and getattr(self._sandbox, "_store", None) is not None:
+        if (
+            self._sandbox is not None
+            and getattr(self._sandbox, "_store", None) is not None
+        ):
             return AdapterRecoveryQueue(self._sandbox._store)
         return None
 
@@ -493,7 +513,9 @@ class AdapterRegistry:
             return  # silently ignore
 
     @staticmethod
-    def _capabilities_match(first: BaseSocialAdapter, second: BaseSocialAdapter) -> bool:
+    def _capabilities_match(
+        first: BaseSocialAdapter, second: BaseSocialAdapter
+    ) -> bool:
         """Return whether two adapters declare identical channel capabilities."""
         return first.get_capabilities() == second.get_capabilities()
 
@@ -668,10 +690,14 @@ class AdapterRegistry:
                         caps = adapter.get_capabilities()
                         candidate_channels[ch.lower()] = (
                             adapter.channel_name,
-                            asdict(caps) if hasattr(caps, "__dataclass_fields__") else dict(caps.__dict__),
+                            asdict(caps)
+                            if hasattr(caps, "__dataclass_fields__")
+                            else dict(caps.__dict__),
                         )
                     except Exception as exc:
-                        validation_errors.append(f"Channel {ch!r} failed capability extraction: {exc}")
+                        validation_errors.append(
+                            f"Channel {ch!r} failed capability extraction: {exc}"
+                        )
             elif isinstance(candidate, (list, tuple, set)):
                 seen_keys: set[str] = set()
                 for idx, item in enumerate(candidate):
@@ -688,25 +714,35 @@ class AdapterRegistry:
                         continue
                     key = ch_name.lower()
                     if key in seen_keys:
-                        validation_errors.append(f"Duplicate channel {ch_name!r} in candidate adapter list")
+                        validation_errors.append(
+                            f"Duplicate channel {ch_name!r} in candidate adapter list"
+                        )
                         continue
                     seen_keys.add(key)
                     try:
                         caps = item.get_capabilities()
                         candidate_channels[key] = (
                             item.channel_name,
-                            asdict(caps) if hasattr(caps, "__dataclass_fields__") else dict(caps.__dict__),
+                            asdict(caps)
+                            if hasattr(caps, "__dataclass_fields__")
+                            else dict(caps.__dict__),
                         )
                     except Exception as exc:
-                        validation_errors.append(f"Channel {ch_name!r} failed capability extraction: {exc}")
+                        validation_errors.append(
+                            f"Channel {ch_name!r} failed capability extraction: {exc}"
+                        )
             elif isinstance(candidate, dict):
                 for raw_name, item in candidate.items():
                     if not isinstance(raw_name, str) or not raw_name.strip():
-                        validation_errors.append(f"Invalid channel identifier in candidate map: {raw_name!r}")
+                        validation_errors.append(
+                            f"Invalid channel identifier in candidate map: {raw_name!r}"
+                        )
                         continue
                     key = raw_name.strip().lower()
                     if key in candidate_channels:
-                        validation_errors.append(f"Duplicate channel key in candidate map: {raw_name!r}")
+                        validation_errors.append(
+                            f"Duplicate channel key in candidate map: {raw_name!r}"
+                        )
                         continue
 
                     if isinstance(item, BaseSocialAdapter):
@@ -714,10 +750,14 @@ class AdapterRegistry:
                             caps = item.get_capabilities()
                             candidate_channels[key] = (
                                 item.channel_name,
-                                asdict(caps) if hasattr(caps, "__dataclass_fields__") else dict(caps.__dict__),
+                                asdict(caps)
+                                if hasattr(caps, "__dataclass_fields__")
+                                else dict(caps.__dict__),
                             )
                         except Exception as exc:
-                            validation_errors.append(f"Channel {raw_name!r} failed capability extraction: {exc}")
+                            validation_errors.append(
+                                f"Channel {raw_name!r} failed capability extraction: {exc}"
+                            )
                     elif isinstance(item, ChannelCapabilities):
                         candidate_channels[key] = (raw_name, asdict(item))
                     elif isinstance(item, dict):
@@ -742,7 +782,11 @@ class AdapterRegistry:
             if adapter is not None:
                 try:
                     caps = adapter.get_capabilities()
-                    caps_dict = asdict(caps) if hasattr(caps, "__dataclass_fields__") else dict(caps.__dict__)
+                    caps_dict = (
+                        asdict(caps)
+                        if hasattr(caps, "__dataclass_fields__")
+                        else dict(caps.__dict__)
+                    )
                 except Exception:
                     caps_dict = {}
                 current_channels[ch.lower()] = (adapter.channel_name, caps_dict)
@@ -816,7 +860,9 @@ class AdapterRegistry:
         # - "telegram_queue": worker task for Telegram queue rate-limiting
         affected_tasks_set: set[str] = set()
 
-        any_channel_changes = bool(added_channels or removed_channels or modified_channels)
+        any_channel_changes = bool(
+            added_channels or removed_channels or modified_channels
+        )
         if any_channel_changes:
             affected_tasks_set.add("agent_cycle")
             affected_tasks_set.add("learning_cycle")

@@ -140,17 +140,24 @@ def single_flight(name: str):
     try:
         try:
             import fcntl  # type: ignore[import-not-found]
+
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except (ImportError, OSError) as exc:
             # Windows doesn't support fcntl.flock the same way; fall back to
             # a sentinel file. We never want to silently drop the lock.
-            if isinstance(exc, OSError) and exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
-                raise BackupBusyError(f"Another backup/restore is already running: {name}")
+            if isinstance(exc, OSError) and exc.errno in (
+                errno.EWOULDBLOCK,
+                errno.EAGAIN,
+            ):
+                raise BackupBusyError(
+                    f"Another backup/restore is already running: {name}"
+                )
             # If fcntl unavailable, do best-effort cross-platform lock.
         yield
     finally:
         try:
             import fcntl  # type: ignore[import-not-found]
+
             fcntl.flock(fd, fcntl.LOCK_UN)
         except (ImportError, OSError):
             pass
@@ -181,11 +188,13 @@ def _sha256_bytes(data: bytes) -> str:
 def _b64(data: bytes) -> str:
     """Base64 encode without chunking (keeps the JSON compact and deterministic)."""
     import base64 as _b64mod
+
     return _b64mod.b64encode(data).decode("ascii")
 
 
 def _b64_decode(s: str) -> bytes:
     import base64 as _b64mod
+
     return _b64mod.b64decode(s.encode("ascii"))
 
 
@@ -198,11 +207,15 @@ def _safe_filename(name: str) -> str:
     preventing an attacker who edits an artifact from writing outside the
     restore root.
     """
-    bad = set("\\:*?\"<>|\0")
+    bad = set('\\:*?"<>|\0')
     if any(c in bad for c in name):
-        raise BackupError(f"Unsafe filename in backup manifest: {name!r}", code="BAD_INPUT")
+        raise BackupError(
+            f"Unsafe filename in backup manifest: {name!r}", code="BAD_INPUT"
+        )
     if ".." in name.split("/") or ".." in name.split("\\"):
-        raise BackupError(f"Path traversal rejected in backup manifest: {name!r}", code="BAD_INPUT")
+        raise BackupError(
+            f"Path traversal rejected in backup manifest: {name!r}", code="BAD_INPUT"
+        )
     return name
 
 
@@ -235,6 +248,7 @@ def _get_schema_version(db_path: Path) -> int:
 def _get_current_schema_version() -> int:
     """Get the current schema version from the migrations module."""
     from talos_agent.db.migrations import _MIGRATIONS
+
     return max(m[0] for m in _MIGRATIONS)
 
 
@@ -270,7 +284,9 @@ def check_schema_compatibility(
             ),
         }
 
-    required_migrations = list(range(backup_schema_version + 1, current_schema_version + 1))
+    required_migrations = list(
+        range(backup_schema_version + 1, current_schema_version + 1)
+    )
     return {
         "compatible": True,
         "backup_schema_version": backup_schema_version,
@@ -419,6 +435,7 @@ def _get_active_db_path(agent_id: str | None = None) -> Path:
     """Return the active db path, honoring monkeypatched APP_DIR in backup_service or db."""
     try:
         from talos_agent.db import get_db_path
+
         p = get_db_path(agent_id)
         if not p.exists() and APP_DIR != Path("~/.talos-agent").expanduser():
             alt = APP_DIR / (f"agent-{agent_id}.db" if agent_id else "talos-agent.db")
@@ -770,8 +787,6 @@ def preview_database_retention(
 # ────────────────────────────────────────────────────────────────────
 
 
-
-
 def stream_encrypted_artifact(
     ciphertext: str,
     out_path: Path,
@@ -825,7 +840,6 @@ def stream_encrypted_artifact(
                     pass
         raise
     return written
-
 
 
 def verify_backup(*, artifact_path: Path, password: str) -> BackupRun:
@@ -979,7 +993,9 @@ def restore_backup(
     # This prevents unsupported downgrades without changing local state.
     schema_compat = verified.database.get("schemaCompatibility", {})
     for compat in schema_compat.values():
-        if not compat.get("compatible", True) and compat.get("unsupported_downgrade", False):
+        if not compat.get("compatible", True) and compat.get(
+            "unsupported_downgrade", False
+        ):
             raise BackupError(
                 f"Unsupported schema downgrade: {compat['message']}",
                 code="UNSUPPORTED_DOWNGRADE",
@@ -1007,11 +1023,7 @@ def restore_backup(
     #                                not specify a target agent)
     # Never mixes state silently: mismatch fails closed.
     archive_agent_id = payload.get("agent_id")
-    if (
-        agent_id
-        and archive_agent_id
-        and agent_id != archive_agent_id
-    ):
+    if agent_id and archive_agent_id and agent_id != archive_agent_id:
         if not allow_agent_mismatch:
             raise BackupError(
                 f"Archive agent_id {archive_agent_id!r} does not match "
@@ -1050,7 +1062,7 @@ def restore_backup(
                         code="BAD_INPUT",
                     )
                 raw = _b64_decode(body[safe])
-                
+
                 # Bound decompressed bytes independently of archive size.
                 # Check cumulative size BEFORE writing to disk to fail fast.
                 cumulative_decompressed_bytes += len(raw)
@@ -1060,7 +1072,7 @@ def restore_backup(
                         f"MAX_DECOMPRESSED_RESTORE_BYTES={MAX_DECOMPRESSED_RESTORE_BYTES}B",
                         code="BAD_INPUT",
                     )
-                
+
                 expected_sha = meta.get("sha256")
                 expected_size = meta.get("size_bytes")
                 if expected_sha:
@@ -1076,7 +1088,7 @@ def restore_backup(
                         code="BAD_INPUT",
                     )
 
-                rel = safe[len("db/"):]
+                rel = safe[len("db/") :]
                 source_agent_id = _agent_id_from_db_name(rel)
                 if (
                     expected_agent_id
@@ -1264,9 +1276,7 @@ class VerificationResult:
     completed: bool = False
     """``True`` when every chunk in the archive has been verified."""
 
-    generated_at: datetime = field(
-        default_factory=lambda: datetime.now(timezone.utc)
-    )
+    generated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
     def to_dict(self) -> dict:
         return {
@@ -1347,7 +1357,9 @@ class BackupVerifier:
         self._progress_dir = Path(progress_dir)
         self._chunk_glob = chunk_glob
         self._hasher_factory = hasher_factory
-        self._read_bytes: Callable[[Path], bytes] = read_bytes or (lambda p: p.read_bytes())
+        self._read_bytes: Callable[[Path], bytes] = read_bytes or (
+            lambda p: p.read_bytes()
+        )
 
     # ── Progress file I/O ─────────────────────────────────────
 

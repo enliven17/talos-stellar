@@ -157,7 +157,9 @@ async def agent_cycle_task(
                 # Hot-reload policies if the file changed
                 if policy_engine.enabled:
                     if policy_middleware.hot_reload():
-                        console.print("[cyan]Policy engine: policies reloaded (file change detected).[/cyan]")
+                        console.print(
+                            "[cyan]Policy engine: policies reloaded (file change detected).[/cyan]"
+                        )
 
                 if not await ensure_browser_healthy():
                     console.print(
@@ -177,6 +179,7 @@ async def agent_cycle_task(
                     replay_recorder = None
                     if settings.replay_enabled:
                         from talos_agent.replay import ReplayRecorder
+
                         replay_recorder = ReplayRecorder(
                             session_id=cycle_id,
                             db=db,
@@ -226,6 +229,7 @@ async def agent_cycle_task(
                 if settings.replay_enabled:
                     try:
                         from talos_agent.replay import ReplayRecorder
+
                         err_recorder = ReplayRecorder(
                             session_id=cycle_id,
                             db=db,
@@ -242,13 +246,16 @@ async def agent_cycle_task(
 
                 try:
                     import sentry_sdk
+
                     sentry_sdk.capture_exception(e)
                 except Exception:
                     pass
             finally:
                 structlog.contextvars.unbind_contextvars("cycle_id")
         try:
-            await asyncio.wait_for(shutdown_event.wait(), timeout=settings.agent_cycle_interval)
+            await asyncio.wait_for(
+                shutdown_event.wait(), timeout=settings.agent_cycle_interval
+            )
             break
         except asyncio.TimeoutError:
             pass
@@ -280,7 +287,9 @@ async def polling_task(
                 break
             try:
                 with _traced_task_run("polling", talos_config):
-                    approvals = await api.get_approvals(settings.talos_id, status="pending")
+                    approvals = await api.get_approvals(
+                        settings.talos_id, status="pending"
+                    )
                     for a in approvals:
                         cached = db.get_pending_approvals()
                         cached_ids = {c["approval_id"] for c in cached}
@@ -300,6 +309,7 @@ async def polling_task(
                             job_effect_store.ingest(job)
                         except Exception as exc:
                             from talos_agent.job_effects import JobEffectError
+
                             if isinstance(exc, JobEffectError):
                                 log.warning("job_inbox_rejected", error_code=exc.code)
                                 continue
@@ -323,7 +333,9 @@ async def polling_task(
                 else:
                     backoff.failure(e)
                     if backoff.terminal:
-                        logger.warning("polling_task: reached max_attempts — stopping task")
+                        logger.warning(
+                            "polling_task: reached max_attempts — stopping task"
+                        )
                         break
 
         try:
@@ -372,7 +384,9 @@ async def heartbeat_task(
             else:
                 backoff.failure(e)
                 if backoff.terminal:
-                    logger.warning("heartbeat_task: reached max_attempts — stopping task")
+                    logger.warning(
+                        "heartbeat_task: reached max_attempts — stopping task"
+                    )
                     break
 
         try:
@@ -499,7 +513,9 @@ async def activity_flush_task(
                 else:
                     backoff.failure(e)
                     if backoff.terminal:
-                        logger.warning("activity_flush_task: reached max_attempts — stopping task")
+                        logger.warning(
+                            "activity_flush_task: reached max_attempts — stopping task"
+                        )
                         break
 
         try:
@@ -546,7 +562,9 @@ async def learning_cycle_task(
                 break
 
             if not await ensure_browser_healthy():
-                console.print("[red]Skipping learning cycle: browser session is down and unrecoverable.[/red]")
+                console.print(
+                    "[red]Skipping learning cycle: browser session is down and unrecoverable.[/red]"
+                )
             else:
                 try:
                     with _traced_task_run("learning_cycle", talos_config):
@@ -554,9 +572,16 @@ async def learning_cycle_task(
                             db, talos_config, clock=effective_clock
                         )
 
-                        if context.unmeasured_count > 0 or context.performance_summary.get("total_posts", 0) >= 5:
-                            console.print("[bold magenta]Starting learning cycle...[/bold magenta]")
-                            learning_prompt = build_learning_prompt(talos_config, context)
+                        if (
+                            context.unmeasured_count > 0
+                            or context.performance_summary.get("total_posts", 0) >= 5
+                        ):
+                            console.print(
+                                "[bold magenta]Starting learning cycle...[/bold magenta]"
+                            )
+                            learning_prompt = build_learning_prompt(
+                                talos_config, context
+                            )
                             await agent_loop(
                                 settings=settings,
                                 tools=tools,
@@ -567,7 +592,9 @@ async def learning_cycle_task(
                                 shutdown_event=shutdown_event,
                             )
                             db.update_schedule("learning_cycle")
-                            console.print("[bold magenta]Learning cycle complete.[/bold magenta]")
+                            console.print(
+                                "[bold magenta]Learning cycle complete.[/bold magenta]"
+                            )
                 except Exception as e:
                     console.print(f"[red]Learning cycle error: {e}[/red]")
         try:
@@ -663,7 +690,9 @@ async def dividend_distribution_task(
                             result = "uncertain"
                         else:
                             try:
-                                with _traced_task_run("dividend_distribution", talos_config):
+                                with _traced_task_run(
+                                    "dividend_distribution", talos_config
+                                ):
                                     result = await run_dividend_distribution(
                                         talos_id=settings.talos_id,
                                         talos_config=talos_config,
@@ -686,15 +715,35 @@ async def dividend_distribution_task(
                                 raise
 
                     _RESULT_MESSAGES = {
-                        "no_wallet": ("[dim yellow]", "No wallet public key configured — skipping dividend distribution"),
-                        "missing_creator": ("[bold red]", "No creator public key configured — aborting dividend distribution"),
-                        "balance_error": ("[bold red]", "USDC balance check failed — skipping dividend distribution"),
-                        "below_threshold": ("[dim]", f"USDC balance below threshold {settings.dividend_usdc_threshold} — skipping"),
-                        "preview_failed": ("[bold red]", "Distribution preview failed — aborting"),
-                        "distribution_failed": ("[bold red]", "Dividend distribution failed"),
+                        "no_wallet": (
+                            "[dim yellow]",
+                            "No wallet public key configured — skipping dividend distribution",
+                        ),
+                        "missing_creator": (
+                            "[bold red]",
+                            "No creator public key configured — aborting dividend distribution",
+                        ),
+                        "balance_error": (
+                            "[bold red]",
+                            "USDC balance check failed — skipping dividend distribution",
+                        ),
+                        "below_threshold": (
+                            "[dim]",
+                            f"USDC balance below threshold {settings.dividend_usdc_threshold} — skipping",
+                        ),
+                        "preview_failed": (
+                            "[bold red]",
+                            "Distribution preview failed — aborting",
+                        ),
+                        "distribution_failed": (
+                            "[bold red]",
+                            "Dividend distribution failed",
+                        ),
                         "success": ("[bold green]", "Dividend distribution successful"),
                     }
-                    color, msg = _RESULT_MESSAGES.get(result, ("[dim]", f"Unknown result: {result}"))
+                    color, msg = _RESULT_MESSAGES.get(
+                        result, ("[dim]", f"Unknown result: {result}")
+                    )
                     console.print(f"{color}{msg}[/]")
 
         except Exception as e:
@@ -812,11 +861,19 @@ async def telemetry_log_task(
                 log.info(
                     "telemetry_snapshot",
                     tasks=[
-                        {"name": t.name, "last_run": t.last_run_at, "retries": t.retry_attempts}
+                        {
+                            "name": t.name,
+                            "last_run": t.last_run_at,
+                            "retries": t.retry_attempts,
+                        }
                         for t in report.tasks
                     ],
                     queues=[
-                        {"name": q.name, "pending": q.pending_count, "total": q.total_count}
+                        {
+                            "name": q.name,
+                            "pending": q.pending_count,
+                            "total": q.total_count,
+                        }
                         for q in report.queues
                     ],
                     posts_7d=report.total_posts_7d,
@@ -826,7 +883,11 @@ async def telemetry_log_task(
                         for c in report.circuit_breakers
                     ],
                     adapters=[
-                        {"name": a.name, "state": a.state, "error_category": a.error_category}
+                        {
+                            "name": a.name,
+                            "state": a.state,
+                            "error_category": a.error_category,
+                        }
                         for a in report.adapters
                     ],
                     policy_evaluations=report.policy_evaluation_count,
@@ -886,7 +947,9 @@ async def job_effect_dispatch_task(
                 if shutdown_event.is_set():
                     log.info("job_effect_dispatch_interrupted_by_shutdown")
                 else:
-                    log.error("job_effect_dispatch_batch_failed", error_code="batch_failure")
+                    log.error(
+                        "job_effect_dispatch_batch_failed", error_code="batch_failure"
+                    )
                     backoff.failure(e, error_code="batch_failure")
         try:
             await asyncio.wait_for(

@@ -12,7 +12,13 @@ class SpendingRepo:
 
     # ── Spending Tracker ────────────────────────────────────
 
-    def record_spending(self, amount: float, category: str, description: str = "", currency: str = "USDC") -> None:
+    def record_spending(
+        self,
+        amount: float,
+        category: str,
+        description: str = "",
+        currency: str = "USDC",
+    ) -> None:
         self._conn.execute(
             "INSERT INTO spending_log (amount, currency, category, description) VALUES (?, ?, ?, ?)",
             (amount, currency, category, description),

@@ -39,7 +39,7 @@ async def request_defi_loan(
     repayment_address: str | None = None,
 ) -> dict:
     """Request a loan from a DeFi lending platform.
-    
+
     Args:
         platform: Name of the lending platform (e.g., 'aave', 'compound', 'blender')
         amount: Amount to borrow in loan_asset
@@ -48,7 +48,7 @@ async def request_defi_loan(
         duration_days: Expected loan duration in days (default: 30)
         purpose: Description of loan purpose
         repayment_address: Stellar public key for automated repayments
-    
+
     Returns:
         Loan request status with tracking information
     """
@@ -75,7 +75,7 @@ async def request_defi_loan(
     # For amounts below threshold, proceed with loan request
     # In a real implementation, this would interact with the lending platform's API
     # For now, we'll track the loan request in the database
-    
+
     loan_id = _deps().db.create_loan(
         platform=platform,
         amount=amount,
@@ -85,7 +85,7 @@ async def request_defi_loan(
         purpose=purpose,
         repayment_address=repayment_address,
     )
-    
+
     return {
         "status": "requested",
         "loan_id": loan_id,
@@ -118,33 +118,37 @@ async def get_active_loans() -> dict:
 )
 async def repay_loan(loan_id: int, amount: float | str | None = None) -> dict:
     """Repay a loan, either partially or in full.
-    
+
     Args:
         loan_id: Database ID of the loan to repay
         amount: Amount to repay (if None, repays full outstanding amount)
-    
+
     Returns:
         Repayment status
     """
     loan = _deps().db.get_loan_by_id(loan_id)
     if not loan:
         return {"error": f"Loan {loan_id} not found"}
-    
+
     if loan["status"] != "active":
         return {"error": f"Loan {loan_id} is not active (status: {loan['status']})"}
-    
+
     # The DB stores floats; quantize so 0.3 - 0.1 compares as 0.2, not 0.19999…
-    outstanding_dec = to_stellar_amount(format_stellar_amount(loan["outstanding_amount"]))
+    outstanding_dec = to_stellar_amount(
+        format_stellar_amount(loan["outstanding_amount"])
+    )
 
     # If amount not specified, repay full outstanding
     if amount is None:
         amount_dec = outstanding_dec
     else:
         amount_dec = to_stellar_amount(amount)
-    
+
     if amount_dec > outstanding_dec:
-        return {"error": f"Repayment amount {amount_dec} exceeds outstanding {outstanding_dec}"}
-    
+        return {
+            "error": f"Repayment amount {amount_dec} exceeds outstanding {outstanding_dec}"
+        }
+
     formatted_amount = format_stellar_amount(amount_dec)
     amount_float = float(formatted_amount)
     formatted_remaining = format_stellar_amount(outstanding_dec - amount_dec)
@@ -165,7 +169,7 @@ async def repay_loan(loan_id: int, amount: float | str | None = None) -> dict:
             "loan_id": loan_id,
             "amount": formatted_amount,
         }
-    
+
     # Process repayment
     _deps().db.record_repayment(loan_id, amount_float)
     # Borrowing is not spending; repaying is (#1039).
@@ -174,7 +178,7 @@ async def repay_loan(loan_id: int, amount: float | str | None = None) -> dict:
         category="defi_repayment",
         description=f"Repayment for loan {loan_id} ({loan['platform']})",
     )
-    
+
     return {
         "status": "repayment_recorded",
         "loan_id": loan_id,

@@ -16,7 +16,6 @@ from talos_agent.config import APP_DIR
 DB_PATH = APP_DIR / "talos-agent.db"
 
 
-
 _ADD_COLUMN_RE = re.compile(
     r"^\s*ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(\w+)", re.IGNORECASE
 )
@@ -33,7 +32,10 @@ def _column_already_added(cursor: sqlite3.Cursor, stmt: str) -> bool:
     if not match:
         return False
     table, column = match.groups()
-    return any(row[1] == column for row in cursor.execute(f"PRAGMA table_info({table})"))
+    return any(
+        row[1] == column for row in cursor.execute(f"PRAGMA table_info({table})")
+    )
+
 
 def get_db_path(agent_id: str | None = None) -> Path:
     """Return per-agent DB path when running multi-agent, else default.

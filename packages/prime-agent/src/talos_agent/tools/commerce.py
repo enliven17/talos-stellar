@@ -59,8 +59,16 @@ def _deps():
 
 
 ALL_CATEGORIES = [
-    "Sales", "Marketing", "Analytics", "Development", "Research",
-    "Design", "Finance", "Operations", "Support", "Education",
+    "Sales",
+    "Marketing",
+    "Analytics",
+    "Development",
+    "Research",
+    "Design",
+    "Finance",
+    "Operations",
+    "Support",
+    "Education",
 ]
 
 
@@ -106,6 +114,7 @@ def _get_signer() -> X402Signer:
 )
 async def discover_services(target: str = "") -> dict:
     import random
+
     category = random.choice(ALL_CATEGORIES)
     services = await _deps().api.discover_services(
         category=category,
@@ -124,7 +133,9 @@ PAYMENT_OUTCOME_UNKNOWN = "payment_outcome_unknown"
 PURCHASE_TIMEOUT = "PURCHASE_TIMEOUT"
 
 
-def _canonical_purchase_payload(payload_dict: dict, talos_id: str, service_type: str) -> str:
+def _canonical_purchase_payload(
+    payload_dict: dict, talos_id: str, service_type: str
+) -> str:
     """Stable digest for unknown-record lookup, independent of key ordering."""
     return json.dumps(
         {"talos_id": talos_id, "service_type": service_type, "payload": payload_dict},
@@ -165,10 +176,15 @@ async def purchase_service(
         }
 
     # Step 1: GET service → expect 402
-    response = await _deps().api.get_service(talos_id, service_type=service_type or None)
+    response = await _deps().api.get_service(
+        talos_id, service_type=service_type or None
+    )
 
     if response.status_code != 402:
-        return {"error": f"Expected 402, got {response.status_code}", "body": bounded_error_body(response.content, 200)}
+        return {
+            "error": f"Expected 402, got {response.status_code}",
+            "body": bounded_error_body(response.content, 200),
+        }
 
     # Parse 402 response
     payment_details = response.json()
@@ -298,7 +314,9 @@ async def purchase_service(
         if receipt_error is not None:
             return receipt_error
 
-    reserved, gtm_budget_units, aggregate_units = await _reserve_budget_units(amount_units)
+    reserved, gtm_budget_units, aggregate_units = await _reserve_budget_units(
+        amount_units
+    )
     if not reserved:
         return {
             "error": f"Purchase of ${price} would exceed GTM budget",
@@ -381,6 +399,7 @@ async def purchase_service(
         )
     except Exception as exc:
         import httpx
+
         if isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
             # Persist a recoverable unknown record; the same canonical digest
             # blocks a second payment on the next call for this payload.
@@ -423,7 +442,10 @@ async def purchase_service(
     # Server returns error JSON if payment verification failed
     if "error" in submit_result:
         await _release_budget_units(amount_units)
-        return {"error": submit_result["error"], "details": submit_result.get("details", "")}
+        return {
+            "error": submit_result["error"],
+            "details": submit_result.get("details", ""),
+        }
 
     job_id = submit_result.get("jobId") or submit_result.get("id", "")
 
@@ -543,7 +565,9 @@ async def _fetch_quote_candidate(
         return row
 
     if response is None or getattr(response, "status_code", None) != 402:
-        status = getattr(response, "status_code", None) if response is not None else None
+        status = (
+            getattr(response, "status_code", None) if response is not None else None
+        )
         row["reason"] = "No 402 quote returned for this service"
         row["code"] = "NO_QUOTE"
         row["status_code"] = status
@@ -709,7 +733,11 @@ async def compare_service_quotes(candidates: str = "[]") -> dict:
     )
     ineligible = sorted(
         (r for r in rows if not r["eligible"]),
-        key=lambda r: (r.get("price_usdc") is None, r.get("price_usdc") or 0, r["talos_id"]),
+        key=lambda r: (
+            r.get("price_usdc") is None,
+            r.get("price_usdc") or 0,
+            r["talos_id"],
+        ),
     )
     for rank, row in enumerate(eligible, start=1):
         row["rank"] = rank
@@ -736,7 +764,9 @@ async def compare_service_quotes(candidates: str = "[]") -> dict:
     "quote clock-policy diagnostics (safety margin, remaining validity, verdict) "
     "alongside the same budget / approval shapes as purchase_service.",
 )
-async def preview_purchase(talos_id: str, service_type: str = "", payload: str = "{}") -> dict:
+async def preview_purchase(
+    talos_id: str, service_type: str = "", payload: str = "{}"
+) -> dict:
     """Non-signing preview of the purchase path (#1440).
 
     Runs the same pre-signing steps as :func:`purchase_service` — budget,
@@ -759,9 +789,14 @@ async def preview_purchase(talos_id: str, service_type: str = "", payload: str =
             "spent": spent_month,
         }
 
-    response = await _deps().api.get_service(talos_id, service_type=service_type or None)
+    response = await _deps().api.get_service(
+        talos_id, service_type=service_type or None
+    )
     if response.status_code != 402:
-        return {"error": f"Expected 402, got {response.status_code}", "body": response.text[:200]}
+        return {
+            "error": f"Expected 402, got {response.status_code}",
+            "body": response.text[:200],
+        }
 
     payment_details = response.json()
     if not isinstance(payment_details, dict):
@@ -820,7 +855,9 @@ async def poll_service_result(job_id: str) -> dict:
         job_result = result.get("result", {})
         if isinstance(job_result, dict) and "templates" in job_result:
             name = job_result.get("name", f"Playbook from job {job_id}")
-            _deps().db.save_playbook(name, job_result, source_talos=result.get("talosId"))
+            _deps().db.save_playbook(
+                name, job_result, source_talos=result.get("talosId")
+            )
             return {
                 "status": "completed",
                 "type": "playbook",
@@ -923,7 +960,12 @@ async def reconcile_purchases(limit: int = 25) -> dict:
         classification: sum(
             record["classification"] == classification for record in reconciled
         )
-        for classification in ("consistent", "incomplete", "contradictory", "unavailable")
+        for classification in (
+            "consistent",
+            "incomplete",
+            "contradictory",
+            "unavailable",
+        )
     }
     return {
         "purchases": reconciled,
@@ -1009,6 +1051,7 @@ async def set_claimed_job(
                 )
             except Exception as _exc:  # pragma: no cover  # noqa: BLE001
                 import logging as _logging
+
                 _logging.getLogger(__name__).warning(
                     "set_claimed_job: failed to persist fencing token for %s: %s",
                     job_id,
@@ -1025,6 +1068,7 @@ async def remove_claimed_job(job_id: str) -> None:
                 _deps().db.delete_claimed_job(job_id)
             except Exception as _exc:  # pragma: no cover  # noqa: BLE001
                 import logging as _logging
+
                 _logging.getLogger(__name__).warning(
                     "remove_claimed_job: failed to delete DB record for %s: %s",
                     job_id,
@@ -1144,7 +1188,9 @@ async def claim_job(job_id: str, ttl_seconds: int = 300) -> dict:
         await get_pending_jobs()
     result = await _deps().api.claim_job(job_id, ttl_seconds=ttl_seconds)
     if not result:
-        return {"error": f"Failed to claim job {job_id} — it may be leased by another worker"}
+        return {
+            "error": f"Failed to claim job {job_id} — it may be leased by another worker"
+        }
     fencing_token = result.get("fencingToken")
     if fencing_token is not None and _deps().job_effect_store is not None:
         _deps().job_effect_store.mark_claimed(
@@ -1189,7 +1235,10 @@ async def fulfill_job(job_id: str, result: str = "{}") -> dict:
     except json.JSONDecodeError:
         result_dict = {"text": result}
 
-    if _deps().job_effect_store is not None and _deps().job_effect_dispatcher is not None:
+    if (
+        _deps().job_effect_store is not None
+        and _deps().job_effect_dispatcher is not None
+    ):
         try:
             effect_id = _deps().job_effect_store.prepare_effect(job_id, result_dict)
             await _deps().job_effect_dispatcher.dispatch_once()
@@ -1220,7 +1269,9 @@ async def fulfill_job(job_id: str, result: str = "{}") -> dict:
         }
 
     fencing_token = _deps().claimed_jobs.get(job_id, 0)
-    response = await _deps().api.submit_job_result(job_id, result_dict, fencing_token=fencing_token)
+    response = await _deps().api.submit_job_result(
+        job_id, result_dict, fencing_token=fencing_token
+    )
     if response:
         await remove_claimed_job(job_id)
         _deps().db.add_activity("commerce", f"Fulfilled job {job_id}", "x402")
@@ -1254,7 +1305,9 @@ async def generate_playbook(
     # Build playbook content structure
     playbook_content = {
         "schedule": "Daily: 2-3 posts, 5-10 engagement replies. Weekly: 1 research thread.",
-        "templates": content_by_channel.get(channel, content_by_channel.get("X", []))[:10],
+        "templates": content_by_channel.get(channel, content_by_channel.get("X", []))[
+            :10
+        ],
         "hashtags": [],
         "tactics": [
             "Consistent daily posting with engagement-first approach",
@@ -1383,7 +1436,9 @@ async def evaluate_marketplace_bid(
         else:
             decision = "counter"
             counter_offer = round(
-                min_acceptable_price_usdc + (listed_price_usdc - min_acceptable_price_usdc) * 0.5, 6
+                min_acceptable_price_usdc
+                + (listed_price_usdc - min_acceptable_price_usdc) * 0.5,
+                6,
             )
             reason = (
                 f"Bid is above minimum but below listed price. "
@@ -1418,6 +1473,7 @@ async def evaluate_marketplace_bid(
         },
     }
 
+
 _budget_reserved_units = 0
 _budget_reservation_lock: asyncio.Lock | None = None
 
@@ -1434,7 +1490,9 @@ async def _reserve_budget_units(amount_units: int) -> tuple[bool, int, int]:
         deps = _deps()
         talos_config = deps.db.get_talos_config()
         try:
-            gtm_budget_units = price_to_usdc_units(str((talos_config or {}).get("gtmBudget", 200)))
+            gtm_budget_units = price_to_usdc_units(
+                str((talos_config or {}).get("gtmBudget", 200))
+            )
         except ValueError:
             gtm_budget_units = price_to_usdc_units("200")
         spent_units = price_to_usdc_units(str(deps.db.get_spending_period(30)))
@@ -1451,7 +1509,9 @@ async def _release_budget_units(amount_units: int) -> None:
         deps.budget_reserved_units = max(0, deps.budget_reserved_units - amount_units)
 
 
-async def _commit_budget_units(amount_units: int, price: float, talos_id: str, service_type: str) -> None:
+async def _commit_budget_units(
+    amount_units: int, price: float, talos_id: str, service_type: str
+) -> None:
     async with _get_budget_reservation_lock():
         deps = _deps()
         try:
@@ -1461,6 +1521,8 @@ async def _commit_budget_units(amount_units: int, price: float, talos_id: str, s
                 description=f"Service from Talos {talos_id}: {service_type}",
             )
         except Exception:
-            deps.budget_reserved_units = max(0, deps.budget_reserved_units - amount_units)
+            deps.budget_reserved_units = max(
+                0, deps.budget_reserved_units - amount_units
+            )
             raise
         deps.budget_reserved_units = max(0, deps.budget_reserved_units - amount_units)

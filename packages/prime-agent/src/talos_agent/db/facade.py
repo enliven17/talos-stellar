@@ -95,7 +95,9 @@ class LocalDB:
 
     # ── Scheduler execution identities ───────────────────────────────────
 
-    def reserve_task_execution(self, task_name: str, owner_id: str | None = None) -> dict | None:
+    def reserve_task_execution(
+        self, task_name: str, owner_id: str | None = None
+    ) -> dict | None:
         return self._executions.reserve(task_name, owner_id)
 
     def finish_task_execution(self, execution_id: str, status: str) -> None:
@@ -138,12 +140,16 @@ class LocalDB:
     def get_recent_content(self, limit: int = 20) -> list[dict]:
         return self._content.get_recent_content(limit)
 
-    def get_recent_content_by_channel(self, channel: str, limit: int = 20) -> list[dict]:
+    def get_recent_content_by_channel(
+        self, channel: str, limit: int = 20
+    ) -> list[dict]:
         return self._content.get_recent_content_by_channel(channel, limit)
 
     # ── Commerce Queue ────────────────────────────────────────────────────
 
-    def add_commerce_job(self, job_id: str, talos_id: str, service_type: str, payload: dict | None = None) -> None:
+    def add_commerce_job(
+        self, job_id: str, talos_id: str, service_type: str, payload: dict | None = None
+    ) -> None:
         self._commerce.add_commerce_job(job_id, talos_id, service_type, payload)
 
     def update_commerce_status(self, job_id: str, status: str) -> None:
@@ -218,7 +224,9 @@ class LocalDB:
 
     # ── Playbooks ─────────────────────────────────────────────────────────
 
-    def save_playbook(self, name: str, data: dict, source_talos: str | None = None) -> None:
+    def save_playbook(
+        self, name: str, data: dict, source_talos: str | None = None
+    ) -> None:
         self._config.save_playbook(name, data, source_talos)
 
     def find_playbook_by_name(self, name: str) -> dict | None:
@@ -232,7 +240,13 @@ class LocalDB:
 
     # ── Spending Tracker ──────────────────────────────────────────────────
 
-    def record_spending(self, amount: float, category: str, description: str = "", currency: str = "USDC") -> None:
+    def record_spending(
+        self,
+        amount: float,
+        category: str,
+        description: str = "",
+        currency: str = "USDC",
+    ) -> None:
         self._spending.record_spending(amount, category, description, currency)
 
     def get_spending_today(self) -> float:
@@ -262,7 +276,9 @@ class LocalDB:
         impressions: int = 0,
         followers_at: int = 0,
     ) -> None:
-        self._content.record_performance(content_id, channel, likes, reposts, replies, impressions, followers_at)
+        self._content.record_performance(
+            content_id, channel, likes, reposts, replies, impressions, followers_at
+        )
 
     def get_content_with_performance(self, limit: int = 20) -> list[dict]:
         return self._content.get_content_with_performance(limit)
@@ -289,7 +305,9 @@ class LocalDB:
         confidence: float = 0.5,
         expires_days: int | None = 30,
     ) -> int:
-        return self._learnings.save_learning(category, insight, evidence, confidence, expires_days)
+        return self._learnings.save_learning(
+            category, insight, evidence, confidence, expires_days
+        )
 
     def get_active_learnings(self, limit: int = 10) -> list[dict]:
         return self._learnings.get_active_learnings(limit)
@@ -309,7 +327,9 @@ class LocalDB:
         engagement_score: float = 0.0,
         keywords: list[str] | None = None,
     ) -> None:
-        self._learnings.upsert_audience_insight(segment, description, engagement_score, keywords)
+        self._learnings.upsert_audience_insight(
+            segment, description, engagement_score, keywords
+        )
 
     def get_audience_insights(self, limit: int = 5) -> list[dict]:
         return self._learnings.get_audience_insights(limit)
@@ -327,10 +347,18 @@ class LocalDB:
         note: str = "",
     ) -> int:
         return self._dividends.record_dividend(
-            recipient_address, token_symbol, amount, currency, spending_log_id, tx_hash, note
+            recipient_address,
+            token_symbol,
+            amount,
+            currency,
+            spending_log_id,
+            tx_hash,
+            note,
         )
 
-    def get_dividend_history(self, limit: int = 50, recipient_address: str | None = None) -> list[dict]:
+    def get_dividend_history(
+        self, limit: int = 50, recipient_address: str | None = None
+    ) -> list[dict]:
         return self._dividends.get_dividend_history(limit, recipient_address)
 
     # ── Loans ─────────────────────────────────────────────────────────────
@@ -346,8 +374,13 @@ class LocalDB:
         repayment_address: str | None = None,
     ) -> int:
         return self._loans.create_loan(
-            platform, amount, collateral_asset, loan_asset,
-            duration_days, purpose, repayment_address
+            platform,
+            amount,
+            collateral_asset,
+            loan_asset,
+            duration_days,
+            purpose,
+            repayment_address,
         )
 
     def get_active_loans(self) -> list[dict]:
@@ -356,7 +389,9 @@ class LocalDB:
     def get_loan_by_id(self, loan_id: int) -> dict | None:
         return self._loans.get_loan_by_id(loan_id)
 
-    def record_repayment(self, loan_id: int, amount: float, tx_hash: str | None = None) -> None:
+    def record_repayment(
+        self, loan_id: int, amount: float, tx_hash: str | None = None
+    ) -> None:
         self._loans.record_repayment(loan_id, amount, tx_hash)
 
     def get_loans_due_soon(self, days: int = 7) -> list[dict]:
@@ -371,7 +406,9 @@ class LocalDB:
         next_attempt_at: datetime,
         terminal: bool = False,
     ) -> None:
-        self._retry.upsert_retry_state(task_name, attempt_count, next_attempt_at, terminal)
+        self._retry.upsert_retry_state(
+            task_name, attempt_count, next_attempt_at, terminal
+        )
 
     def save_retry_state(
         self,
@@ -382,8 +419,10 @@ class LocalDB:
         terminal: bool = False,
     ) -> None:
         self._retry.save_retry_state(
-            task_name, attempt_count=attempt_count,
-            next_attempt_at=next_attempt_at, terminal=terminal
+            task_name,
+            attempt_count=attempt_count,
+            next_attempt_at=next_attempt_at,
+            terminal=terminal,
         )
 
     def get_retry_state(self, task_name: str) -> dict | None:
@@ -446,7 +485,9 @@ class LocalDB:
         ttl_seconds: int = 300,
         lease_expires_at: datetime | None = None,
     ) -> None:
-        self._jobs.upsert_claimed_job(job_id, fencing_token, ttl_seconds, lease_expires_at)
+        self._jobs.upsert_claimed_job(
+            job_id, fencing_token, ttl_seconds, lease_expires_at
+        )
 
     def get_claimed_job(self, job_id: str) -> dict | None:
         return self._jobs.get_claimed_job(job_id)
@@ -485,6 +526,7 @@ class LocalDB:
         run_quick_check: bool = True,
     ):
         from talos_agent.wal_health import collect_wal_health
+
         return collect_wal_health(
             path=self._path,
             conn=self._conn,
@@ -509,11 +551,16 @@ class LocalDB:
         outcome: str = "completed",
     ) -> int:
         return self._cycles.save_cycle_summary(
-            talos_id=talos_id, cycle_id=cycle_id,
-            started_at=started_at, ended_at=ended_at,
-            duration_ms=duration_ms, tool_calls=tool_calls,
-            tool_names=tool_names, error_type=error_type,
-            error_category=error_category, outcome=outcome,
+            talos_id=talos_id,
+            cycle_id=cycle_id,
+            started_at=started_at,
+            ended_at=ended_at,
+            duration_ms=duration_ms,
+            tool_calls=tool_calls,
+            tool_names=tool_names,
+            error_type=error_type,
+            error_category=error_category,
+            outcome=outcome,
         )
 
     def get_recent_cycle_summaries(
@@ -543,6 +590,7 @@ class LocalDB:
         Separates private content from financial and audit records.
         """
         from talos_agent.db.retention import preview_state_retention
+
         return preview_state_retention(
             self._conn,
             record_class_filter=record_class,
@@ -569,7 +617,9 @@ class LocalDB:
         agent_version: str,
         started_at: str,
     ) -> None:
-        self._replay.create_replay_session(session_id, talos_id, agent_version, started_at)
+        self._replay.create_replay_session(
+            session_id, talos_id, agent_version, started_at
+        )
 
     def finish_replay_session(self, session_id: str, status: str = "completed") -> None:
         self._replay.finish_replay_session(session_id, status)
@@ -582,7 +632,9 @@ class LocalDB:
         payload_json: str,
         redacted: bool = False,
     ) -> None:
-        self._replay.insert_replay_event(session_id, event_id, event_type, payload_json, redacted)
+        self._replay.insert_replay_event(
+            session_id, event_id, event_type, payload_json, redacted
+        )
 
     def get_replay_events(self, session_id: str) -> list[sqlite3.Row]:
         return self._replay.get_replay_events(session_id)

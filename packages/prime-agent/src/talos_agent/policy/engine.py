@@ -247,7 +247,6 @@ class PolicyEngine:
         self._deny_count: int = 0
         self._escalate_count: int = 0
 
-
     def compute_policy_digest(self) -> str:
         """Compute deterministic SHA-256 digest of active policy rules and engine state."""
         canonical_state = {
@@ -357,9 +356,7 @@ class PolicyEngine:
         A failed candidate leaves the current policy snapshot untouched.
         """
         try:
-            candidate = tuple(
-                sorted(policies, key=lambda p: (-p.priority, p.name))
-            )
+            candidate = tuple(sorted(policies, key=lambda p: (-p.priority, p.name)))
             self._validate_candidate(candidate)
         except PolicyReloadError:
             raise
@@ -380,7 +377,9 @@ class PolicyEngine:
             raise PolicyReloadError("Policy candidate simulation failed") from exc
 
         if not result.simulation:
-            raise PolicyReloadError("Policy candidate did not complete in simulation mode")
+            raise PolicyReloadError(
+                "Policy candidate did not complete in simulation mode"
+            )
 
         self._policies = candidate
         logger.info(
@@ -392,8 +391,17 @@ class PolicyEngine:
     @staticmethod
     def _validate_candidate(policies: tuple[Policy, ...]) -> None:
         supported_operators = {
-            "eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in",
-            "exists", "regex", "glob",
+            "eq",
+            "neq",
+            "gt",
+            "gte",
+            "lt",
+            "lte",
+            "in",
+            "not_in",
+            "exists",
+            "regex",
+            "glob",
         }
         for policy in policies:
             if not isinstance(policy, Policy):
@@ -659,7 +667,9 @@ class PolicyEngine:
 
         # Determine aggregate decision
         escalated_rules = tuple(
-            r for r in violated if r.decision in (PolicyDecision.ESCALATE, PolicyDecision.DENY)
+            r
+            for r in violated
+            if r.decision in (PolicyDecision.ESCALATE, PolicyDecision.DENY)
             and r.severity == Severity.HIGH
         )
 
@@ -691,8 +701,9 @@ class PolicyEngine:
 
         # Check if any non-BLOCKER DENY rules matched (MEDIUM severity)
         deny_rules = tuple(
-            r for r in violated if r.decision == PolicyDecision.DENY
-            and r.severity != Severity.BLOCKER
+            r
+            for r in violated
+            if r.decision == PolicyDecision.DENY and r.severity != Severity.BLOCKER
         )
         if deny_rules:
             # MEDIUM deny rules are treated as escalations

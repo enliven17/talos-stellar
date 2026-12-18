@@ -5,6 +5,7 @@ Two generations live here: the original recorder/runner API from #235
 pipeline added in #1098. The top-level ``ReplayEvent`` is the #235 one; the
 #1098 event type is ``replay.capture.ReplayEvent``.
 """
+
 from talos_agent.replay.capture import CaptureConfig, EventCapture
 from talos_agent.replay.divergence import DivergenceReport, check_divergence
 from talos_agent.replay.redact import REDACTED, redact

@@ -50,8 +50,16 @@ def build_consistency_report(
     durable = set(durable_execution_ids)
     active = set(active_task_ids)
     matched = tuple(sorted(durable & active))
-    orphaned = tuple(sorted(durable - active)) if durable_source_available and active_source_available else ()
-    untracked = tuple(sorted(active - durable)) if durable_source_available and active_source_available else ()
+    orphaned = (
+        tuple(sorted(durable - active))
+        if durable_source_available and active_source_available
+        else ()
+    )
+    untracked = (
+        tuple(sorted(active - durable))
+        if durable_source_available and active_source_available
+        else ()
+    )
     uncertain: list[str] = []
     if not durable_source_available:
         uncertain.append("durable execution store unavailable")
@@ -63,7 +71,10 @@ def build_consistency_report(
         "Do not requeue or cancel work from this report; an operator must confirm the state.",
     ]
     if orphaned:
-        plan.insert(0, f"Review {len(orphaned)} durable execution(s) with no matching active task.")
+        plan.insert(
+            0,
+            f"Review {len(orphaned)} durable execution(s) with no matching active task.",
+        )
     if uncertain:
         plan.insert(0, "Retry the observation before making a recovery decision.")
 
@@ -158,6 +169,7 @@ def plan_interval_runs(
         lateness_seconds=lateness_seconds,
         next_run_in_seconds=0.0,
     )
+
 
 MIN_RECURRING_INTERVAL_SECONDS = 1.0
 MIN_RECURRING_TASK_INTERVAL_SECONDS = MIN_RECURRING_INTERVAL_SECONDS
@@ -303,7 +315,9 @@ def check_task_eligibility(
     # Check failure history first if available
     if hasattr(db, "get_task_failure_history"):
         try:
-            history = db.get_task_failure_history(talos_id=talos_id, task_name=task_name, limit=1)
+            history = db.get_task_failure_history(
+                talos_id=talos_id, task_name=task_name, limit=1
+            )
             if history:
                 next_eligible_at = history[0]["next_eligible_at"]
         except Exception:
@@ -325,4 +339,3 @@ def check_task_eligibility(
             return False, next_eligible_at
 
     return True, next_eligible_at
-

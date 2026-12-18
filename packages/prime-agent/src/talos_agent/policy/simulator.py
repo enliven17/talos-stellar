@@ -174,7 +174,9 @@ def _trace_from_record(record: Any) -> PolicyDecisionTrace | None:
         if not isinstance(raw_step, Mapping):
             continue
         raw_conditions = raw_step.get("conditions", ())
-        if not isinstance(raw_conditions, Iterable) or isinstance(raw_conditions, (str, bytes)):
+        if not isinstance(raw_conditions, Iterable) or isinstance(
+            raw_conditions, (str, bytes)
+        ):
             raw_conditions = ()
         conditions = tuple(
             ConditionTrace(
@@ -344,20 +346,26 @@ class PolicySimulator:
             context = scenario.get("context", {})
             try:
                 result = self.simulate(action, params, context)
-                results.append({
-                    "scenario_index": i,
-                    "action": action,
-                    "decision": result.decision.value,
-                    "evidence": list(result.evidence),
-                    "result_digest": result.result_digest,
-                    "trace": result.trace.to_dict() if result.trace is not None else None,
-                })
+                results.append(
+                    {
+                        "scenario_index": i,
+                        "action": action,
+                        "decision": result.decision.value,
+                        "evidence": list(result.evidence),
+                        "result_digest": result.result_digest,
+                        "trace": result.trace.to_dict()
+                        if result.trace is not None
+                        else None,
+                    }
+                )
             except Exception as exc:
-                results.append({
-                    "scenario_index": i,
-                    "action": action,
-                    "error": str(exc),
-                })
+                results.append(
+                    {
+                        "scenario_index": i,
+                        "action": action,
+                        "error": str(exc),
+                    }
+                )
         return results
 
     @staticmethod
@@ -393,12 +401,14 @@ class PolicySimulator:
         unchanged = 0
         for b, c in zip(base_rows, cand_rows):
             if "error" in b or "error" in c:
-                errors.append({
-                    "scenario_index": b["scenario_index"],
-                    "action": b["action"],
-                    "baseline_error": b.get("error"),
-                    "candidate_error": c.get("error"),
-                })
+                errors.append(
+                    {
+                        "scenario_index": b["scenario_index"],
+                        "action": b["action"],
+                        "baseline_error": b.get("error"),
+                        "candidate_error": c.get("error"),
+                    }
+                )
                 continue
             before, after = b["decision"], c["decision"]
             if before == after:
@@ -514,7 +524,9 @@ class PolicySimulator:
                     continue
                 rule_key = f"{step.policy}/{step.rule_id}"
                 observed.add(rule_key)
-                branch = f"{rule_key}:matched" if step.matched else f"{rule_key}:not_matched"
+                branch = (
+                    f"{rule_key}:matched" if step.matched else f"{rule_key}:not_matched"
+                )
                 exercised.add(branch)
 
         configured = {
