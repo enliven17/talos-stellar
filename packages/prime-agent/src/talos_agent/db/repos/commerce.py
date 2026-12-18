@@ -85,13 +85,24 @@ class CommerceRepo:
         given canonical digest and whose status is unknown, or None. Used by
         purchase_service to refuse a second signing for an already-unknown
         purchase (#1446)."""
-        cursor = self._conn.execute(
-            "SELECT * FROM commerce_jobs WHERE payload_json LIKE ? "
-            "ORDER BY created_at ASC LIMIT 1",
-            (f'%"_canonical": "{canonical_payload}"%',),
-        )
-        row = cursor.fetchone()
-        return dict(row) if row else None
+        # The digest is itself JSON (escaped inside the stored payload), so
+        # LIKE only prefilters on the unknown marker; the digest is compared
+        # after decoding.
+        rows = self._conn.execute(
+            "SELECT * FROM commerce_queue WHERE status != 'completed' AND payload LIKE ? "
+            "ORDER BY created_at ASC, id ASC",
+            ('%"_status": "payment_outcome_unknown"%',),
+        ).fetchall()
+        for row in rows:
+            job = dict(row)
+            try:
+                payload = json.loads(job.get("payload") or "null")
+            except ValueError:
+                continue
+            if isinstance(payload, dict) and payload.get("_canonical") == canonical_payload:
+                job["idempotency_key"] = payload.get("_idempotency_key")
+                return job
+        return None
 
     def count_pending_commerce_jobs(self) -> int:
         row = self._conn.execute(

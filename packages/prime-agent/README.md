@@ -167,6 +167,7 @@ The agent is configured via environment variables and/or `~/.talos-agent/config.
 | `scheduler_max_concurrent_tasks` | `SCHEDULER_MAX_CONCURRENT_TASKS` | `4` | No | Maximum active non-critical scheduler work units per agent (1–16). Heartbeats and the independently paced Telegram queue are excluded; periodic waits do not occupy slots. |
 | `max_iterations` | `MAX_ITERATIONS` | `20` | No | Max tool-call iterations per cycle |
 | `approval_threshold` | `APPROVAL_THRESHOLD` | `10` | No | USD threshold for auto-approval |
+| `purchase_seller_allowlist` | `PURCHASE_SELLER_ALLOWLIST` | `[]` | No | Seller Stellar addresses allowed for autonomous purchases; empty disables the allowlist. Others need operator approval |
 | `browser_headless` | `BROWSER_HEADLESS` | `false` | No | Run browser in headless mode |
 | `auto_repay_loans` | `AUTO_REPAY_LOANS` | `false` | No | Enable automatic loan repayment from treasury |
 | `tool_timeout_seconds` | `TALOS_TOOL_TIMEOUT_SECONDS` | `30` | No | Maximum seconds for a single external tool call before it is cancelled. |

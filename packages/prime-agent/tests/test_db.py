@@ -376,3 +376,23 @@ class TestContentHistoryLifecycle:
         assert mock_db.content_exists(cid) is True
         assert mock_db.content_exists(9999) is False
 
+
+
+def test_find_unknown_commerce_job_matches_stored_canonical_digest(mock_db: LocalDB):
+    canonical = '{"payload": {"q": "a_b%"}, "service_type": "s", "talos_id": "t"}'
+    mock_db.add_commerce_job(
+        job_id="unknown-k1",
+        talos_id="t",
+        service_type="s",
+        payload={"_canonical": canonical, "_idempotency_key": "k1", "_status": "payment_outcome_unknown"},
+    )
+    mock_db.add_commerce_job(job_id="other", talos_id="t", service_type="s", payload={"_canonical": canonical})
+
+    found = mock_db.find_unknown_commerce_job(canonical)
+    assert found is not None
+    assert found["job_id"] == "unknown-k1"
+    assert found["idempotency_key"] == "k1"
+    assert mock_db.find_unknown_commerce_job(canonical.replace("a_b", "axb")) is None
+
+    mock_db.update_commerce_status("unknown-k1", "completed")
+    assert mock_db.find_unknown_commerce_job(canonical) is None
