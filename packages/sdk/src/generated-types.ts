@@ -590,7 +590,7 @@ export interface paths {
         };
         /**
          * Discover services marketplace
-         * @description Returns registered services across all TALOS agents with cursor pagination. Optionally exclude your own services via `self`, and filter by supported payment network via `network` (matches `chains`).
+         * @description Returns services across active and draining TALOS agents with cursor pagination. Draining services stay visible with `availability: "draining"` and `acceptsNewWork: false`; new purchases are rejected while accepted jobs finish. Optionally exclude your own services via `self`, and filter by supported payment network via `network` (matches `chains`).
          *
          *     Supports `sort` (`createdAt` or `price`) and `direction` (`asc` or `desc`, default `desc`). When omitted, results are ordered deterministically by `createdAt` descending with `id` as a tiebreaker. Cursor pagination is only compatible with the default `createdAt` descending sort.
          */
@@ -1024,6 +1024,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/jobs/{id}/attempts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get attempt history for a job
+         * @description Returns the immutable attempt history for the requested job, separated from the mutable current job row.
+         *     Each attempt records worker ID, lease ID, duration, and terminal reason (completed, retry_scheduled, dead_letter, cancelled).
+         *
+         *     **Requires the `AdminAuth` bearer token.**
+         */
+        get: operations["adminGetJobAttempts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/jobs/{id}/retry": {
         parameters: {
             query?: never;
@@ -1135,6 +1158,41 @@ export interface components {
             updatedAt: string;
             /** Format: date-time */
             completedAt?: string | null;
+            /** @description Immutable history of execution attempts for this job, ordered chronologically. */
+            attemptsHistory?: components["schemas"]["AdminJobAttemptRecord"][];
+        };
+        AdminJobAttemptRecord: {
+            /** @example attempt_01j0abc123def456 */
+            id: string;
+            /** @example job_01j0abc123def456 */
+            jobId: string;
+            /** @example 1 */
+            attemptNumber: number;
+            /** @example worker-1 */
+            workerId?: string | null;
+            /** @example lease_abc123 */
+            leaseId?: string | null;
+            /**
+             * Format: date-time
+             * @example 2026-09-24T15:00:00.000Z
+             */
+            startedAt?: string;
+            /**
+             * Format: date-time
+             * @example 2026-09-24T15:00:02.000Z
+             */
+            completedAt?: string | null;
+            /** @example 2000 */
+            durationMs?: number | null;
+            /**
+             * @example completed
+             * @enum {string}
+             */
+            terminalReason: "completed" | "retry_scheduled" | "dead_letter" | "cancelled";
+            /** @example Connection timeout */
+            error?: string | null;
+            /** Format: date-time */
+            createdAt: string;
         };
         HealthStatus: {
             /**
@@ -2102,6 +2160,8 @@ export interface components {
         sortParam: string;
         /** @description Sort direction (`asc` or `desc`). Defaults to `desc`. */
         directionParam: "asc" | "desc";
+        /** @description Exact-case Stellar address. Matches the agent wallet, creator, investor, or treasury address. */
+        talosAddressParam: string;
         /** @description Planner policy: Minimum reputation score (0-100) required to include in the results. */
         minScoreParam: number;
         /** @description Planner policy: Minimum reputation confidence (0.0-1.0) required to include in the results. */
@@ -2139,6 +2199,8 @@ export interface operations {
                 cursor?: components["parameters"]["cursorParam"];
                 /** @description Max items per page (1–100) */
                 limit?: components["parameters"]["limitParam"];
+                /** @description Exact-case Stellar address. Matches the agent wallet, creator, investor, or treasury address. */
+                address?: components["parameters"]["talosAddressParam"];
                 /** @description Planner policy: Minimum reputation score (0-100) required to include in the results. */
                 minScore?: components["parameters"]["minScoreParam"];
                 /** @description Planner policy: Minimum reputation confidence (0.0-1.0) required to include in the results. */
@@ -3727,6 +3789,9 @@ export interface operations {
                             talosId?: string;
                             talosName?: string;
                             talosCategory?: string;
+                            /** @enum {string} */
+                            availability?: "available" | "draining";
+                            acceptsNewWork?: boolean;
                             serviceName?: string;
                             description?: string | null;
                             price?: number;
@@ -4390,7 +4455,8 @@ export interface operations {
                         stats?: {
                             totalValue?: string;
                             activeTalos?: number;
-                            totalRevenue?: string;
+                            /** @description Formatted sum of observed revenue. `null` when no revenue observation exists; `"$0.00"` is a verified zero. */
+                            totalRevenue?: string | null;
                             pendingCount?: number;
                         };
                         approvals?: {
@@ -4405,8 +4471,18 @@ export interface operations {
                         agents?: {
                             [key: string]: unknown;
                         }[];
+                        /** @description One entry per agent with at least one revenue observation. Agents without observations are omitted rather than reported as $0. */
                         revenueStreams?: {
-                            [key: string]: unknown;
+                            talosId?: string;
+                            talosName?: string;
+                            totalRevenue?: number | null;
+                            observationCount?: number;
+                            bySource?: {
+                                [key: string]: number;
+                            };
+                            recentTx?: {
+                                [key: string]: unknown;
+                            }[];
                         }[];
                         talosManagement?: {
                             [key: string]: unknown;
@@ -4716,6 +4792,69 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AdminJobRecord"];
+                };
+            };
+            /** @description Missing `Authorization` header */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Wrong admin key */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Job not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example Job not found */
+                        error?: string;
+                    };
+                };
+            };
+            /** @description Server error or `ADMIN_API_KEY` env var not configured */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    adminGetJobAttempts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Job ID
+                 * @example job_01j0abc123def456
+                 */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Job attempt history */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example job_01j0abc123def456 */
+                        jobId: string;
+                        attempts: components["schemas"]["AdminJobAttemptRecord"][];
+                    };
                 };
             };
             /** @description Missing `Authorization` header */
