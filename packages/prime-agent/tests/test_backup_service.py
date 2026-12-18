@@ -102,6 +102,36 @@ def test_decrypt_rejects_non_prefixed_input():
         decrypt_with_password("not-encrypted", "anything")
 
 
+@pytest.mark.parametrize("injected", ["!", " ", "\n", "-", "_", "é"])
+def test_decrypt_rejects_injected_non_base64_characters(injected: str):
+    """Strict base64 decoding must reject non-alphabet characters rather than discarding them."""
+    from talos_agent.crypto import encrypt_with_password
+
+    blob = encrypt_with_password("hello-talos", "talos-test-vector-v1")
+    mid = len("ENC::") + 8
+    corrupted = blob[:mid] + injected + blob[mid:]
+    with pytest.raises(ValueError, match="^Invalid encrypted blob$"):
+        decrypt_with_password(corrupted, "talos-test-vector-v1")
+
+
+def test_decrypt_rejects_malformed_base64_padding():
+    from talos_agent.crypto import encrypt_with_password
+
+    blob = encrypt_with_password("hello-talos", "talos-test-vector-v1")
+    corrupted = blob.rstrip("=") + "==="
+    with pytest.raises(ValueError, match="^Invalid encrypted blob$"):
+        decrypt_with_password(corrupted, "talos-test-vector-v1")
+
+
+def test_decrypt_preserves_valid_padding_variants():
+    from talos_agent.crypto import encrypt_with_password
+
+    pw = "talos-test-vector-v1"
+    for pt in ("a", "ab", "abc"):
+        blob = encrypt_with_password(pt, pw)
+        assert decrypt_with_password(blob, pw) == pt.encode("utf-8")
+
+
 # ── Backup build / verify roundtrip ───────────────────────────────
 
 
