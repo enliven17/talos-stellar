@@ -48,7 +48,7 @@ describe("planLocalSmoke", () => {
     ]);
     assert.deepEqual(commandsFor(plan, "contracts"), [
       "cd contracts && cargo test",
-      "cd contracts && cargo build --target wasm32-unknown-unknown --release",
+      "cd contracts && cargo build --target wasm32v1-none --release",
     ]);
     assert.deepEqual(commandsFor(plan, "web"), []);
   });

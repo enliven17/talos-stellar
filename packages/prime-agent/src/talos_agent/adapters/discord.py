@@ -286,7 +286,7 @@ class DiscordAdapter(BaseSocialAdapter):
                         metadata={"method": "webhook", "reconnect_attempts": attempt},
                     )
                 last_error = (
-                    f"HTTP {resp.status_code} — {_redact_text(resp.text[:200])}"
+                    f"HTTP {resp.status_code} — {bounded_error_body(resp.content, 200)}"
                 )
             except Exception as e:  # noqa: BLE001 - catch all for reconnect policy
                 last_error = f"{type(e).__name__}: {_redact_text(str(e)[:200])}"
@@ -353,7 +353,7 @@ class DiscordAdapter(BaseSocialAdapter):
                         metadata={"method": "bot_api", "reconnect_attempts": attempt},
                     )
                 last_error = (
-                    f"HTTP {resp.status_code} — {_redact_text(resp.text[:200])}"
+                    f"HTTP {resp.status_code} — {bounded_error_body(resp.content, 200)}"
                 )
             except Exception as e:  # noqa: BLE001 - catch all for reconnect policy
                 last_error = f"{type(e).__name__}: {_redact_text(str(e)[:200])}"

@@ -82,7 +82,7 @@ describe("AgentEmptyState / AgentErrorState element contracts", () => {
   function findTestId(node: unknown, id: string): unknown {
     if (!node || typeof node !== "object") return null;
     const n = node as { props?: Record<string, unknown> };
-    if (n.props?.["testid"] === id) return n;
+    if (n.props?.["data-testid"] === id) return n;
     const kids = n.props?.children;
     if (Array.isArray(kids)) {
       for (const k of kids) {
@@ -131,7 +131,13 @@ describe("AgentEmptyState / AgentErrorState element contracts", () => {
 });
 
 describe("AgentAvailabilityBadge accessibility", () => {
-  const states = ["online", "busy", "paused", "offline"] as const;
+  // The badge derives its state from lifecycle `status` plus `agentOnline`.
+  const states = [
+    ["online", { agentOnline: true }],
+    ["paused", { status: "Paused" }],
+    ["retired", { status: "Retired" }],
+    ["offline", { agentOnline: false }],
+  ] as const;
 
   function flatten(node: unknown, out: unknown[] = []): unknown[] {
     if (!node || typeof node !== "object") return out;
@@ -148,8 +154,8 @@ describe("AgentAvailabilityBadge accessibility", () => {
 
   it.each(states)(
     "announces %s state to screen readers (positive)",
-    (state) => {
-      const el = AgentAvailabilityBadge({ status: state });
+    (state, props) => {
+      const el = AgentAvailabilityBadge(props);
       const nodes = flatten(el);
       const roled = nodes.find(
         (n) =>
@@ -163,7 +169,7 @@ describe("AgentAvailabilityBadge accessibility", () => {
   );
 
   it("marks the colour dot as decorative (regression)", () => {
-    const el = AgentAvailabilityBadge({ status: "online" });
+    const el = AgentAvailabilityBadge({ agentOnline: true });
     const nodes = flatten(el) as Array<{ props: Record<string, unknown> }>;
     const dot = nodes.find(
       (n) =>
@@ -174,7 +180,7 @@ describe("AgentAvailabilityBadge accessibility", () => {
   });
 
   it("paused label colour meets AA contrast on default background (negative)", () => {
-    const el = AgentAvailabilityBadge({ status: "paused" });
+    const el = AgentAvailabilityBadge({ status: "Paused" });
     const flat = JSON.stringify(el);
     // text-yellow-400 fails WCAAG 4A on #FCF8F8.
     expect(flat).not.toMatch(/text-yellow-400/);

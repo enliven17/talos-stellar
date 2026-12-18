@@ -121,8 +121,12 @@ export function createSyntheticEventStreamTransport(
         : (init?.headers as Record<string, string> | undefined)?.["Last-Event-ID"];
     if (headerValue) lastEventId = headerValue;
 
-    const start = callCount === 1 ? 0 : fixture.reconnectAfterFrames;
-    const frames = fixture.frames.slice(start);
+    // A truncated frame ends its connection; reconnects replay from `reconnectAfterFrames`.
+    const truncatedAt = fixture.frames.findIndex((frame) => frame.chunks !== undefined);
+    const frames =
+      callCount === 1
+        ? fixture.frames.slice(0, truncatedAt === -1 ? undefined : truncatedAt + 1)
+        : fixture.frames.slice(fixture.reconnectAfterFrames);
     const text = frames.map(encodeSyntheticSSEFrame).join("");
     const encoder = new TextEncoder();
     const body = new ReadableStream<Uint8Array>({

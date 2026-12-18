@@ -84,7 +84,12 @@ class PublicationIntentStore:
         self.root.mkdir(parents=True, exist_ok=True)
 
     def _path(self, action_id: str) -> Path:
-        if not action_id or "/" in action_id or "\\" in action_id or action_id.startswith("."):
+        if (
+            not action_id
+            or "/" in action_id
+            or "\\" in action_id
+            or action_id.startswith(".")
+        ):
             raise ValueError(f"invalid action_id {action_id!r}")
         return self.root / f"{action_id}.json"
 
@@ -113,5 +118,7 @@ class PublicationIntentStore:
                 continue
         return result
 
-    def list_by_status(self, status: PublicationIntentStatus) -> list[PublicationIntent]:
+    def list_by_status(
+        self, status: PublicationIntentStatus
+    ) -> list[PublicationIntent]:
         return [i for i in self.list_all() if i.status is status]

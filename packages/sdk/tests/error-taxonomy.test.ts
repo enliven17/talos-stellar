@@ -315,7 +315,7 @@ describe("buildCauseChain (#1407)", () => {
   });
 
   it("records a typed code frame when the cause is a Talos error", () => {
-    const inner = new TalosTimeoutError(0, "timed out", "/api/x");
+    const inner = new TalosTimeoutError(0, "timed out", "/api/x", { message: "timed out" });
     const outer = new TalosTransportError(0, "wrap", "/api/x", { cause: inner });
     const chain = buildCauseChain(outer);
     expect(chain).toEqual([{ name: "TalosTimeoutError", message: "timed out", code: "timeout_error" }]);

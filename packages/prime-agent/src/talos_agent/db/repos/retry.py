@@ -236,7 +236,8 @@ class RetryRepo:
 
         stale_ids = [row["id"] for row in rows[keep_last:]]
         cursor = self._conn.cursor()
-        cursor.executemany("DELETE FROM task_failure_history WHERE id = ?", [(i,) for i in stale_ids])
+        cursor.executemany(
+            "DELETE FROM task_failure_history WHERE id = ?", [(i,) for i in stale_ids]
+        )
         self._conn.commit()
         return len(stale_ids)
-
