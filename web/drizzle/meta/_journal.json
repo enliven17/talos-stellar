@@ -169,6 +169,13 @@
       "when": 1754334000000,
       "tag": "0023_add_outbox_deliveries",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1766092800000,
+      "tag": "0025_playbook_purchase_replay_protection",
+      "breakpoints": true
     }
   ]
 }
