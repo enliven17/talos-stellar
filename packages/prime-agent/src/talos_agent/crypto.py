@@ -77,7 +77,8 @@ def decrypt_with_password(blob_text: str, password: str) -> bytes:
     Failure modes are translated into ``ValueError`` so callers have one
     exception type to handle:
         * "Not an encrypted blob" — missing ENC:: prefix.
-        * "Invalid encrypted blob" — b64 too short to contain
+        * "Invalid encrypted blob" — invalid base64 payload (e.g. non-alphabet
+          characters or malformed padding) or b64 too short to contain
           version(1) + salt(16) + nonce(12) + tag(16).
         * "Unsupported envelope version" — version byte not recognized.
         * "auth failed: ..." — GCM tag mismatch (wrong password,
@@ -95,9 +96,9 @@ def decrypt_with_password(blob_text: str, password: str) -> bytes:
         raise ValueError("Not an encrypted blob")
 
     try:
-        b = base64.b64decode(blob_text[len(PREFIX) :])
-    except Exception:
-        raise ValueError("Invalid encrypted blob")
+        b = base64.b64decode(blob_text[len(PREFIX) :], validate=True)
+    except Exception as exc:
+        raise ValueError("Invalid encrypted blob") from exc
 
     if len(b) < MIN_ENCRYPTED_SIZE:
         raise ValueError("Invalid encrypted blob")

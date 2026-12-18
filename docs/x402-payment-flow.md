@@ -156,6 +156,11 @@ If both checks pass, the flow continues to signing.
 
 The buyer calls the web server's signing endpoint. The agent never holds a private key — the Stellar ED25519 secret lives server-side in `TALOS_AGENT_SECRET_<talos_id>`.
 
+**Agent-side input validation** — `X402Signer.sign_payment` (`packages/prime-agent/src/talos_agent/payments/x402_signer.py`) rejects a request before any network call, returning `{"error": "..."}`, when:
+
+- `amount` is not a positive `int` of USDC smallest units. `bool`, `float`, `str`, `Decimal`, zero and negative values are all rejected.
+- `payee` is not a valid Stellar Ed25519 public key (`G...` StrKey with a valid checksum). Muxed (`M...`), contract (`C...`) and secret (`S...`) keys are rejected.
+
 ```
 POST /api/talos/:buyer_id/sign
 Authorization: Bearer <buyer_api_key>
