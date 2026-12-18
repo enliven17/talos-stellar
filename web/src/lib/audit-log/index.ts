@@ -1,4 +1,10 @@
-export { getAgentAuditReviewBundle, listAuditLogs, verifyAuditChainRange } from "./store";
+export {
+  exportAuditCheckpointBundle,
+  getAgentAuditReviewBundle,
+  listAuditLogs,
+  verifyAuditChainRange,
+  type ExportAuditCheckpointFilter,
+} from "./store";
 export type { VerifyAuditChainRangeFilter } from "./store";
 export {
   AuditLogFilterError,
