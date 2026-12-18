@@ -37,6 +37,14 @@ describe("request canonicalization", () => {
     expect(signingVectors.format).toBe("talos-request-signing-vectors");
     expect(signingVectors.version).toBe(REQUEST_SIGNATURE_VERSION);
   });
+
+  it("encodes X-Talos-Signature as standard base64 (not base64url)", () => {
+    // This vector uses bytes that produce different outputs for standard base64 vs base64url:
+    // [0xfb, 0xfc, 0xfd] -> standard base64: "+/z9", base64url: "-_z9"
+    const signature = new Uint8Array([0xfb, 0xfc, 0xfd]);
+    const encoded = encodeSignature(signature);
+    expect(encoded).toBe("+/z9");
+  });
   for (const vector of signingVectors.vectors) {
     it(`matches the published ${vector.name} byte vector`, async () => {
       const bytes = await canonicalizeRequest(vector.request);
