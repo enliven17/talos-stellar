@@ -64,11 +64,16 @@ function signedRequest(
   });
 }
 
+// The only key registered for the test caller. Enforcement requires an
+// explicit resolver binding the key ID to a registered key; there is no
+// default that trusts the key ID the client sends.
 function verify(request: Request, nonceStore = new InMemoryNonceStore()) {
   return verifyRequestSignature(request, {
     enabled: true,
     now: () => NOW,
     nonceStore,
+    resolvePublicKey: (keyId) =>
+      keyId === keypair.publicKey() ? keypair.publicKey() : null,
   });
 }
 
@@ -188,6 +193,34 @@ describe("verifyRequestSignature", () => {
     await expect(verify(request)).resolves.toMatchObject({
       ok: false,
       code: "signature_unsupported_version",
+    });
+  });
+
+  it("fails closed when enforcement has no explicit resolver", async () => {
+    await expect(
+      verifyRequestSignature(signedRequest(), {
+        enabled: true,
+        now: () => NOW,
+        nonceStore: new InMemoryNonceStore(),
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      code: "signature_unconfigured",
+    });
+  });
+
+  it("rejects a self-generated keypair that is not registered", async () => {
+    // Valid signature, but under a key the caller generated itself rather
+    // than one registered for the authenticated caller.
+    const attacker = Keypair.random();
+    const request = signedRequest({
+      keyId: attacker.publicKey(),
+      signWith: attacker,
+      nonce: "nonce-self-generated",
+    });
+    await expect(verify(request)).resolves.toMatchObject({
+      ok: false,
+      code: "signature_unknown_key",
     });
   });
 

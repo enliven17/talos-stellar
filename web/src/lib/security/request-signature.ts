@@ -14,6 +14,12 @@ import { Keypair } from "@stellar/stellar-sdk";
  * prefixes in `TALOS_REQUEST_SIGNATURE_ROUTES` (comma separated, a trailing
  * `/*` matches the whole subtree) or pass `enabled` explicitly. With the
  * switch off, existing API-key clients keep working unchanged.
+ *
+ * Enforcement also requires an explicit `resolvePublicKey` that binds the
+ * key ID to a key registered for the authenticated caller. There is
+ * deliberately no default resolver: trusting whatever public key the client
+ * sends in `X-Talos-Key-Id` would let any self-generated keypair pass.
+ * Enforced requests without a resolver fail closed.
  */
 
 export const REQUEST_SIGNATURE_VERSION = "talos-request-v1" as const;
@@ -28,7 +34,8 @@ export type RequestSignatureErrorCode =
   | "signature_unknown_key"
   | "signature_stale_timestamp"
   | "signature_replayed_nonce"
-  | "signature_invalid";
+  | "signature_invalid"
+  | "signature_unconfigured";
 
 export type RequestSignatureResult =
   | { ok: true; enforced: boolean; keyId?: string }
@@ -83,9 +90,11 @@ export interface RequestSignatureOptions {
    */
   enabled?: boolean;
   /**
-   * Resolve a signature key ID to a Stellar public key. Defaults to treating
-   * the key ID itself as the public key, which matches the SDK signer's
-   * default key ID. Return null for unknown keys.
+   * Resolve a signature key ID to a Stellar public key registered for the
+   * authenticated caller. Required whenever enforcement is on; without it
+   * enforced requests fail closed with `signature_unconfigured`. Return
+   * null for key IDs that are not registered for the caller, including a
+   * well-formed public key the client generated itself.
    */
   resolvePublicKey?: (
     keyId: string,
@@ -98,6 +107,12 @@ export interface RequestSignatureOptions {
   now?: () => number;
   /** Environment override for tests. */
   env?: Record<string, string | undefined>;
+  /**
+   * Path used for the enforcement route match, when it differs from the
+   * request URL path (for example after stripping an API version prefix).
+   * The canonical request always uses the actual request URL.
+   */
+  pathname?: string;
 }
 
 /** Headers the SDK deliberately excludes from the canonical request. */
@@ -289,14 +304,6 @@ function decodeSignature(value: string): Buffer | null {
   return bytes.length === 64 ? bytes : null;
 }
 
-function defaultResolvePublicKey(keyId: string): string | null {
-  try {
-    return Keypair.fromPublicKey(keyId).publicKey();
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Verify the `talos-request-v1` signature on a request when enforcement is
  * enabled for its route. When enforcement is off this is a no-op success so
@@ -310,11 +317,12 @@ export async function verifyRequestSignature(
   request: Request,
   options: RequestSignatureOptions = {},
 ): Promise<RequestSignatureResult> {
-  const pathname = new URL(request.url).pathname;
+  const pathname = options.pathname ?? new URL(request.url).pathname;
   const enforced =
     options.enabled ??
     isRequestSignatureEnforced(pathname, options.env ?? process.env);
   if (!enforced) return { ok: true, enforced: false };
+  if (!options.resolvePublicKey) return failure("signature_unconfigured");
 
   const signature = request.headers.get("x-talos-signature");
   const timestamp = request.headers.get("x-talos-timestamp");
@@ -344,8 +352,7 @@ export async function verifyRequestSignature(
     return failure("signature_stale_timestamp");
   }
 
-  const resolve = options.resolvePublicKey ?? defaultResolvePublicKey;
-  const publicKey = await resolve(keyId);
+  const publicKey = await options.resolvePublicKey(keyId);
   if (!publicKey) return failure("signature_unknown_key");
 
   const signedHeaders = new Headers();
