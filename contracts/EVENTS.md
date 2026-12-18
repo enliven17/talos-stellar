@@ -1,7 +1,7 @@
 # Talos Contract Event Indexing Specification
 
 **Spec version:** 1.4.0
-**Applies to:** talos_registry, talos_governance, talos_name_service, talos_dividends
+**Applies to:** talos_registry, talos_governance, talos_name_service, talos_dividends, and the shared `storage_migration` primitive
 
 ## 1. Event envelope
 
@@ -145,6 +145,17 @@ the source creator cancels.
 | (`adm_prp`,) | (current: Address, proposed: Address) |
 | (`adm_acc`,) | (new_admin: Address,) |
 | (`adm_cnl`,) | (cancelled: Address,) |
+
+### Shared `storage_migration` primitive
+
+These events are emitted by the shared migration helpers through the calling
+contract's event stream.
+
+| topics | data | meaning |
+|---|---|---|
+| (`sch_mig`,) | (from_version: u32, to_version: u32) | migration completed |
+| (`sch_rbk`,) | (from_version: u32, to_version: u32) | schema version rolled back |
+| (`sch_abt`,) | (from_version: u32, to_version: u32) | pending migration step aborted; schema version remains unchanged |
 
 `VoteChoice` is `{ Approve | Reject }`; `ProposalStatus` is
 `{ Active | Approved | Rejected | Executed | Cancelled | Queued }`; `PatronRole` is
