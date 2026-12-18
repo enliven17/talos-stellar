@@ -23,7 +23,7 @@
 //!    a. Sets up a minimal contract environment.
 //!    b. Calls the contract entry-point that emits the event.
 //!    c. Reads the raw `(contract_id, topics, data)` tuple from
-//!       `env.events().all()`.
+//!       `all_events(&env)`.
 //!    d. Decodes topics and data into the typed struct.
 //!    e. Asserts equality with the fixture value.
 //!
@@ -574,6 +574,29 @@ pub fn budget_gate_fixture(
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
+
+    /// soroban-sdk >= 25 returns `ContractEvents` from `events().all()`; convert
+    /// to the legacy `(contract, topics, data)` tuple list these tests assert on.
+    fn all_events(
+        env: &soroban_sdk::Env,
+    ) -> soroban_sdk::Vec<(soroban_sdk::Address, soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val)> {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::xdr::{ContractEventBody, ScAddress};
+        use soroban_sdk::TryFromVal as _;
+        let mut out = soroban_sdk::Vec::new(env);
+        for e in env.events().all().events() {
+            let ContractEventBody::V0(body) = &e.body;
+            let contract = e.contract_id.clone().expect("contract event");
+            let addr = soroban_sdk::Address::try_from_val(env, &ScAddress::Contract(contract)).unwrap();
+            let mut topics = soroban_sdk::Vec::new(env);
+            for t in body.topics.iter() {
+                topics.push_back(soroban_sdk::Val::try_from_val(env, t).unwrap());
+            }
+            let data = soroban_sdk::Val::try_from_val(env, &body.data).unwrap();
+            out.push_back((addr, topics, data));
+        }
+        out
+    }
     use soroban_sdk::{
         symbol_short,
         testutils::{Address as _, Events as _, MockAuth, MockAuthInvoke},
@@ -685,7 +708,7 @@ mod tests {
         contract_id: &Address,
         expected_sym: Symbol,
     ) -> Option<(soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val)> {
-        for (addr, topics, data) in env.events().all().iter() {
+        for (addr, topics, data) in all_events(&env).iter() {
             if addr != *contract_id {
                 continue;
             }
@@ -1077,11 +1100,14 @@ mod tests {
         let ns_id = env.register_contract(None, TalosNameService);
 
         let ns_client = TalosNameServiceClient::new(&env, &ns_id);
-        ns_client.initialize(&registry_id);
+        ns_client.initialize(&registry_id, &Address::generate(&env), &0i128);
 
         let reg_client = TalosRegistryClient::new(&env, &registry_id);
         let owner = Address::generate(&env);
         let protocol_wallet = Address::generate(&env);
+        // Build the patron once: it generates fresh investor/treasury addresses,
+        // so the mocked auth args must be the same value as the call args.
+        let p = patron(&env, &owner);
 
         let talos_id = reg_client
             .mock_auths(&[MockAuth {
@@ -1093,7 +1119,7 @@ mod tests {
                         s(&env, "genesis"),
                         s(&env, "Marketing"),
                         s(&env, "desc"),
-                        patron(&env, &owner),
+                        p.clone(),
                         kernel(),
                         pulse(&env),
                         protocol_wallet.clone(),
@@ -1106,7 +1132,7 @@ mod tests {
                 &s(&env, "genesis"),
                 &s(&env, "Marketing"),
                 &s(&env, "desc"),
-                &patron(&env, &owner),
+                &p,
                 &kernel(),
                 &pulse(&env),
                 &protocol_wallet,
@@ -1156,7 +1182,8 @@ mod tests {
     fn fixture_reg_upd_round_trip() {
         let (env, registry_id, ns_id, _reg, ns, _owner, _pw, _tid) = setup_name_service();
         let admin = Address::generate(&env);
-        ns.set_admin(&admin);
+        // initialize() now installs an admin, so rotating it needs that admin's auth.
+        ns.mock_all_auths().set_admin(&admin);
 
         let new_registry = Address::generate(&env);
         ns.mock_auths(&[MockAuth {
@@ -1187,7 +1214,8 @@ mod tests {
     fn fixture_ns_tl_sch_round_trip() {
         let (env, _registry_id, ns_id, _reg, ns, _owner, _pw, _tid) = setup_name_service();
         let admin = Address::generate(&env);
-        ns.set_admin(&admin);
+        // initialize() now installs an admin, so rotating it needs that admin's auth.
+        ns.mock_all_auths().set_admin(&admin);
 
         let new_registry = Address::generate(&env);
         let action = NsAction::SetRegistryContract(new_registry);
@@ -1224,7 +1252,8 @@ mod tests {
     fn fixture_ns_tl_exec_round_trip() {
         let (env, _registry_id, ns_id, _reg, ns, _owner, _pw, _tid) = setup_name_service();
         let admin = Address::generate(&env);
-        ns.set_admin(&admin);
+        // initialize() now installs an admin, so rotating it needs that admin's auth.
+        ns.mock_all_auths().set_admin(&admin);
 
         let new_registry = Address::generate(&env);
         let action = NsAction::SetRegistryContract(new_registry);
@@ -1262,7 +1291,8 @@ mod tests {
     fn fixture_ns_tl_cnl_round_trip() {
         let (env, _registry_id, ns_id, _reg, ns, _owner, _pw, _tid) = setup_name_service();
         let admin = Address::generate(&env);
-        ns.set_admin(&admin);
+        // initialize() now installs an admin, so rotating it needs that admin's auth.
+        ns.mock_all_auths().set_admin(&admin);
 
         let new_registry = Address::generate(&env);
         let action = NsAction::SetRegistryContract(new_registry);
@@ -1367,8 +1397,11 @@ mod tests {
 
         let decoded_pid: u32 =
             TryFromVal::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
-        let (decoded_talos_id, decoded_proposer): (u32, Address) =
+        // prop_crt data is the typed EventProposalCreated struct (#606).
+        let payload: talos_governance::EventProposalCreated =
             TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload.proposal_id, decoded_pid);
+        let (decoded_talos_id, decoded_proposer) = (payload.talos_id, payload.proposer);
 
         let fixture = proposal_created_fixture(proposal_id, 7, proposer.clone());
 
@@ -1429,8 +1462,12 @@ mod tests {
 
         let decoded_pid: u32 =
             TryFromVal::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
-        let (decoded_voter, decoded_choice, decoded_weight): (Address, VoteChoice, i128) =
+        // vote data is the typed EventVoteCast struct (#606).
+        let payload: talos_governance::EventVoteCast =
             TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload.proposal_id, decoded_pid);
+        let (decoded_voter, decoded_choice, decoded_weight) =
+            (payload.voter, payload.choice, payload.weight);
 
         let fixture = vote_cast_fixture(proposal_id, voter.clone(), VoteChoice::Approve, 150);
 
@@ -1473,8 +1510,11 @@ mod tests {
 
         let decoded_pid: u32 =
             TryFromVal::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
-        let decoded_status: ProposalStatus =
+        // prop_stat data is the typed EventProposalStatusChanged struct (#606).
+        let payload: talos_governance::EventProposalStatusChanged =
             TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload.proposal_id, decoded_pid);
+        let decoded_status: ProposalStatus = payload.status;
 
         let fixture = proposal_status_changed_fixture(proposal_id, ProposalStatus::Rejected);
 
@@ -1533,8 +1573,11 @@ mod tests {
 
         let decoded_pid: u32 =
             TryFromVal::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
-        let decoded_status: ProposalStatus =
+        // prop_stat data is the typed EventProposalStatusChanged struct (#606).
+        let payload: talos_governance::EventProposalStatusChanged =
             TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload.proposal_id, decoded_pid);
+        let decoded_status: ProposalStatus = payload.status;
 
         let fixture = proposal_status_changed_fixture(proposal_id, ProposalStatus::Approved);
 

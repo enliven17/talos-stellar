@@ -18,6 +18,7 @@ import {
   buildMarketplaceOrderBy,
   DIRECTORY_SORT_FIELDS,
   isDefaultMarketplaceSort,
+  parseDirectoryAddressFilter,
   parseDirectoryCategoryFilter,
   parseDirectoryStatusFilter,
   parseMarketplaceSort,

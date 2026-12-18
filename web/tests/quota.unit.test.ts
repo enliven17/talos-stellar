@@ -372,9 +372,14 @@ describe("checkAndIncrementQuota", () => {
     expect(result.used).toBe(10);
     expect(result.remaining).toBe(90);
     expect(result.limit).toBe(100);
+    expect(result.windowSize).toBe("daily");
+    expect(result.policy).toBe("agent");
+    expect(result.explanation).toContain("Used 10 of 100");
+    expect(result.explanation).toContain("agent daily quota");
     // Enabled decisions consume exactly one unit.
     expect(result.incremented).toBe(true);
-    expect(mocks.dbInsert).toHaveBeenCalledTimes(1);
+    // One authoritative total increment plus the per-scope breakdown row (#1522).
+    expect(mocks.dbInsert).toHaveBeenCalledTimes(2);
   });
 
   it("returns ok:true when usage equals the limit (last allowed slot)", async () => {
@@ -387,6 +392,9 @@ describe("checkAndIncrementQuota", () => {
     expect(result.ok).toBe(true);
     expect(result.used).toBe(5);
     expect(result.remaining).toBe(0);
+    expect(result.windowSize).toBe("hourly");
+    expect(result.policy).toBe("agent");
+    expect(result.explanation).toContain("Used 5 of 5");
     expect(result.incremented).toBe(true);
   });
 
@@ -401,10 +409,26 @@ describe("checkAndIncrementQuota", () => {
     expect(result.ok).toBe(false);
     expect(result.used).toBe(6);
     expect(result.remaining).toBe(0);
+    expect(result.windowSize).toBe("monthly");
+    expect(result.policy).toBe("agent");
+    expect(result.explanation).toContain("Quota exceeded");
+    expect(result.explanation).toContain("agent monthly quota");
     // Exhausted decisions still increment (increment-then-check) and must
     // report the consumed unit alongside the rejection.
     expect(result.incremented).toBe(true);
-    expect(mocks.dbInsert).toHaveBeenCalledTimes(1);
+    // One authoritative total increment plus the per-scope breakdown row (#1522).
+    expect(mocks.dbInsert).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns platform policy when no agent-specific config exists", async () => {
+    const platformRow = makeQuotaConfigRow({ talosId: null, maxCount: 200, enabled: true, windowSize: "daily" });
+    mocks.dbSelect.mockReturnValueOnce(mocks.makeSelectChain([platformRow]));
+    mocks.dbInsert.mockReturnValueOnce(mocks.makeInsertChain([{ count: 1 }]));
+
+    const result = await checkAndIncrementQuota(fakeDb, "agent-1", "activity_writes");
+
+    expect(result.policy).toBe("platform");
+    expect(result.explanation).toContain("platform daily quota");
   });
 
   it("returns correct resource in result", async () => {
@@ -493,8 +517,8 @@ describe("readQuotaUsage", () => {
     expect(mocks.dbInsert).not.toHaveBeenCalled();
   });
 
-  it("returns the current count when a usage row exists", async () => {
-    const configRow = makeQuotaConfigRow({ talosId: "agent-1", maxCount: 100, enabled: true, windowSize: "daily" });
+  it("returns the current count when a usage row exists with injected clock", async () => {
+    const configRow = makeQuotaConfigRow({ talosId: "agent-1", maxCount: 100, enabled: true, windowSize: "monthly" });
     mocks.dbSelect.mockReturnValueOnce(mocks.makeSelectChain([configRow]));
 
     const usageChain = mocks.makeSelectChain([]);
@@ -512,10 +536,11 @@ describe("readQuotaUsage", () => {
     expect(result.used).toBe(42);
     expect(result.remaining).toBe(58);
     expect(result.ok).toBe(true);
-    expect(result.windowSize).toBe("daily");
+    expect(result.resetAt).toBe(new Date("2024-03-01T00:00:00.000Z").getTime());
+    expect(result.windowSize).toBe("monthly");
     expect(result.policy).toBe("agent");
     expect(result.explanation).toContain("Used 42 of 100");
-    expect(result.explanation).toContain("agent daily quota");
+    expect(result.explanation).toContain("agent monthly quota");
   });
 
   it("reports ok:false when usage exceeds the limit", async () => {
@@ -536,7 +561,30 @@ describe("readQuotaUsage", () => {
     expect(result.used).toBe(15);
     expect(result.remaining).toBe(0);
     expect(result.ok).toBe(false);
+    expect(result.windowSize).toBe("hourly");
+    expect(result.policy).toBe("agent");
+    expect(result.explanation).toContain("Quota exceeded");
+    expect(result.explanation).toContain("agent hourly quota");
     expect(result.incremented).toBe(false);
+  });
+
+  it("returns platform policy when no agent-specific config exists", async () => {
+    const platformRow = makeQuotaConfigRow({ talosId: null, maxCount: 200, enabled: true, windowSize: "monthly" });
+    mocks.dbSelect.mockReturnValueOnce(mocks.makeSelectChain([platformRow]));
+
+    const usageChain = mocks.makeSelectChain([]);
+    usageChain.from = vi.fn(() => usageChain);
+    usageChain.where = vi.fn(() => usageChain);
+    usageChain.limit = vi.fn(() => usageChain);
+    usageChain.then = vi.fn((cb: (v: unknown[]) => unknown) =>
+      Promise.resolve([{ count: 5 }]).then(cb),
+    );
+    mocks.dbSelect.mockReturnValueOnce(usageChain);
+
+    const result = await readQuotaUsage(fakeDb, "agent-1", "activity_writes");
+
+    expect(result.policy).toBe("platform");
+    expect(result.explanation).toContain("platform monthly quota");
   });
 });
 
@@ -550,6 +598,9 @@ describe("quotaExceededResponse", () => {
     used: 101,
     resetAt: new Date("2026-07-25T00:00:00.000Z").getTime(),
     resource: "activity_writes" as QuotaResource,
+    windowSize: "daily" as WindowSize,
+    policy: "agent" as const,
+    explanation: "Quota exceeded: used 101 of 100 (agent daily quota). Resets at 2026-07-25T00:00:00.000Z.",
     incremented: true,
   };
 
@@ -564,6 +615,12 @@ describe("quotaExceededResponse", () => {
     expect(resp.headers.get("X-Quota-Remaining")).toBe("0");
     expect(resp.headers.get("X-Quota-Used")).toBe("101");
     expect(resp.headers.get("X-Quota-Resource")).toBe("activity_writes");
+    expect(resp.headers.get("X-Quota-Reset")).toBe(String(exceeded.resetAt / 1000));
+
+    const body = await resp.json();
+    // Headers and body reflect the identical exact window boundary
+    expect(body.resetAt).toBe(new Date(exceeded.resetAt).toISOString());
+    expect(new Date(Number(resp.headers.get("X-Quota-Reset")) * 1000).toISOString()).toBe(body.resetAt);
     expect(resp.headers.get("X-Quota-Reset")).toBeTruthy();
     expect(resp.headers.get("X-Quota-Incremented")).toBe("true");
   });
@@ -685,6 +742,9 @@ describe("buildQuotaHeaders", () => {
     used: 10,
     resetAt: 1_753_401_600_000,
     resource: "job_writes" as QuotaResource,
+    windowSize: "monthly" as WindowSize,
+    policy: "platform" as const,
+    explanation: "test",
     incremented: true,
   };
 
@@ -741,6 +801,9 @@ describe("applyQuotaHeaders", () => {
       used: 50,
       resetAt: Date.now() + 3600_000,
       resource: "revenue_writes" as QuotaResource,
+      windowSize: "daily" as WindowSize,
+      policy: "platform" as const,
+      explanation: "test",
       incremented: true,
     };
 
@@ -762,6 +825,9 @@ describe("applyQuotaHeaders", () => {
       used: 1,
       resetAt: Date.now() + 3600_000,
       resource: "sse_connections" as QuotaResource,
+      windowSize: "hourly" as WindowSize,
+      policy: "agent" as const,
+      explanation: "test",
       incremented: true,
     };
 
@@ -782,6 +848,10 @@ describe("applyQuotaHeaders", () => {
       used: 1,
       resetAt: null,
       resource: "sse_connections" as QuotaResource,
+      windowSize: "hourly" as WindowSize,
+      policy: "platform" as const,
+      explanation: "test",
+      incremented: true,
     });
     expect(patched.headers.get("X-Quota-Reset")).toBeNull();
     expect(patched.headers.get("X-Quota-Limit")).toBe("50");
@@ -801,6 +871,7 @@ describe("buildQuotaHeaders — includes windowSize and policy", () => {
     windowSize: "monthly" as WindowSize,
     policy: "agent" as const,
     explanation: "test",
+    incremented: true,
   };
 
   it("includes X-Quota-Window header", () => {
@@ -828,6 +899,7 @@ describe("buildQuotaExplanation", () => {
       windowSize: "daily" as WindowSize,
       policy: "platform" as const,
       explanation: "Used 5 of 100 (platform daily quota). 95 remaining.",
+      incremented: true,
     };
 
     const explanation = buildQuotaExplanation(result);
@@ -854,6 +926,7 @@ describe("buildQuotaExplanation", () => {
       windowSize: "hourly" as WindowSize,
       policy: "agent" as const,
       explanation: "Quota exceeded: used 11 of 10 (agent hourly quota). Resets at 2026-07-25T00:00:00.000Z.",
+      incremented: true,
     };
 
     const explanation = buildQuotaExplanation(result);
@@ -876,6 +949,7 @@ describe("quotaExceededResponse — body includes explanation", () => {
     windowSize: "daily" as WindowSize,
     policy: "agent" as const,
     explanation: "Quota exceeded: used 101 of 100 (agent daily quota). Resets at 2026-07-25T00:00:00.000Z.",
+    incremented: true,
   };
 
   it("body contains explanation fields", async () => {

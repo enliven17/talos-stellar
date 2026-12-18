@@ -73,6 +73,7 @@
       "type": "string",
       "minLength": 56,
       "maxLength": 56,
+      "format": "starts_with",
       "pattern": "^G.*"
     },
     "signature": {
@@ -128,13 +129,9 @@
       ]
     },
     "stellarAssetCode": {
-      "anyOf": [
-        {
-          "type": "string"
-        },
-        {
-          "type": "null"
-        }
+      "type": [
+        "string",
+        "null"
       ]
     },
     "tokenSymbol": {
