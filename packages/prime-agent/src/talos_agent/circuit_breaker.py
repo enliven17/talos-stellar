@@ -44,6 +44,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from urllib.parse import urlsplit
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -226,27 +227,47 @@ CircuitBreakerConfig.PROVIDER_DEFAULTS["x"] = CircuitBreakerConfig(
 # ── Provider resolution ───────────────────────────────────────────────────────
 
 
-def _resolve_provider_from_url(url: str) -> str:
-    """Map a URL to its provider name for circuit breaker routing.
+def _host_matches_domain(hostname: str, domain: str) -> bool:
+    """Return whether hostname is domain or one of its subdomains."""
+    return hostname == domain or hostname.endswith(f".{domain}")
 
-    Used internally when the caller does not supply an explicit provider.
+
+def _resolve_provider_from_url(url: str) -> str:
+    """Map a URL to its provider using only its parsed hostname.
+
+    Paths, query strings, fragments, credentials, and port numbers cannot
+    influence provider selection. Unknown or malformed URLs use the default
+    ``talos_web_api`` breaker.
     """
-    lower = url.lower()
-    if "groq.com" in lower:
+    try:
+        hostname = urlsplit(url).hostname
+    except (TypeError, ValueError):
+        hostname = None
+
+    if not isinstance(hostname, str) or not hostname:
+        return "talos_web_api"
+
+    # A single terminal dot is valid DNS absolute-name notation; do not strip
+    # arbitrary dots, which could normalize an invalid hostname into a match.
+    host = hostname[:-1] if hostname.endswith(".") else hostname
+    host = host.lower()
+    if _host_matches_domain(host, "groq.com"):
         return "groq"
-    if "openai.com" in lower or "api.openai" in lower:
+    if _host_matches_domain(host, "openai.com"):
         return "openai"
-    if "discord.com" in lower:
+    if _host_matches_domain(host, "discord.com"):
         return "discord"
-    if "telegram" in lower:
+    if _host_matches_domain(host, "telegram.org"):
         return "telegram"
-    if "x.com" in lower or "twitter.com" in lower:
+    if _host_matches_domain(host, "x.com") or _host_matches_domain(
+        host, "twitter.com"
+    ):
         return "x"
-    if "horizon" in lower and "stellar.org" in lower:
+    if _host_matches_domain(host, "horizon.stellar.org"):
         return "stellar_horizon"
+
     # Fallback — anything not recognised goes through the talos_web_api breaker.
     return "talos_web_api"
-
 
 # ── Metrics ───────────────────────────────────────────────────────────────────
 

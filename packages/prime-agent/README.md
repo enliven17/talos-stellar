@@ -207,6 +207,8 @@ The agent is configured via environment variables and/or `~/.talos-agent/config.
 
 ## Related Documentation
 
+- [Circuit-breaker provider routing](./docs/circuit-breaker-provider-routing.md) — hostname-based provider matching and fallback behavior.
+
 Additional architectural, configuration, and operational guides:
 
 - **Package Documentation (`packages/prime-agent/docs/`)**:
