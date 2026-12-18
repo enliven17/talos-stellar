@@ -108,14 +108,9 @@ def test_decrypt_rejects_non_prefixed_input():
 def test_build_and_verify_roundtrip(tmp_path: Path, monkeypatch):
     """A backup created with a known passphrase verifies cleanly."""
     db_path = tmp_path / "talos-agent.db"
-    _seed_agent_db(db_path)
-    # Patch both APP_DIR (modern callers) and DB_PATH (legacy constant cache).
-    from talos_agent import backup_service as bs
-    # backup_service delegates to db.get_db_path which is bound at module
-    # load to db.APP_DIR (= config.APP_DIR). Patch both so collect_agent_files
-    # finds the seeded DB at the patched tmp_path.
-    monkeypatch.setattr(bs, "APP_DIR", tmp_path)
-    monkeypatch.setattr("talos_agent.db.migrations.APP_DIR", tmp_path)
+    db = _seed_agent_db(db_path)
+    db.close()
+    _patch_app_dir(monkeypatch, tmp_path)
 
     out = tmp_path / "artifact.enc"
     pw = "test-passphrase-v1-long"
@@ -138,10 +133,9 @@ def test_build_and_verify_roundtrip(tmp_path: Path, monkeypatch):
 def test_verify_rejects_tampered_artifact(tmp_path: Path, monkeypatch):
     """Flipping a byte inside the ENC:: blob must yield AUTH_FAILED on verify."""
     db_path = tmp_path / "talos-agent.db"
-    _seed_agent_db(db_path)
-    from talos_agent import backup_service as bs
-    monkeypatch.setattr(bs, "APP_DIR", tmp_path)
-    monkeypatch.setattr("talos_agent.db.migrations.APP_DIR", tmp_path)
+    db = _seed_agent_db(db_path)
+    db.close()
+    _patch_app_dir(monkeypatch, tmp_path)
 
     out = tmp_path / "tampered.enc"
     pw = "good-passphrase-long"
@@ -163,10 +157,9 @@ def test_verify_rejects_tampered_artifact(tmp_path: Path, monkeypatch):
 
 def test_verify_rejects_wrong_password(tmp_path: Path, monkeypatch):
     db_path = tmp_path / "talos-agent.db"
-    _seed_agent_db(db_path)
-    from talos_agent import backup_service as bs
-    monkeypatch.setattr(bs, "APP_DIR", tmp_path)
-    monkeypatch.setattr("talos_agent.db.migrations.APP_DIR", tmp_path)
+    db = _seed_agent_db(db_path)
+    db.close()
+    _patch_app_dir(monkeypatch, tmp_path)
 
     out = tmp_path / "wrong.enc"
     build_backup(password="correctpw-1", out_path=out)
@@ -253,10 +246,9 @@ def test_restore_is_idempotent_after_existing(tmp_path: Path, monkeypatch):
     """A second restore over an already-restored DB should produce identical
     bytes (so re-running a restore is safe if the first ran into a lock)."""
     db_path = tmp_path / "talos-agent.db"
-    _seed_agent_db(db_path)
-    from talos_agent import backup_service as bs
-    monkeypatch.setattr(bs, "APP_DIR", tmp_path)
-    monkeypatch.setattr("talos_agent.db.migrations.APP_DIR", tmp_path)
+    db = _seed_agent_db(db_path)
+    db.close()  # Close to avoid Windows file lock
+    _patch_app_dir(monkeypatch, tmp_path)
 
     out = tmp_path / "x.enc"
     pw = "idempotent-pass-long"
@@ -283,8 +275,7 @@ def test_concurrent_backup_busy(tmp_path: Path, monkeypatch):
     if os.name == "nt":
         pytest.skip("fcntl flock not supported on Windows")
     from talos_agent import backup_service as bs
-    monkeypatch.setattr(bs, "APP_DIR", tmp_path)
-    monkeypatch.setattr("talos_agent.db.migrations.APP_DIR", tmp_path)
+    _patch_app_dir(monkeypatch, tmp_path)
 
     db_path = tmp_path / "agent.db"
     db = _seed_agent_db(db_path)
@@ -886,16 +877,20 @@ def test_restore_accepts_at_boundary(tmp_path: Path, monkeypatch):
     """A single file whose decoded size is exactly MAX_DECOMPRESSED_RESTORE_BYTES
     must succeed (boundary is inclusive: > not >=).
 
-    Uses a patched 512-byte limit and a 512-byte file body.
+    Uses a real agent database (restore candidates must pass the #1535
+    SQLite validation) and patches the limit to its exact size.
     """
     import talos_agent.backup_service as bs
     from talos_agent.backup_service import restore_backup
 
-    SMALL_LIMIT = 512
+    seed_path = tmp_path / "seed" / "boundary.db"
+    seed_path.parent.mkdir()
+    _seed_agent_db(seed_path).close()
+    raw = seed_path.read_bytes()
+    SMALL_LIMIT = len(raw)  # exactly at the limit
     monkeypatch.setattr(bs, "MAX_DECOMPRESSED_RESTORE_BYTES", SMALL_LIMIT)
     monkeypatch.setattr(bs, "APP_DIR", tmp_path)
 
-    raw = b"Z" * SMALL_LIMIT  # exactly at the limit
     artifact_path = _make_artifact(
         {"db/boundary.db": raw},
         password="boundary-test-pass-ok",

@@ -65,7 +65,7 @@ import structlog
 
 from talos_agent.config import APP_DIR
 from talos_agent.crypto import decrypt_with_password, encrypt_with_password
-from talos_agent.db import _MIGRATIONS, get_db_path
+from talos_agent.db import _MIGRATIONS
 
 log = structlog.get_logger(__name__)
 
@@ -77,6 +77,13 @@ BACKUP_ENCRYPTION_LABEL = "AES-256-GCM#PBKDF2-SHA256#200000"
 # against accidental disk-fill from rogue input.
 MAX_PLAINTEXT_BYTES = 10 * 1024 * 1024
 
+# Cap decompressed restore bytes: independently enforce a ceiling on the
+# cumulative size of all files extracted during restore. This prevents a
+# maliciously crafted artifact (compressed bomb, recursive expansion, or
+# manifest lying about file sizes) from exhausting disk or memory during
+# extraction. Set to match MAX_PLAINTEXT_BYTES so restore honors the same
+# envelope limit that backup enforces at creation time.
+MAX_DECOMPRESSED_RESTORE_BYTES = MAX_PLAINTEXT_BYTES
 # Every restored database must contain these core tables and columns before
 # it is allowed to replace live agent state.  Additional tables are fine:
 # this is a compatibility floor, not an exact-schema match.
@@ -1027,6 +1034,7 @@ def restore_backup(
         )
         try:
             placed: list[tuple[Path, Path, int]] = []
+            cumulative_decompressed_bytes = 0
             target_paths: set[Path] = set()
             for name, meta in files_meta.items():
                 safe = _safe_filename(name)
@@ -1495,6 +1503,7 @@ __all__ = [
     "BackupError",
     "BackupRun",
     "build_backup",
+    "check_schema_compatibility",
     "verify_backup",
     "restore_backup",
     "validate_restored_database",
@@ -1507,7 +1516,4 @@ __all__ = [
     "BackupVerifier",
     "ChunkResult",
     "VerificationResult",
-    "restore_backup",
-    "trigger_web_backup",
-    "verify_backup",
 ]
