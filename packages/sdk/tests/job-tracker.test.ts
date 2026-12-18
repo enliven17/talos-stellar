@@ -131,6 +131,8 @@ describe("JobTracker backpressure", () => {
 
     tracker.resume();
     expect(tracker.isPaused).toBe(false);
+    // Stop the real-timer polling loop so it cannot schedule into later fake clocks.
+    tracker.abort();
   });
 });
 
