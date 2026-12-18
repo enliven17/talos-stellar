@@ -22,7 +22,7 @@ export type ReconcilerRecordDTO = {
   txHashTruncated: string;
   networkPassphrase?: string | null;
   sourceType: string;
-  sourceId: string;
+  sourceId: string | null;
   finalityStatus: string;
   pollCount: number;
   lastError: string | null;
@@ -66,11 +66,9 @@ function isAllowedStatus(value: string): value is AllowedStatus {
   return (ALLOWED_STATUSES as readonly string[]).includes(value);
 }
 
-export async function GET(req: NextRequest): Promise<NextResponse> {
-  const auth = await verifyAdminKey(req);
-  if (!auth.ok) {
-    return NextResponse.json({ error: auth.error }, { status: auth.status });
-  }
+export async function GET(req: NextRequest): Promise<Response> {
+  const auth = verifyAdminKey(req);
+  if (!auth.ok) return auth.response;
 
   const url = new URL(req.url);
   const statusParam = url.searchParams.get("status");

@@ -1,9 +1,9 @@
 import { and, count, desc, eq, gt, isNotNull, lt, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { tlsOutboxDeliveries, tlsOutboxEvents } from "@/db/schema";
-import type { OutboxConsumerDelivery, OutboxEvent, OutboxStatus, WriteEventInput } from "./types";
-import { decideRetry } from "./retry";
-import { outboxConfig } from "./config";
+import type { OutboxConsumerDelivery, OutboxEvent, OutboxStatus, PayloadValidationSummary, WriteEventInput } from "./types";
+import { boundRetryDelayMs, decideRetry } from "./retry";
+import { DEFAULT_OUTBOX_PAYLOAD_VERSION, outboxConfig } from "./config";
 import { logOutboxEvent, truncateError } from "./metrics";
 
 /** Same shape as `db`, scoped to one transaction — see db.transaction()'s callback param. */
@@ -113,10 +113,17 @@ export async function leaseBatch(
 }
 
 /** Marks an unexpired lease dispatched. No-ops (returns null) if the lease was lost or expired. */
-export async function ack(eventId: string, leaseId: string): Promise<OutboxEvent | null> {
+export async function ack(eventId: string, leaseId: string, schemaVersion?: number): Promise<OutboxEvent | null> {
   const [row] = await db
     .update(tlsOutboxEvents)
-    .set({ status: "dispatched", dispatchedAt: sql`now()`, leaseId: null, leaseOwner: null, leaseExpiresAt: null })
+    .set({
+      status: "dispatched",
+      dispatchedAt: sql`now()`,
+      leaseId: null,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      ...(schemaVersion !== undefined ? { schemaVersion } : {}),
+    })
     .where(
       and(
         eq(tlsOutboxEvents.id, eventId),
@@ -171,6 +178,71 @@ export async function fail(
     .returning();
   if (!row) return null;
   logOutboxEvent("outbox_event_retry_scheduled", { eventId, eventType: row.eventType, attempts: row.attempts, delayMs });
+  return toEvent(row);
+}
+
+/**
+ * Quarantines a leased event whose payload violates its declared schema.
+ * Terminal: the event is never leased again and is NOT eligible for the
+ * dead-letter requeue action (retrying an invalid payload cannot succeed).
+ * Persists the bounded validation summary and the schema version checked.
+ * Lease-guarded: no-ops (returns null) if the lease was lost.
+ */
+export async function quarantine(
+  eventId: string,
+  leaseId: string,
+  summary: PayloadValidationSummary,
+): Promise<OutboxEvent | null> {
+  const lastError = truncateError(
+    `payload failed schema v${summary.schemaVersion} validation (${summary.issueCount} issue${summary.issueCount === 1 ? "" : "s"})`,
+  );
+  const [row] = await db
+    .update(tlsOutboxEvents)
+    .set({
+      status: "quarantined",
+      schemaVersion: summary.schemaVersion,
+      validationSummary: summary as unknown as Record<string, unknown>,
+      lastError,
+      leaseId: null,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    })
+    .where(and(eq(tlsOutboxEvents.id, eventId), eq(tlsOutboxEvents.leaseId, leaseId), eq(tlsOutboxEvents.status, "leased")))
+    .returning();
+  if (!row) return null;
+  logOutboxEvent("outbox_event_quarantined", {
+    eventId,
+    eventType: row.eventType,
+    schemaVersion: summary.schemaVersion,
+    issueCount: summary.issueCount,
+  });
+  return toEvent(row);
+}
+
+/**
+ * Releases a prematurely-leased event back to pending for a bounded relative
+ * duration without consuming an attempt. Used when the dispatcher's monotonic
+ * retry guard detects that a backward system-clock jump made a backed-off
+ * event appear due early. No-ops (returns null) if the lease was lost.
+ */
+export async function deferRetry(eventId: string, leaseId: string, delayMs: number): Promise<OutboxEvent | null> {
+  const boundedDelayMs = boundRetryDelayMs(delayMs);
+  const runAt = sql`now() + (${boundedDelayMs}::text || ' milliseconds')::interval`;
+  const [row] = await db
+    .update(tlsOutboxEvents)
+    .set({
+      status: "pending",
+      runAt,
+      attempts: sql`GREATEST(${tlsOutboxEvents.attempts} - 1, 0)`,
+      leaseId: null,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      updatedAt: sql`now()`,
+    })
+    .where(and(eq(tlsOutboxEvents.id, eventId), eq(tlsOutboxEvents.leaseId, leaseId), eq(tlsOutboxEvents.status, "leased")))
+    .returning();
+  if (!row) return null;
+  logOutboxEvent("outbox_event_retry_scheduled", { eventId, eventType: row.eventType, attempts: row.attempts, delayMs: boundedDelayMs });
   return toEvent(row);
 }
 
@@ -369,7 +441,8 @@ export async function deadLetter(eventId: string, leaseId: string, error: unknow
 }
 
 /**
- * Admin action: requeue a dead_letter event (resets attempts, clears lastError, runAt = now).
+ * Admin action: requeue a dead_letter event (resets attempts, clears lastError, runAt = now,
+ * preserves original failure identity via originalEventId).
  * Also resets dead-lettered consumer deliveries to pending while preserving already-acked
  * consumers so they are not redispatched.
  */
@@ -449,7 +522,7 @@ export async function previewPruneDispatched(retentionDays: number = outboxConfi
   const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000);
 
   const result = await db
-    .select({ count: count(), oldest: sql`min(${tlsOutboxEvents.dispatchedAt})` })
+    .select({ count: count(), oldest: sql<string | Date | null>`min(${tlsOutboxEvents.dispatchedAt})` })
     .from(tlsOutboxEvents)
     .where(and(eq(tlsOutboxEvents.status, "dispatched"), lt(tlsOutboxEvents.dispatchedAt, cutoff)));
 

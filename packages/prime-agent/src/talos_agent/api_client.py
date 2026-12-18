@@ -808,7 +808,10 @@ class TalosAPIClient:
         return None
 
     async def distribute_dividends(
-        self, talos_id: str, *, requester_public_key: str,
+        self,
+        talos_id: str,
+        *,
+        requester_public_key: str,
         idempotency_key: str | None = _NO_KEY,
     ) -> dict | None:
         """Execute dividend distribution to patrons."""

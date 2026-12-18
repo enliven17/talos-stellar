@@ -77,7 +77,9 @@ class TaskExecutionRepo:
 
     def resolve_uncertain(self, execution_id: str, status: str) -> None:
         if status not in {"succeeded", "retryable"}:
-            raise ValueError("uncertain execution must resolve to a terminal retry state")
+            raise ValueError(
+                "uncertain execution must resolve to a terminal retry state"
+            )
         cursor = self._conn.execute(
             """
             UPDATE task_executions
