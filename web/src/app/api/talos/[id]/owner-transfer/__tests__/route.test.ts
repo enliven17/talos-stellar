@@ -304,7 +304,7 @@ describe("POST /api/talos/[id]/owner-transfer", () => {
   it("returns 200 with transfer details on success", async () => {
     const transferredAt = new Date("2025-06-01T12:00:00.000Z");
     mocks.transactionMock.mockImplementationOnce(async (fn: (tx: unknown) => unknown) => {
-      let callCount = 0;
+      const callCount = 0;
       const fakeTx = {
         select: vi.fn().mockReturnValue(
           makeSelectChain([{ id: "talos_1", creatorPublicKey: VALID_OWNER, retiredAt: null }]),
