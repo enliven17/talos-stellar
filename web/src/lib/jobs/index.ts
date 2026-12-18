@@ -8,7 +8,22 @@
  *
  * See web/JOBS.md for configuration, operational signals, and rollback.
  */
-export { CancellationConflictError, enqueue, extendLease, getJob, getJobAttempts, heartbeat, listJobs, recordAttempt, release, requestCancel, requeue } from "./store";
+export {
+  CancellationConflictError,
+  enqueue,
+  executeBulkRetry,
+  extendLease,
+  getJob,
+  getJobAttempts,
+  getJobRevision,
+  heartbeat,
+  listJobs,
+  previewBulkRetry,
+  recordAttempt,
+  release,
+  requestCancel,
+  requeue,
+} from "./store";
 export type { ExtendLeaseOptions } from "./store";
 export { registerHandler } from "./registry";
 export { runOnce } from "./runner";
@@ -16,9 +31,15 @@ export type { RunOnceOptions } from "./runner";
 export { jobsConfig, JOBS_ENABLED } from "./config";
 export { boundError, boundResult, truncateError, truncateResult } from "./metrics";
 export type {
-  BoundedResultDiagnostic,
-  BoundErrorOutcome,
-  BoundResultOutcome,
+  BulkRetryCandidate,
+  BulkRetryExcluded,
+  BulkRetryExecutionResult,
+  BulkRetryFilter,
+  BulkRetryPreview,
+  BulkRetryReason,
+  BulkRetrySelection,
+  BulkRetrySkipReason,
+  BulkRetrySkippedItem,
   EnqueueOptions,
   ExtendLeaseResult,
   HeartbeatResult,
