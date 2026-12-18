@@ -15,8 +15,10 @@ from talos_agent.scheduler.policy import (
     MissedRunPolicy,
     SchedulerConsistencyReport,
     build_consistency_report,
+    MIN_RECURRING_TASK_INTERVAL_SECONDS,
     check_should_run,
     plan_interval_runs,
+    validate_recurring_task_interval,
 )
 from talos_agent.scheduler.preview import SchedulePreviewEntry, preview_schedule
 
@@ -49,6 +51,8 @@ __all__ = [
     "plan_interval_runs",
     "SchedulePreviewEntry",
     "preview_schedule",
+    "MIN_RECURRING_TASK_INTERVAL_SECONDS",
+    "validate_recurring_task_interval",
     # helpers
     "_is_stellar_public_key",
     "run_dividend_distribution",
