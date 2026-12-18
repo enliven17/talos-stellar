@@ -16,6 +16,8 @@ import {
 } from "../src/lib/audit-chain";
 import {
   exportAuditCheckpointBundle,
+  exportAuditLogs,
+  serializeAuditLogExport,
   listAuditLogs,
   verifyAuditChainRange,
 } from "../src/lib/audit-log/store";

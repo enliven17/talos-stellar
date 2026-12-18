@@ -157,7 +157,7 @@ export interface AuditChainRow {
 export interface AuditChainPredecessor {
   sequenceNumber: number | null;
   entryHash: string | null;
-  createdAt?: Date;
+  createdAt?: Date | string;
 }
 
 export interface VerifyChainRangeOptions {
@@ -374,14 +374,14 @@ export function verifyChainRange(
 
       // Validate predecessor boundary on the first chained record in the range
       if (predecessor !== undefined && predecessor !== null) {
+        // Retention anchors carry ISO strings; an unparseable one is treated as a mismatch.
+        const predecessorMs = predecessor.createdAt === undefined ? null : new Date(predecessor.createdAt).getTime();
         if (
+          (predecessorMs !== null && Number.isNaN(predecessorMs)) ||
           predecessor.sequenceNumber === null ||
           !predecessor.entryHash ||
-          (predecessor.createdAt &&
-            predecessor.createdAt.getTime() > rowMs) ||
-          (fromMs !== null &&
-            predecessor.createdAt &&
-            predecessor.createdAt.getTime() >= fromMs)
+          (predecessorMs !== null && predecessorMs > rowMs) ||
+          (fromMs !== null && predecessorMs !== null && predecessorMs >= fromMs)
         ) {
           return {
             valid: false,
@@ -1643,3 +1643,77 @@ export function verifyAuditCheckpointBundle(
   };
 }
 
+// ─── Audit export filenames ───────────────────────────────────────────────────
+
+/** Supported operator export formats for the admin audit log. */
+export const AUDIT_EXPORT_FORMATS = ["json", "csv"] as const;
+
+export type AuditExportFormat = (typeof AUDIT_EXPORT_FORMATS)[number];
+
+/** Maximum length of an identifier segment embedded in an export filename. */
+export const MAX_AUDIT_FILENAME_SEGMENT_LENGTH = 64;
+
+/** Maximum total length of a generated export filename. */
+export const MAX_AUDIT_EXPORT_FILENAME_LENGTH = 128;
+
+const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+/**
+ * Normalize an identifier for use in an export filename. Only bounded ASCII
+ * `[A-Za-z0-9_-]` identifiers (not starting with `-`/`_`) are accepted and
+ * lowercased; anything else (Unicode, quotes, separators, CR/LF, path
+ * traversal, oversized input) returns null so untrusted actor text never
+ * reaches a `Content-Disposition` header.
+ */
+export function sanitizeAuditExportIdentifier(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const value = raw.trim();
+  if (!value || value.length > MAX_AUDIT_FILENAME_SEGMENT_LENGTH) return null;
+  if (!SAFE_IDENTIFIER_RE.test(value)) return null;
+  return value.toLowerCase();
+}
+
+function formatFilenameTimestamp(d: Date): string {
+  return d.toISOString().replace(/\.\d{3}Z$/, "Z").replace(/[-:]/g, "");
+}
+
+/**
+ * Build a bounded, header-safe export filename:
+ * `audit-logs-<id|all|filtered>[-YYYYMMDDTHHMMSSZ].<format>`.
+ *
+ * A missing identifier yields `all`; an unsafe one yields `filtered` (or
+ * throws in `strict` mode). An invalid timestamp is omitted (or throws in
+ * `strict` mode).
+ */
+export function buildAuditExportFilename(options: {
+  talosId?: string | null;
+  format?: AuditExportFormat;
+  exportedAt?: Date | string | null;
+  strict?: boolean;
+}): string {
+  const format = options.format ?? "json";
+  const rawId = options.talosId;
+
+  let segment = "all";
+  if (rawId !== undefined && rawId !== null && rawId !== "") {
+    const safe = sanitizeAuditExportIdentifier(rawId);
+    if (safe === null) {
+      if (options.strict) throw new Error("Invalid audit export identifier");
+      segment = "filtered";
+    } else {
+      segment = safe;
+    }
+  }
+
+  let timestamp = "";
+  if (options.exportedAt !== undefined && options.exportedAt !== null) {
+    const d = options.exportedAt instanceof Date ? options.exportedAt : new Date(options.exportedAt);
+    if (Number.isNaN(d.getTime())) {
+      if (options.strict) throw new Error("Invalid audit export timestamp");
+    } else {
+      timestamp = `-${formatFilenameTimestamp(d)}`;
+    }
+  }
+
+  return `audit-logs-${segment}${timestamp}.${format}`.slice(0, MAX_AUDIT_EXPORT_FILENAME_LENGTH);
+}
