@@ -330,6 +330,79 @@ class TestPurchaseServiceRejectsMalformedPrice:
         mock_api.submit_commerce.assert_not_called()
         mock_db.record_spending.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_malformed_nested_quote_amount_is_rejected_before_signing(self):
+        mock_signer = MagicMock()
+        mock_signer.initialize = AsyncMock()
+        mock_signer.sign_payment = AsyncMock(return_value={"status": "signed"})
+
+        mock_api = MagicMock()
+        mock_api.get_service = AsyncMock(return_value=MagicMock(
+            status_code=402,
+            json=lambda: {
+                "price": "1.00",
+                "quote": {"amount": "not-a-price", "expiresAt": None},
+                "payee": "GPAY...",
+            },
+        ))
+        mock_api.submit_commerce = AsyncMock()
+
+        mock_db = MagicMock()
+        mock_db.get_talos_config.return_value = {"gtmBudget": 200}
+        mock_db.get_spending_period.return_value = 0.0
+
+        mock_settings = MagicMock()
+        mock_settings.approval_threshold = "50"
+        mock_settings.talos_id = "talos-test"
+
+        with patch("talos_agent.tools.commerce._api", mock_api), \
+             patch("talos_agent.tools.commerce._db", mock_db), \
+             patch("talos_agent.tools.commerce._settings", mock_settings), \
+             patch("talos_agent.tools.commerce._get_signer", return_value=mock_signer):
+            result = await purchase_service("other-talos", "research", "{}")
+
+        assert result["code"] == "INVALID_QUOTE"
+        mock_signer.sign_payment.assert_not_called()
+        mock_api.submit_commerce.assert_not_called()
+        mock_db.record_spending.assert_not_called()
+
+
+class TestPurchaseServiceUnitBudget:
+    @pytest.mark.asyncio
+    async def test_quote_over_budget_is_rejected_before_signing(self):
+        mock_signer = MagicMock()
+        mock_signer.initialize = AsyncMock()
+        mock_signer.sign_payment = AsyncMock(return_value={"status": "signed"})
+
+        mock_api = MagicMock()
+        mock_api.get_service = AsyncMock(return_value=MagicMock(
+            status_code=402,
+            json=lambda: {"price": "1.50", "payee": "GPAY..."},
+        ))
+        mock_api.submit_commerce = AsyncMock()
+
+        mock_db = MagicMock()
+        mock_db.get_talos_config.return_value = {"gtmBudget": "1"}
+        mock_db.get_spending_period.return_value = 0.0
+
+        mock_settings = MagicMock()
+        mock_settings.approval_threshold = "50"
+        mock_settings.talos_id = "talos-test"
+
+        with patch("talos_agent.tools.commerce._api", mock_api), \
+             patch("talos_agent.tools.commerce._db", mock_db), \
+             patch("talos_agent.tools.commerce._settings", mock_settings), \
+             patch("talos_agent.tools.commerce._get_signer", return_value=mock_signer):
+            result = await purchase_service("other-talos", "research", "{}")
+
+        assert "would exceed GTM budget" in result["error"]
+        assert result["budget"] == 1.0
+        assert result["spent"] == 0.0
+        assert result["remaining"] == 1.0
+        mock_signer.sign_payment.assert_not_called()
+        mock_api.submit_commerce.assert_not_called()
+        mock_db.record_spending.assert_not_called()
+
 
 def _quote_response(status_code: int, body: dict) -> MagicMock:
     response = MagicMock()
@@ -587,6 +660,25 @@ class TestApplyPlaybook:
 
 
 class TestCommerceBudgetReservations:
+    @pytest.mark.asyncio
+    async def test_exact_budget_boundary_is_reserved(self):
+        from talos_agent.tools import commerce
+
+        mock_db = MagicMock()
+        mock_db.get_talos_config.return_value = {"gtmBudget": "1.50"}
+        mock_db.get_spending_period.return_value = 0.0
+
+        with patch("talos_agent.tools.commerce._db", mock_db):
+            commerce._budget_reserved_units = 0
+            commerce._budget_reservation_lock = asyncio.Lock()
+            reserved, budget_units, aggregate_units = (
+                await commerce._reserve_budget_units(1_500_000)
+            )
+
+        assert reserved is True
+        assert budget_units == 1_500_000
+        assert aggregate_units == 0
+
     @pytest.mark.asyncio
     async def test_concurrent_reservations_do_not_aggregate_overspend(self):
         from talos_agent.tools import commerce

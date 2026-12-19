@@ -162,19 +162,6 @@ async def purchase_service(
     except json.JSONDecodeError:
         payload_dict = {}
 
-    # Budget check — refuse if monthly spending would exceed GTM budget
-    talos_config = _deps().db.get_talos_config()
-    gtm_budget = float((talos_config or {}).get("gtmBudget", 200))
-    spent_month = _deps().db.get_spending_period(30)
-    # We'll check against actual price after 402, but pre-check with budget headroom
-    if spent_month >= gtm_budget:
-        return {
-            "error": "GTM budget exhausted for this month",
-            "budget": gtm_budget,
-            "spent": spent_month,
-            "suggestion": "Focus on free actions (posting, research, fulfilling jobs) or request budget increase approval",
-        }
-
     # Step 1: GET service → expect 402
     response = await _deps().api.get_service(
         talos_id, service_type=service_type or None
@@ -234,25 +221,13 @@ async def purchase_service(
             "requires_approval": True,
             "seller": payee,
         }
-    price_str = str(price)
-    # Prefer quote.amount when present (canonical A2A decimal) for display/budget.
-    if isinstance(quote_obj, dict) and quote_obj.get("amount") is not None:
-        try:
-            price_str = str(quote_obj["amount"])
-            price = float(price_str)
-        except (TypeError, ValueError):
-            return {
-                "error": "Commerce quote amount is malformed",
-                "code": "INVALID_QUOTE",
-            }
-
-    try:
-        amount_units = price_to_usdc_units(price_str)
-    except ValueError:
+    quote_units = _quote_price_units(payment_details)
+    if quote_units is None:
         return {
-            "error": f"Commerce quote price is malformed: {price}",
+            "error": "Commerce quote price is malformed",
             "code": "INVALID_QUOTE",
         }
+    amount_units, price = quote_units
 
     quote_network = quote_obj.get("network") if isinstance(quote_obj, dict) else None
     response_network = payment_details.get("network", quote_network)
@@ -779,16 +754,6 @@ async def preview_purchase(
     except json.JSONDecodeError:
         return {"error": "Invalid payload JSON", "code": "BAD_INPUT"}
 
-    talos_config = _deps().db.get_talos_config()
-    gtm_budget = float((talos_config or {}).get("gtmBudget", 200))
-    spent_month = _deps().db.get_spending_period(30)
-    if spent_month >= gtm_budget:
-        return {
-            "error": "GTM budget exhausted for this month",
-            "budget": gtm_budget,
-            "spent": spent_month,
-        }
-
     response = await _deps().api.get_service(
         talos_id, service_type=service_type or None
     )
@@ -816,16 +781,28 @@ async def preview_purchase(
     if expiry_error is not None:
         return {**expiry_error, "clock_policy": clock_policy}
 
-    price = payment_details.get("price", 0)
-    if isinstance(quote_obj, dict) and quote_obj.get("amount") is not None:
-        try:
-            price = float(quote_obj["amount"])
-        except (TypeError, ValueError):
-            return {
-                "error": "Commerce quote amount is malformed",
-                "code": "INVALID_QUOTE",
-                "clock_policy": clock_policy,
-            }
+    quote_units = _quote_price_units(payment_details)
+    if quote_units is None:
+        return {
+            "error": "Commerce quote amount is malformed",
+            "code": "INVALID_QUOTE",
+            "clock_policy": clock_policy,
+        }
+    _, price = quote_units
+
+    talos_config = _deps().db.get_talos_config()
+    try:
+        gtm_budget_units = price_to_usdc_units(
+            str((talos_config or {}).get("gtmBudget", 200))
+        )
+    except ValueError:
+        gtm_budget_units = price_to_usdc_units("200")
+    try:
+        spent_units = price_to_usdc_units(str(_deps().db.get_spending_period(30)))
+    except ValueError:
+        spent_units = 0
+    gtm_budget = gtm_budget_units / USDC_UNIT_SCALE
+    spent_month = spent_units / USDC_UNIT_SCALE
 
     return {
         "status": "preview",
@@ -1495,7 +1472,10 @@ async def _reserve_budget_units(amount_units: int) -> tuple[bool, int, int]:
             )
         except ValueError:
             gtm_budget_units = price_to_usdc_units("200")
-        spent_units = price_to_usdc_units(str(deps.db.get_spending_period(30)))
+        try:
+            spent_units = price_to_usdc_units(str(deps.db.get_spending_period(30)))
+        except ValueError:
+            spent_units = 0
         aggregate_units = spent_units + deps.budget_reserved_units
         if aggregate_units + amount_units > gtm_budget_units:
             return False, gtm_budget_units, aggregate_units
