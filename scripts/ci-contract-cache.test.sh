@@ -84,7 +84,7 @@ make_contracts_fixture() {
   printf '[[package]]\nname = "fixture"\nversion = "0.1.0"\n' >"$dir/Cargo.lock"
   printf 'pub fn build_input() {}\n' >"$dir/src/lib.rs"
   printf '[profile.release]\nopt-level = "z"\n' >>"$dir/Cargo.toml"
-  printf '[target.wasm32-unknown-unknown]\nrunner = "true"\n' >"$dir/.cargo/config.toml"
+  printf '[target.wasm32v1-none]\nrunner = "true"\n' >"$dir/.cargo/config.toml"
   printf '[features]\nwhatever = []\n' >"$dir/soroban-config.toml"
 }
 
@@ -350,7 +350,7 @@ scoped_paths() {
   local wf path
   for wf in contracts-ci.yml ci.yml release-publish.yml sbom-provenance.yml; do
     path="${REPO_ROOT}/.github/workflows/${wf}"
-    grep -A5 'uses: actions/cache/\(restore\|save\)@v4' "$path" | grep -q 'contracts/target/wasm32-unknown-unknown/release' || return 1
+    grep -A5 'uses: actions/cache/\(restore\|save\)@v4' "$path" | grep -q 'contracts/target/wasm32v1-none/release' || return 1
     # no cache step may reference .env or a bare wildcard over the repo
     ! grep -A5 'uses: actions/cache/\(restore\|save\)@v4' "$path" | grep -Eq 'path: (\*|\.env|\./)' || return 1
   done

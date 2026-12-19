@@ -46,6 +46,15 @@
  * removes rows older than that window.  Call `prune()` periodically — e.g.,
  * once per agent startup — to keep the database small.
  *
+ * For long-running agents that want automatic pruning on each startup, pass
+ * `pruneOnOpen: true` to {@link SqliteSeenStore.open}:
+ *
+ * ```ts
+ * const seen = await SqliteSeenStore.open("./state/seen-events.db", {
+ *   pruneOnOpen: true,
+ * });
+ * ```
+ *
  * ## Compatibility
  *
  * Node.js ≥22 (node:sqlite) or Node.js ≥18 with `better-sqlite3` installed.
@@ -167,6 +176,15 @@ export interface SqliteSeenStoreOptions {
   maxAgeDays?: number;
 
   /**
+   * When `true`, automatically prune expired rows immediately after opening
+   * the database.  This is useful for long-running agents that want to keep
+   * the database size bounded without manually calling `prune()` on each
+   * startup.
+   * @default false
+   */
+  pruneOnOpen?: boolean;
+
+  /**
    * Inject a pre-opened adapter (for unit tests) instead of opening a real
    * SQLite file.  When provided, `dbPath` is ignored.
    */
@@ -242,6 +260,7 @@ export class SqliteSeenStore implements SeenStore {
     opts: SqliteSeenStoreOptions = {},
   ): Promise<SqliteSeenStore> {
     const maxAgeDays = opts.maxAgeDays ?? 30;
+    const pruneOnOpen = opts.pruneOnOpen ?? false;
 
     const db: SqliteAdapter | null = opts.adapter
       ? opts.adapter
@@ -257,7 +276,13 @@ export class SqliteSeenStore implements SeenStore {
       throw new SqliteSeenStoreError("SCHEMA_INIT_FAILED", cause);
     }
 
-    return new SqliteSeenStore(db, maxAgeDays);
+    const store = new SqliteSeenStore(db, maxAgeDays);
+
+    if (pruneOnOpen) {
+      store.prune();
+    }
+
+    return store;
   }
 
   // ── SeenStore contract ──────────────────────────────────────────────────────

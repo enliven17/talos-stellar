@@ -122,6 +122,8 @@ async function handleGet(
     });
   }
 
+  // Response bodies must carry bytes; string chunks fail when a client reads the stream.
+  const encoder = new TextEncoder();
   const stream = new ReadableStream({
     async start(controller) {
       let isClosed = false;
@@ -139,7 +141,7 @@ async function handleGet(
         if (isClosed || eventsSent >= eventLimit) return false;
         try {
           controller.enqueue(
-            `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`,
+            encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
           );
           eventsSent++;
           if (eventsSent >= eventLimit) cleanup();

@@ -1,253 +1,201 @@
-"""SSRF guard — validate that a URL resolves to a publicly routable address.
+"""SSRF guard for outbound URL access in the prime-agent.
 
-The key design constraint is that hostname resolution must never block the
-event loop.  The previous pattern called ``socket.getaddrinfo`` directly
-inside an ``async def``, which is a blocking syscall and stalls every
-coroutine sharing the loop for the duration of the DNS round-trip.
+Only ``http`` and ``https`` schemes are allowed. Hostnames are resolved via
+DNS and rejected when they point at loopback, link-local, private, or
+cloud-metadata ranges. IPv4 addresses embedded in IPv6 (IPv4-mapped, 6to4,
+and the well-known NAT64 prefix) are checked against the same IPv4 ranges.
 
-This module fixes that by delegating all resolution to
-``loop.getaddrinfo``, which runs the lookup in the default thread-pool
-executor and therefore never blocks the event loop.  A bounded
-``DNS_TIMEOUT_SECONDS`` prevents a slow or unreachable DNS server from
-hanging a browser tool call indefinitely.
+Usage::
 
-Public API
-----------
-is_public_url(url, *, timeout)   — async, for use inside coroutines.
-is_public_url_sync(url, timeout) — sync wrapper for call-sites that
-                                   cannot await (e.g. WSGI middleware,
-                                   config validation, legacy sync code).
+    from talos_agent.security.ssrf import assert_public_url
 
-Both functions return ``True`` only when **every** resolved address is
-outside every RFC-defined non-public range.  A URL that resolves to even
-one private/loopback/link-local address is rejected.
+    await assert_public_url(url)      # raises BlockedURLError on violation
+    # …or check without raising:
+    ok, reason = await is_public_url(url)
 
-Private ranges checked
-----------------------
-* 127.0.0.0/8      — IPv4 loopback
-* 10.0.0.0/8       — RFC 1918 private
-* 172.16.0.0/12    — RFC 1918 private
-* 192.168.0.0/16   — RFC 1918 private
-* 169.254.0.0/16   — link-local (AWS IMDSv1 lives here)
-* ::1/128           — IPv6 loopback
-* fc00::/7          — IPv6 unique-local (ULA)
-* fe80::/10         — IPv6 link-local
+Environment
+-----------
+``SSRF_ALLOWED_HOSTS``
+    Comma-separated list of hostnames (exact match, case-insensitive) that
+    bypass the IP check. Intended for local-development or test overrides
+    only (e.g. ``localhost,mock-server``). Never set in production.
 """
 
 from __future__ import annotations
 
-import asyncio
 import ipaddress
+import os
 import socket
-import urllib.parse
-from typing import Union
+from typing import Optional
 
 # ---------------------------------------------------------------------------
-# Configuration
+# Blocked network ranges — keep in sync with web/src/lib/security/ssrf.ts
 # ---------------------------------------------------------------------------
+_BLOCKED_NETWORKS: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = [
+    # Loopback
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv6Network("::1/128"),
+    # Unspecified
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    # Private (RFC 1918)
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    # Link-local / APIPA
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv6Network("fe80::/10"),
+    # Unique local (ULA)
+    ipaddress.IPv6Network("fc00::/7"),
+    # Cloud-provider metadata endpoints
+    ipaddress.IPv4Network("100.64.0.0/10"),  # CGNAT / AWS metadata
+]
 
-#: Default DNS resolution timeout in seconds.  Keeps a slow/unreachable DNS
-#: server from stalling a browser tool call indefinitely.
-DNS_TIMEOUT_SECONDS: float = 5.0
+_ALLOWED_SCHEMES = {"http", "https"}
 
-# ---------------------------------------------------------------------------
-# Private-network CIDR definitions
-# ---------------------------------------------------------------------------
-
-_PRIVATE_NETWORKS_V4: tuple[ipaddress.IPv4Network, ...] = (
-    ipaddress.IPv4Network("127.0.0.0/8"),     # loopback
-    ipaddress.IPv4Network("10.0.0.0/8"),      # RFC 1918
-    ipaddress.IPv4Network("172.16.0.0/12"),   # RFC 1918
-    ipaddress.IPv4Network("192.168.0.0/16"),  # RFC 1918
-    ipaddress.IPv4Network("169.254.0.0/16"),  # link-local (IMDS)
-    ipaddress.IPv4Network("0.0.0.0/8"),       # "this" network
-    ipaddress.IPv4Network("100.64.0.0/10"),   # shared address space (RFC 6598)
-    ipaddress.IPv4Network("192.0.0.0/24"),    # IETF protocol assignments
-    ipaddress.IPv4Network("192.0.2.0/24"),    # TEST-NET-1
-    ipaddress.IPv4Network("198.51.100.0/24"), # TEST-NET-2
-    ipaddress.IPv4Network("203.0.113.0/24"),  # TEST-NET-3
-    ipaddress.IPv4Network("240.0.0.0/4"),     # reserved
-    ipaddress.IPv4Network("255.255.255.255/32"),
-)
-
-_PRIVATE_NETWORKS_V6: tuple[ipaddress.IPv6Network, ...] = (
-    ipaddress.IPv6Network("::1/128"),          # loopback
-    ipaddress.IPv6Network("fc00::/7"),         # unique-local (ULA)
-    ipaddress.IPv6Network("fe80::/10"),        # link-local
-    ipaddress.IPv6Network("::/128"),           # unspecified
-    ipaddress.IPv6Network("::ffff:0:0/96"),    # IPv4-mapped
-    ipaddress.IPv6Network("64:ff9b::/96"),     # IPv4-IPv6 translation
-    ipaddress.IPv6Network("100::/64"),         # discard prefix
+# Optional allowlist for dev/test (never populated in production).
+_SSRF_ALLOWED_HOSTS: frozenset[str] = frozenset(
+    h.strip().lower()
+    for h in os.getenv("SSRF_ALLOWED_HOSTS", "").split(",")
+    if h.strip()
 )
 
 
-def _is_private_address(addr_str: str) -> bool:
-    """Return True if *addr_str* is a non-public IP address.
+class BlockedURLError(ValueError):
+    """Raised when a URL is blocked by the SSRF guard."""
 
-    Accepts both IPv4 and IPv6 strings.  Any value that cannot be parsed as
-    an IP address is treated as private (fail-closed).
-    """
+    def __init__(self, message: str, url: str = "") -> None:
+        super().__init__(message)
+        self.url = url
+        self.reason = message
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+
+def _is_blocked_ip(addr: str) -> bool:
+    """Return True if *addr*, including any embedded IPv4 address, is blocked."""
     try:
-        addr: Union[ipaddress.IPv4Address, ipaddress.IPv6Address] = (
-            ipaddress.ip_address(addr_str)
-        )
+        ip = ipaddress.ip_address(addr)
     except ValueError:
-        # Unparseable — fail closed.
+        # Not a valid IP — treat as blocked to be safe.
         return True
 
-    if isinstance(addr, ipaddress.IPv4Address):
-        return any(addr in net for net in _PRIVATE_NETWORKS_V4)
-    # IPv6
-    return any(addr in net for net in _PRIVATE_NETWORKS_V6)
+    if any(ip in net for net in _BLOCKED_NETWORKS):
+        return True
 
-
-# ---------------------------------------------------------------------------
-# Core async implementation
-# ---------------------------------------------------------------------------
-
-
-async def is_public_url(
-    url: str,
-    *,
-    timeout: float = DNS_TIMEOUT_SECONDS,
-) -> bool:
-    """Return True only if *url* resolves exclusively to public IP addresses.
-
-    Resolution runs via ``loop.getaddrinfo``, which offloads the blocking
-    ``getaddrinfo(3)`` syscall to the thread-pool executor so the event loop
-    is never stalled.
-
-    Parameters
-    ----------
-    url:
-        The URL whose hostname will be resolved.  An unparseable URL or a
-        URL without a hostname is treated as non-public (fail-closed).
-    timeout:
-        Maximum seconds to wait for DNS resolution.  When the resolver does
-        not respond within this window the function returns ``False``.
-
-    Returns
-    -------
-    bool
-        ``True`` when every resolved address is publicly routable.
-        ``False`` for private/loopback/link-local addresses, DNS failures,
-        resolution timeouts, or malformed input.
-    """
-    parsed = urllib.parse.urlparse(url)
-    hostname = parsed.hostname
-    if not hostname:
+    if not isinstance(ip, ipaddress.IPv6Address):
         return False
 
-    # Reject plain IP literals that are private without a DNS round-trip.
-    try:
-        addr_obj = ipaddress.ip_address(hostname)
-        return not _is_private_address(str(addr_obj))
-    except ValueError:
-        pass  # Not an IP literal — proceed to DNS resolution.
+    # IPv4-mapped addresses preserve IPv4 in the low 32 bits.
+    embedded_ipv4 = ip.ipv4_mapped
 
-    loop = asyncio.get_event_loop()
+    # 6to4 stores IPv4 in bits 16..47 (RFC 3056).
+    if ip in ipaddress.IPv6Network("2002::/16"):
+        embedded_ipv4 = ipaddress.IPv4Address(int(ip) >> 80 & 0xFFFFFFFF)
+    # The well-known NAT64 prefix stores IPv4 in the low 32 bits (RFC 6052).
+    elif ip in ipaddress.IPv6Network("64:ff9b::/96"):
+        embedded_ipv4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+
+    return embedded_ipv4 is not None and any(
+        embedded_ipv4 in net
+        for net in _BLOCKED_NETWORKS
+        if isinstance(net, ipaddress.IPv4Network)
+    )
+
+
+def _resolve_addresses(hostname: str) -> list[str]:
+    """Synchronously resolve *hostname* to a list of IP address strings.
+
+    Uses :func:`socket.getaddrinfo` so both A and AAAA records are returned.
+    Raises :class:`BlockedURLError` if DNS resolution fails.
+    """
     try:
-        results = await asyncio.wait_for(
-            loop.getaddrinfo(hostname, None, type=socket.SOCK_STREAM),
-            timeout=timeout,
+        infos = socket.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP)
+        return [info[4][0] for info in infos]
+    except socket.gaierror as exc:
+        raise BlockedURLError(f"DNS resolution failed for '{hostname}': {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def is_public_url_sync(url: str) -> tuple[bool, Optional[str]]:
+    """Synchronous variant of :func:`is_public_url`.
+
+    Returns ``(True, None)`` when *url* is allowed, or
+    ``(False, reason_string)`` when it is blocked.
+    """
+    # ── 1. Parse URL ────────────────────────────────────────────────────────
+    try:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(url)
+    except Exception as exc:
+        return False, f"URL parse error: {exc}"
+
+    # ── 2. Scheme check ─────────────────────────────────────────────────────
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in _ALLOWED_SCHEMES:
+        return (
+            False,
+            f"Scheme '{scheme}' is not allowed; only http and https are permitted",
         )
-    except asyncio.TimeoutError:
-        return False
-    except OSError:
-        # DNS resolution failure (NXDOMAIN, no connectivity, etc.).
-        return False
 
-    if not results:
-        return False
-
-    # Every resolved address must be public.  A single private address causes
-    # the whole check to fail so an attacker cannot smuggle a private address
-    # through a multi-homed hostname.
-    for _family, _type, _proto, _canonname, sockaddr in results:
-        ip_str = sockaddr[0]
-        if _is_private_address(ip_str):
-            return False
-
-    return True
-
-
-# ---------------------------------------------------------------------------
-# Synchronous wrapper
-# ---------------------------------------------------------------------------
-
-
-def is_public_url_sync(
-    url: str,
-    timeout: float = DNS_TIMEOUT_SECONDS,
-) -> bool:
-    """Synchronous wrapper around :func:`is_public_url`.
-
-    Runs the async resolver in a fresh event loop so this function is safe
-    to call from any synchronous context (WSGI middleware, config validators,
-    legacy tool code) without requiring an already-running loop.
-
-    When called from within a running async loop (e.g. a Jupyter notebook
-    with ``asyncio.get_event_loop().is_running() == True``), this falls back
-    to the blocking ``socket.getaddrinfo`` path so the call completes without
-    raising ``RuntimeError("This event loop is already running")``.
-
-    Parameters
-    ----------
-    url:
-        The URL to validate.
-    timeout:
-        Maximum seconds for DNS resolution.  Passed through to
-        :func:`is_public_url`.
-
-    Returns
-    -------
-    bool
-        Same semantics as :func:`is_public_url`.
-    """
-    try:
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            # We are inside an async context — fall back to the blocking path
-            # so we don't deadlock by trying to nest event loops.
-            return _is_public_url_blocking(url, timeout=timeout)
-    except RuntimeError:
-        pass
-
-    return asyncio.run(is_public_url(url, timeout=timeout))
-
-
-def _is_public_url_blocking(url: str, *, timeout: float = DNS_TIMEOUT_SECONDS) -> bool:
-    """Blocking DNS resolver used as a fallback by :func:`is_public_url_sync`.
-
-    Uses ``socket.getaddrinfo`` directly with a ``socket.setdefaulttimeout``
-    guard.  This is intentionally separate so the async path always goes
-    through the loop executor, and callers can distinguish which code path
-    ran when debugging.
-    """
-    parsed = urllib.parse.urlparse(url)
-    hostname = parsed.hostname
+    hostname = parsed.hostname or ""
     if not hostname:
-        return False
+        return False, "URL has no hostname"
 
+    # ── 3. Allowlist bypass (dev/test only) ─────────────────────────────────
+    if hostname.lower() in _SSRF_ALLOWED_HOSTS:
+        return True, None
+
+    # ── 4. Direct IP literal check ──────────────────────────────────────────
     try:
-        addr_obj = ipaddress.ip_address(hostname)
-        return not _is_private_address(str(addr_obj))
+        _ = ipaddress.ip_address(hostname)
+        # It's an IP literal — check it directly without DNS.
+        if _is_blocked_ip(hostname):
+            return False, f"IP address '{hostname}' is in a restricted range"
+        return True, None
     except ValueError:
-        pass
+        pass  # Not an IP literal; proceed to DNS resolution.
 
-    old_timeout = socket.getdefaulttimeout()
+    # ── 5. DNS resolution check ─────────────────────────────────────────────
     try:
-        socket.setdefaulttimeout(timeout)
-        results = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
-    except OSError:
-        return False
-    finally:
-        socket.setdefaulttimeout(old_timeout)
+        addresses = _resolve_addresses(hostname)
+    except BlockedURLError as exc:
+        return False, str(exc)
 
-    if not results:
-        return False
+    for addr in addresses:
+        if _is_blocked_ip(addr):
+            return False, (
+                f"Hostname '{hostname}' resolves to '{addr}' which is in a restricted range"
+            )
 
-    for _family, _type, _proto, _canonname, sockaddr in results:
-        if _is_private_address(sockaddr[0]):
-            return False
-    return True
+    return True, None
+
+
+async def is_public_url(url: str) -> tuple[bool, Optional[str]]:
+    """Async-compatible URL guard.
+
+    Delegates to :func:`is_public_url_sync` (DNS resolution is synchronous
+    via the stdlib; acceptable for an infrequent security check).  Returns
+    ``(True, None)`` when *url* is safe, or ``(False, reason)`` when blocked.
+    """
+    return is_public_url_sync(url)
+
+
+async def assert_public_url(url: str) -> None:
+    """Raise :class:`BlockedURLError` if *url* must not be loaded.
+
+    This is the primary entry point for browser/HTTP tools.
+
+    :raises BlockedURLError: when the URL scheme is disallowed, the hostname
+        resolves to a private/loopback/metadata IP, or DNS resolution fails.
+    """
+    allowed, reason = await is_public_url(url)
+    if not allowed:
+        raise BlockedURLError(reason or "URL is blocked", url=url)

@@ -28,7 +28,10 @@ See [`talos_registry`](../talos_registry/src/lib.rs) (`schema_version`,
 - **Concurrency guard.** `begin_migration` takes a lock that `complete_migration`
   or `abort_migration` must release. A second `begin_migration` call while a
   step is uncommitted is rejected with `MigrationInProgress` rather than
-  silently racing.
+  silently racing. The pending `from`/`to` step is retained while locked;
+  `abort_migration` panics if no lock is held, otherwise releases the lock
+  without changing the schema version and emits `sch_abt` with
+  `(from_version, to_version)` as event data.
 - **History log.** Every applied step and rollback is appended to an
   append-only on-chain log (`migration_history_len` / `migration_record_at`)
   with a timestamp, and emits an event (`sch_mig` / `sch_rbk`). This gives
@@ -53,13 +56,20 @@ See [`talos_registry`](../talos_registry/src/lib.rs) (`schema_version`,
   `applicable == true`, `error_code == None`) rather than a `NotForward`
   rejection, so callers can treat "nothing to do" as success. It is always
   safe to call, including while another migration holds the lock.
+- **Explicit version gating.** `validate_migration_target(current, target, max_supported)`
+  validates that an explicit target version is at least `current` (rejecting
+  backwards jumps with `NotForward`) and at most `max_supported` (rejecting
+  unsupported forward targets with `TargetExceedsMax`). `dry_run_to(e, current, target, max_supported)`
+  simulates migrating to an explicit target version, predicting step counts and
+  rejections. Contracts use `is_step_within_target(step_to, target_version)`
+  to safely gate intermediate migration steps.
 
 ## Adding a migration step to a contract
 
 1. Pick the next schema version (`to = current_max + 1`).
 2. In the host contract, add a branch to its migration dispatcher:
    ```rust
-   if current == FROM_VERSION {
+   if current == FROM_VERSION && target_version >= TO_VERSION {
        storage_migration::begin_migration(&e, current, FROM_VERSION, TO_VERSION)
            .unwrap_or_else(|_| panic!("migration out of order or in progress"));
 
@@ -71,8 +81,8 @@ See [`talos_registry`](../talos_registry/src/lib.rs) (`schema_version`,
    }
    ```
 3. Gate the dispatcher entry point behind the contract's existing admin
-   authorization (see `talos_registry::run_migrations`, which requires the
-   protocol wallet to `require_auth()`).
+   authorization (see `talos_registry::run_migrations` and `talos_registry::run_migrations_to`,
+   which require the protocol wallet to `require_auth()`).
 4. Add a fixture test that: applies the step from a fresh/previous state,
    asserts the resulting data shape, asserts a second call is a no-op, and
    (if relevant) asserts the step is rejected when called out of order.
@@ -83,6 +93,9 @@ See [`talos_registry`](../talos_registry/src/lib.rs) (`schema_version`,
 - **Apply pending migrations:** call `run_migrations()` (admin-authorized).
   Safe to call repeatedly — it stops once the contract is at the latest
   known version.
+- **Apply migrations up to an explicit version:** call `run_migrations_to(target_version)`
+  (admin-authorized). Stops execution after reaching `target_version`, leaving
+  subsequent migrations unapplied.
 - **Inspect history:** `migration_history_len()` /
   `migration_record_at(index)` for a chronological audit trail, or watch for
   `sch_mig` / `sch_rbk` events.

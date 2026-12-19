@@ -18,6 +18,7 @@ registered yet.
 The allowlists are intentionally conservative:
 
 * ``agent.task`` — the eight scheduled task names known at compile time.
+* ``scheduler.missed_run.policy`` — skip, coalesce, catch_up, or other.
 * ``tool.name``  — the primary tool categories; unknown tools collapse to
   ``"other_tool"``.
 * ``llm.model``  — known Groq model identifiers; unknown models collapse to
@@ -31,6 +32,7 @@ The allowlists are intentionally conservative:
 To add a new known value: extend the relevant ``_ALLOWED_*`` frozenset and
 add a test in ``tests/test_telemetry_cardinality.py``.
 """
+
 from __future__ import annotations
 
 import os
@@ -130,6 +132,11 @@ def _build_instruments() -> None:
         "talos_agent_cycle_total",
         description="Count of scheduled agent task runs by outcome.",
     )
+    _instruments["schedule_lateness"] = meter.create_histogram(
+        "talos_agent_schedule_lateness_seconds",
+        unit="s",
+        description="Time between the earliest due interval slot and scheduler evaluation.",
+    )
     _instruments["tool_call_duration"] = meter.create_histogram(
         "talos_agent_tool_call_duration_seconds",
         unit="s",
@@ -225,21 +232,44 @@ _ALLOWED_MODELS: frozenset[str] = frozenset(
 #: Allowed outcome values.
 _ALLOWED_OUTCOMES: frozenset[str] = frozenset({"success", "error", "other"})
 
+#: Allowed values emitted as ``scheduler.missed_run.policy``.
+_ALLOWED_MISSED_RUN_POLICIES: frozenset[str] = frozenset(
+    {"skip", "coalesce", "catch_up", "other"}
+)
+
 #: HTTP status-code classes (string representation) allowed as
 #: ``http.response.status_code``.
 _ALLOWED_STATUS_CODES: frozenset[str] = frozenset(
     {
         # 1xx
-        "100", "101",
+        "100",
+        "101",
         # 2xx
-        "200", "201", "202", "204",
+        "200",
+        "201",
+        "202",
+        "204",
         # 3xx
-        "301", "302", "304",
+        "301",
+        "302",
+        "304",
         # 4xx
-        "400", "401", "402", "403", "404", "405", "408", "409", "410",
-        "422", "429",
+        "400",
+        "401",
+        "402",
+        "403",
+        "404",
+        "405",
+        "408",
+        "409",
+        "410",
+        "422",
+        "429",
         # 5xx
-        "500", "502", "503", "504",
+        "500",
+        "502",
+        "503",
+        "504",
         # sentinel (covers 0 / network errors / unknown)
         "other",
     }
@@ -268,6 +298,11 @@ def _normalize_model(value: str) -> str:
 def _normalize_outcome(value: str) -> str:
     """Return *value* if it is a known outcome, else ``"other"``."""
     return value if value in _ALLOWED_OUTCOMES else "other"
+
+
+def _normalize_missed_run_policy(value: str) -> str:
+    """Return *value* if it is a known missed-run policy, else ``"other"``."""
+    return value if value in _ALLOWED_MISSED_RUN_POLICIES else "other"
 
 
 def _normalize_status_code(value: str) -> str:
@@ -315,6 +350,17 @@ def record_cycle(task: str, outcome: str, duration_seconds: float) -> None:
     _record_counter("cycle_total", attrs)
 
 
+def record_schedule_lateness(task: str, policy: str, lateness_seconds: float) -> None:
+    _record_histogram(
+        "schedule_lateness",
+        lateness_seconds,
+        {
+            "agent.task": _normalize_task(task),
+            "scheduler.missed_run.policy": _normalize_missed_run_policy(policy),
+        },
+    )
+
+
 def record_tool_call(tool_name: str, outcome: str, duration_seconds: float) -> None:
     safe_tool = _normalize_tool(tool_name)
     safe_outcome = _normalize_outcome(outcome)
@@ -335,7 +381,9 @@ def record_llm_call(model: str, outcome: str, duration_seconds: float) -> None:
     )
 
 
-def record_http_call(status_code: int, retry_count: int, duration_seconds: float) -> None:
+def record_http_call(
+    status_code: int, retry_count: int, duration_seconds: float
+) -> None:
     _record_histogram(
         "http_client_duration",
         duration_seconds,

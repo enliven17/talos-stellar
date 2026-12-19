@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
 import { withTransactionRetry } from "@/db/db-retry";
 import { tlsTalos, tlsPatrons, tlsCommerceServices } from "@/db/schema";
-import { and, desc, eq, ilike, lt, or, sql, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, ilike, isNull, lt, or, sql, type SQLWrapper } from "drizzle-orm";
 import { randomBytes } from "crypto";
 import { createAgentKeypair, fundTestnetAccount, verifyStellarSignature } from "@/lib/stellar";
 import { createTalosSchema, parseBody } from "@/lib/schemas";
@@ -11,12 +11,14 @@ import { TimeoutError, withTimeout } from "@/lib/timeout";
 import { fetchReputations } from "@/lib/reputation-ledger";
 import { withDriftDetection } from "@/lib/drift";
 import { badRequest, forbidden, internalError } from "@/lib/api-response";
+import { withRequestId } from "@/lib/with-request-id";
 import { revalidateTag } from "next/cache";
 import { AGENTS_LIST_TAG, agentTag } from "@/lib/cache-tags";
 import {
   buildMarketplaceOrderBy,
   DIRECTORY_SORT_FIELDS,
   isDefaultMarketplaceSort,
+  parseDirectoryAddressFilter,
   parseDirectoryCategoryFilter,
   parseDirectoryStatusFilter,
   parseMarketplaceSort,
@@ -54,7 +56,7 @@ export function decodeTalosCursor(raw: string | null): TalosCursor | null {
 }
 
 // GET /api/talos — List TALOS entries with cursor-based pagination
-export async function GET(request: NextRequest) {
+async function _GET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
     const rawCursor = searchParams.get("cursor");
@@ -101,6 +103,10 @@ export async function GET(request: NextRequest) {
     const parsedCategory = parseDirectoryCategoryFilter(searchParams.get("category"));
     if (!parsedCategory.ok) return parsedCategory.response;
     const categoryFilter = parsedCategory.category;
+
+    const parsedAddress = parseDirectoryAddressFilter(searchParams.get("address"));
+    if (!parsedAddress.ok) return parsedAddress.response;
+    const addressFilter = parsedAddress.address;
 
     // -----------------------------------------------------------------------
     // Numeric filter validation
@@ -152,7 +158,7 @@ export async function GET(request: NextRequest) {
 
     // Loop until we fulfill the limit or exhaust the DB
     while (accumulated.length < limit && !exhausted) {
-      const conditions = [];
+      const conditions = [isNull(tlsTalos.deletedAt)];
 
       // Apply status filter (defaults to excluding "Deleted" if no filter provided)
       if (statusFilter !== null) {
@@ -162,6 +168,15 @@ export async function GET(request: NextRequest) {
       // Apply category filter
       if (categoryFilter !== null) {
         conditions.push(ilike(tlsTalos.category, categoryFilter));
+      }
+
+      if (addressFilter !== null) {
+        conditions.push(or(
+          eq(tlsTalos.walletPublicKey, addressFilter),
+          eq(tlsTalos.creatorPublicKey, addressFilter),
+          eq(tlsTalos.investorPublicKey, addressFilter),
+          eq(tlsTalos.treasuryPublicKey, addressFilter),
+        )!);
       }
 
       if (currentCursor) {
@@ -437,6 +452,10 @@ async function _POST(request: NextRequest) {
   }
 }
 
-// Re-export POST wrapped with drift detection.
-// The original async function above is kept intact so it can be tested directly.
-export const POST = withDriftDetection("POST /api/talos", _POST);
+// Re-export GET and POST wrapped with drift detection.
+// The original async functions above are kept intact so they can be tested directly.
+export const GET = withRequestId(withDriftDetection("GET /api/talos", _GET));
+export const POST = withRequestId(withDriftDetection("POST /api/talos", _POST));
+
+export { _GET, _POST };
+

@@ -282,19 +282,22 @@ pub enum EntryOutcome {
     Touched,
     /// Entry existed but fell outside the bounds window.
     Skipped,
-    /// No entry for this id — ignored, matching historical sweeps.
+    /// No entry for this id — tracked in [`BatchSweep::absent`], excluded from `total` and `ttl_batch`.
     Absent,
 }
 
 /// Accumulator for a bounded batch sweep.
 ///
 /// Feeds the `ttl_batch` event: `total` counts only ids that existed
-/// (`Touched` + `Skipped`), `Absent` ids are not counted.
+/// (`Touched` + `Skipped`), while `absent` tracks ids with no entry so
+/// callers can distinguish a sweep over sparse ids from a short sweep
+/// without changing the `ttl_batch` event payload.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BatchSweep {
     pub total: u32,
     pub touched: u32,
     pub skipped: u32,
+    pub absent: u32,
 }
 
 impl BatchSweep {
@@ -303,6 +306,7 @@ impl BatchSweep {
             total: 0,
             touched: 0,
             skipped: 0,
+            absent: 0,
         }
     }
 
@@ -317,8 +321,16 @@ impl BatchSweep {
                 self.total += 1;
                 self.skipped += 1;
             }
-            EntryOutcome::Absent => {}
+            EntryOutcome::Absent => {
+                self.absent += 1;
+            }
         }
+    }
+
+    /// Total number of ids visited during this sweep (`total + absent`),
+    /// saturating at `u32::MAX`.
+    pub const fn visited(&self) -> u32 {
+        self.total.saturating_add(self.absent)
     }
 
     /// Emit the `ttl_batch` event for this sweep.
@@ -658,25 +670,79 @@ mod tests {
     fn batch_sweep_records_outcomes() {
         let mut sweep = BatchSweep::empty();
         assert_eq!(sweep, BatchSweep::default());
-        assert_eq!((sweep.total, sweep.touched, sweep.skipped), (0, 0, 0));
+        assert_eq!(
+            (sweep.total, sweep.touched, sweep.skipped, sweep.absent),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(sweep.visited(), 0);
 
         sweep.record(EntryOutcome::Touched);
         sweep.record(EntryOutcome::Touched);
         sweep.record(EntryOutcome::Skipped);
         sweep.record(EntryOutcome::Absent);
 
-        // Absent ids are not counted in `total`, matching legacy sweeps.
-        assert_eq!((sweep.total, sweep.touched, sweep.skipped), (3, 2, 1));
+        // Absent ids are tracked in `absent` and excluded from `total`, matching legacy sweeps.
+        assert_eq!(
+            (sweep.total, sweep.touched, sweep.skipped, sweep.absent),
+            (3, 2, 1, 1)
+        );
+        assert_eq!(sweep.visited(), 4);
     }
 
     #[test]
-    fn batch_sweep_all_absent_stays_empty() {
-        let mut sweep = BatchSweep::empty();
+    fn batch_sweep_all_absent_distinguished_from_empty() {
+        let empty = BatchSweep::empty();
+        let mut sparse = BatchSweep::empty();
         for _ in 0..5 {
-            sweep.record(EntryOutcome::Absent);
+            sparse.record(EntryOutcome::Absent);
         }
-        assert_eq!((sweep.total, sweep.touched, sweep.skipped), (0, 0, 0));
+        assert_eq!((sparse.total, sparse.touched, sparse.skipped), (0, 0, 0));
+        assert_eq!(sparse.absent, 5);
+        assert_eq!(sparse.visited(), 5);
+        assert_ne!(sparse, empty);
     }
+
+    #[test]
+    fn batch_sweep_emit_keeps_ttl_batch_payload_unchanged() {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::xdr::ContractEventBody;
+        use soroban_sdk::{TryFromVal, Val};
+
+        let env = Env::default();
+        let contract_id = env.register(DummyContract, ());
+        let mut sweep = BatchSweep::empty();
+        sweep.record(EntryOutcome::Touched);
+        sweep.record(EntryOutcome::Skipped);
+        sweep.record(EntryOutcome::Absent);
+        sweep.record(EntryOutcome::Absent);
+
+        env.as_contract(&contract_id, || {
+            sweep.emit(&env);
+        });
+
+        let events = env.events().all();
+        let raw_events = events.events();
+        assert_eq!(raw_events.len(), 1);
+        let ContractEventBody::V0(body) = &raw_events[0].body;
+        let data = Val::try_from_val(&env, &body.data).unwrap();
+        let payload: (u32, u32, u32) = <(u32, u32, u32)>::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload, (2, 1, 1));
+        assert_eq!(sweep.absent, 2);
+    }
+
+    #[test]
+    fn batch_sweep_visited_saturates_on_overflow() {
+        let sweep = BatchSweep {
+            total: u32::MAX,
+            touched: u32::MAX,
+            skipped: 0,
+            absent: 1,
+        };
+        assert_eq!(sweep.visited(), u32::MAX);
+    }
+
+    #[soroban_sdk::contract]
+    struct DummyContract;
 }
 
 // ── TTL near-expiration tests ────────────────────────────────────────────────
@@ -992,12 +1058,14 @@ mod ttl_near_expiration_tests {
         for _ in 0..2 {
             sweep.record(EntryOutcome::Skipped);
         }
-        // 1 absent → not counted
+        // 1 absent → tracked in absent, not counted in total
         sweep.record(EntryOutcome::Absent);
 
         assert_eq!(sweep.total, 5, "total counts only existing entries");
         assert_eq!(sweep.touched, 3);
         assert_eq!(sweep.skipped, 2);
+        assert_eq!(sweep.absent, 1);
+        assert_eq!(sweep.visited(), 6);
     }
 
     #[test]
@@ -1028,5 +1096,123 @@ mod ttl_near_expiration_tests {
             assert!(!msg.contains("5_000"),
                 "BoundsError message must not embed caller values");
         }
+    }
+
+    // ── Budget regression gates (#610) ───────────────────────────────────────
+    //
+    // TTL-manager functions are pure (no contract entry-points), but they still
+    // consume host resources that are tracked by the Soroban test budget.
+    // Ceilings are loose regression checks; native Rust underestimates WASM cost.
+
+    const BUDGET_CPU_KEY_HEALTH_100: u64    = 500_000;
+    const BUDGET_MEM_KEY_HEALTH_100: u64    = 100_000;
+
+    const BUDGET_CPU_BATCH_SWEEP_200: u64   = 800_000;
+    const BUDGET_MEM_BATCH_SWEEP_200: u64   = 160_000;
+
+    const BUDGET_CPU_VALIDATE_BOUNDS: u64   = 100_000;
+    const BUDGET_MEM_VALIDATE_BOUNDS: u64   =  20_000;
+
+    #[test]
+    fn budget_key_health_100_observations_within_limits() {
+        let env = Env::default();
+
+        env.budget().reset_default();
+        let mut h = KeyHealth::empty();
+        for i in 0u32..100 {
+            h.observe(i * 50_000);
+        }
+        let _ = h.needs_immediate_attention();
+
+        let cpu = env.budget().cpu_instruction_cost();
+        let mem = env.budget().memory_bytes_cost();
+        assert!(
+            cpu < BUDGET_CPU_KEY_HEALTH_100,
+            "KeyHealth 100 obs CPU {} exceeded ceiling {}",
+            cpu, BUDGET_CPU_KEY_HEALTH_100,
+        );
+        assert!(
+            mem < BUDGET_MEM_KEY_HEALTH_100,
+            "KeyHealth 100 obs memory {} exceeded ceiling {}",
+            mem, BUDGET_MEM_KEY_HEALTH_100,
+        );
+    }
+
+    #[test]
+    fn budget_batch_sweep_200_records_within_limits() {
+        let env = Env::default();
+
+        env.budget().reset_default();
+        let mut sweep = BatchSweep::empty();
+        for i in 0u32..200 {
+            let outcome = if i % 3 == 0 {
+                EntryOutcome::Touched
+            } else if i % 3 == 1 {
+                EntryOutcome::Skipped
+            } else {
+                EntryOutcome::Absent
+            };
+            sweep.record(outcome);
+        }
+
+        let cpu = env.budget().cpu_instruction_cost();
+        let mem = env.budget().memory_bytes_cost();
+        assert!(
+            cpu < BUDGET_CPU_BATCH_SWEEP_200,
+            "BatchSweep 200 records CPU {} exceeded ceiling {}",
+            cpu, BUDGET_CPU_BATCH_SWEEP_200,
+        );
+        assert!(
+            mem < BUDGET_MEM_BATCH_SWEEP_200,
+            "BatchSweep 200 records memory {} exceeded ceiling {}",
+            mem, BUDGET_MEM_BATCH_SWEEP_200,
+        );
+    }
+
+    #[test]
+    fn budget_ttl_bounds_validate_within_limits() {
+        let env = Env::default();
+
+        env.budget().reset_default();
+        let _ = TtlBounds::renewal().validate();
+        let _ = TtlBounds::new(0, u32::MAX, MAX_BATCH_KEYS).validate();
+        let _ = TtlBounds::new(u32::MAX, 0, DEFAULT_MAX_BATCH_KEYS).validate(); // inverted — Err
+
+        let cpu = env.budget().cpu_instruction_cost();
+        let mem = env.budget().memory_bytes_cost();
+        assert!(
+            cpu < BUDGET_CPU_VALIDATE_BOUNDS,
+            "TtlBounds::validate CPU {} exceeded ceiling {}",
+            cpu, BUDGET_CPU_VALIDATE_BOUNDS,
+        );
+        assert!(
+            mem < BUDGET_MEM_VALIDATE_BOUNDS,
+            "TtlBounds::validate memory {} exceeded ceiling {}",
+            mem, BUDGET_MEM_VALIDATE_BOUNDS,
+        );
+    }
+
+    /// Boundary: `bounded_range` with `max_keys = MAX_BATCH_KEYS` (hard cap)
+    /// must compute the result in O(1) and stay within budget.
+    #[test]
+    fn budget_bounded_range_max_keys_within_limits() {
+        let env = Env::default();
+        let bounds = TtlBounds::new(0, u32::MAX, MAX_BATCH_KEYS);
+
+        env.budget().reset_default();
+        let _ = bounded_range(0, MAX_BATCH_KEYS, &bounds, u32::MAX);
+
+        let cpu = env.budget().cpu_instruction_cost();
+        let mem = env.budget().memory_bytes_cost();
+        assert!(
+            cpu < BUDGET_CPU_VALIDATE_BOUNDS,
+            "bounded_range CPU {} exceeded ceiling {}",
+            cpu, BUDGET_CPU_VALIDATE_BOUNDS,
+        );
+        assert!(
+            mem < BUDGET_MEM_VALIDATE_BOUNDS,
+            "bounded_range memory {} exceeded ceiling {}",
+            mem, BUDGET_MEM_VALIDATE_BOUNDS,
+        );
     }
 }
