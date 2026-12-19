@@ -26,6 +26,8 @@ vi.mock("@/db", () => ({
 
 vi.mock("@/lib/stellar-config", () => ({
   OPERATOR_PUBLIC_KEY: "GOPERATOR",
+  STELLAR_HORIZON_URL: "https://horizon-testnet.stellar.org",
+  STELLAR_NETWORK_PASSPHRASE: "Test SDF Network ; September 2015",
   USDC_ISSUER: "GISSUER",
 }));
 

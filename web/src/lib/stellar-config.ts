@@ -21,6 +21,12 @@ const NETWORK_PASSPHRASES: Readonly<Record<StellarNetworkName, string>> = {
   mainnet: Networks.PUBLIC,
 };
 
+/** Canonical Stellar Horizon endpoints for each network. */
+export const CANONICAL_HORIZON_URLS: Readonly<Record<StellarNetworkName, string>> = {
+  testnet: "https://horizon-testnet.stellar.org",
+  mainnet: "https://horizon.stellar.org",
+};
+
 /**
  * The subset of environment variables that decide which network and USDC
  * issuer the app talks to. Kept as an explicit shape (rather than reading
@@ -30,6 +36,8 @@ const NETWORK_PASSPHRASES: Readonly<Record<StellarNetworkName, string>> = {
 export type StellarAssetEnv = {
   NEXT_PUBLIC_STELLAR_NETWORK?: string;
   STELLAR_NETWORK?: string;
+  NEXT_PUBLIC_STELLAR_HORIZON_URL?: string;
+  STELLAR_HORIZON_URL?: string;
   NEXT_PUBLIC_STELLAR_USDC_ISSUER?: string;
   STELLAR_USDC_ISSUER?: string;
   NEXT_PUBLIC_STELLAR_ALLOW_CUSTOM_USDC_ISSUER?: string;
@@ -39,6 +47,9 @@ export type StellarAssetEnv = {
 export type StellarAssetConfigIssueCode =
   | "invalid_network"
   | "network_conflict"
+  | "invalid_horizon_url"
+  | "horizon_url_conflict"
+  | "horizon_network_mismatch"
   | "invalid_issuer"
   | "issuer_conflict"
   | "issuer_network_mismatch"
@@ -54,6 +65,7 @@ export type StellarAssetConfigIssue = {
 export type StellarAssetConfig = {
   network: StellarNetworkName;
   networkPassphrase: string;
+  horizonUrl: string;
   usdcIssuer: string;
   /** True when the issuer is not the canonical Circle issuer for the network. */
   customIssuer: boolean;
@@ -78,6 +90,18 @@ function preview(value: string): string {
 
 function isNetworkName(value: string): value is StellarNetworkName {
   return (STELLAR_NETWORKS as readonly string[]).includes(value);
+}
+
+function normalizeHorizonUrl(value: string): string | null {
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -189,6 +213,55 @@ export function validateStellarAssetConfig(env: StellarAssetEnv): StellarAssetCo
     });
   }
 
+  const publicHorizonUrl = readVar(env.NEXT_PUBLIC_STELLAR_HORIZON_URL);
+  const serverHorizonUrl = readVar(env.STELLAR_HORIZON_URL);
+  const normalizedPublicHorizonUrl =
+    publicHorizonUrl !== undefined ? normalizeHorizonUrl(publicHorizonUrl) : undefined;
+  const normalizedServerHorizonUrl =
+    serverHorizonUrl !== undefined ? normalizeHorizonUrl(serverHorizonUrl) : undefined;
+
+  for (const [name, raw, normalized] of [
+    ["NEXT_PUBLIC_STELLAR_HORIZON_URL", publicHorizonUrl, normalizedPublicHorizonUrl],
+    ["STELLAR_HORIZON_URL", serverHorizonUrl, normalizedServerHorizonUrl],
+  ] as const) {
+    if (raw !== undefined && normalized === null) {
+      issues.push({
+        code: "invalid_horizon_url",
+        variables: [name],
+        message: `${name} must be a valid http(s) URL.`,
+      });
+    }
+  }
+
+  if (
+    normalizedPublicHorizonUrl &&
+    normalizedServerHorizonUrl &&
+    normalizedPublicHorizonUrl.toLowerCase() !== normalizedServerHorizonUrl.toLowerCase()
+  ) {
+    issues.push({
+      code: "horizon_url_conflict",
+      variables: ["NEXT_PUBLIC_STELLAR_HORIZON_URL", "STELLAR_HORIZON_URL"],
+      message:
+        "NEXT_PUBLIC_STELLAR_HORIZON_URL and STELLAR_HORIZON_URL must match when both are set.",
+    });
+  }
+
+  const horizonVar =
+    publicHorizonUrl !== undefined ? "NEXT_PUBLIC_STELLAR_HORIZON_URL" : "STELLAR_HORIZON_URL";
+  const horizonUrl =
+    normalizedPublicHorizonUrl ?? normalizedServerHorizonUrl ?? CANONICAL_HORIZON_URLS[network];
+
+  if (horizonUrl.toLowerCase() === CANONICAL_HORIZON_URLS[otherNetwork].toLowerCase()) {
+    issues.push({
+      code: "horizon_network_mismatch",
+      variables: [
+        horizonVar,
+        publicNetwork !== undefined ? "NEXT_PUBLIC_STELLAR_NETWORK" : "STELLAR_NETWORK",
+      ],
+      message: `${horizonVar} points to the ${otherNetwork} Horizon endpoint but the configured network is ${network}.`,
+    });
+  }
+
   if (issues.length > 0) return { ok: false, issues };
 
   return {
@@ -196,6 +269,7 @@ export function validateStellarAssetConfig(env: StellarAssetEnv): StellarAssetCo
     config: {
       network,
       networkPassphrase: NETWORK_PASSPHRASES[network],
+      horizonUrl,
       usdcIssuer,
       customIssuer,
     },
@@ -226,6 +300,8 @@ export function resolveStellarAssetConfig(env: StellarAssetEnv): StellarAssetCon
 const stellarAssetConfig = resolveStellarAssetConfig({
   NEXT_PUBLIC_STELLAR_NETWORK: process.env.NEXT_PUBLIC_STELLAR_NETWORK,
   STELLAR_NETWORK: process.env.STELLAR_NETWORK,
+  NEXT_PUBLIC_STELLAR_HORIZON_URL: process.env.NEXT_PUBLIC_STELLAR_HORIZON_URL,
+  STELLAR_HORIZON_URL: process.env.STELLAR_HORIZON_URL,
   NEXT_PUBLIC_STELLAR_USDC_ISSUER: process.env.NEXT_PUBLIC_STELLAR_USDC_ISSUER,
   STELLAR_USDC_ISSUER: process.env.STELLAR_USDC_ISSUER,
   NEXT_PUBLIC_STELLAR_ALLOW_CUSTOM_USDC_ISSUER:
@@ -235,6 +311,7 @@ const stellarAssetConfig = resolveStellarAssetConfig({
 
 export const STELLAR_NETWORK: StellarNetworkName = stellarAssetConfig.network;
 export const STELLAR_NETWORK_PASSPHRASE: string = stellarAssetConfig.networkPassphrase;
+export const STELLAR_HORIZON_URL: string = stellarAssetConfig.horizonUrl;
 export const USDC_ISSUER: string = stellarAssetConfig.usdcIssuer;
 
 // ── Operator key ─────────────────────────────────────────────────────────────
