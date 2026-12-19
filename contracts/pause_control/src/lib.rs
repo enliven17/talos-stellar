@@ -21,18 +21,44 @@ pub enum PauseDataKey {
     PauseStatus(DomainId),
 }
 
+/// A recorded timed pause counts as inactive once the ledger timestamp
+/// reaches `expires_at` (inclusive). Indefinite pauses (`expires_at == 0`)
+/// never elapse.
+fn timed_pause_elapsed(env: &Env, status: &PauseStatus) -> bool {
+    status.paused && status.expires_at != 0 && env.ledger().timestamp() >= status.expires_at
+}
+
+/// Effective status for read paths: an elapsed timed pause is reported as
+/// unpaused without rewriting storage. The stored record is only normalized
+/// by write paths via `expire_if_elapsed`.
+fn effective_status(env: &Env, status: PauseStatus) -> PauseStatus {
+    if timed_pause_elapsed(env, &status) {
+        PauseStatus {
+            paused: false,
+            paused_by: status.paused_by,
+            paused_at: status.paused_at,
+            expires_at: 0,
+        }
+    } else {
+        status
+    }
+}
+
 pub fn is_paused(env: &Env, domain_id: DomainId) -> bool {
     let key = PauseDataKey::PauseStatus(domain_id);
     env.storage()
         .persistent()
         .get::<_, PauseStatus>(&key)
-        .map(|s| s.paused)
+        .map(|s| effective_status(env, s).paused)
         .unwrap_or(false)
 }
 
 pub fn get_pause_status(env: &Env, domain_id: DomainId) -> Option<PauseStatus> {
     let key = PauseDataKey::PauseStatus(domain_id);
-    env.storage().persistent().get::<_, PauseStatus>(&key)
+    env.storage()
+        .persistent()
+        .get::<_, PauseStatus>(&key)
+        .map(|s| effective_status(env, s))
 }
 
 pub fn require_not_paused(env: &Env, domain_id: DomainId) {
@@ -409,6 +435,115 @@ mod tests {
                     )
                 ]
             );
+        });
+    }
+
+    #[test]
+    fn test_is_paused_reports_elapsed_timed_pause_inactive() {
+        let (env, admin) = setup_env();
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            pause_domain(&env, 1, &admin, 100);
+        });
+        env.as_contract(&cid, || {
+            env.ledger().set_timestamp(1_000_150);
+            assert!(!is_paused(&env, 1));
+
+            // The read path must not rewrite storage or emit the expiry
+            // event: the stored record is still the paused one, so the
+            // write-path expiry remains observable.
+            let stored = env
+                .storage()
+                .persistent()
+                .get::<_, PauseStatus>(&PauseDataKey::PauseStatus(1))
+                .unwrap();
+            assert!(stored.paused);
+            assert_eq!(stored.expires_at, 1_000_100);
+            assert!(expire_if_elapsed(&env, 1));
+            assert!(!is_paused(&env, 1));
+        });
+    }
+
+    #[test]
+    fn test_is_paused_boundary_at_expires_at() {
+        let (env, admin) = setup_env();
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            pause_domain(&env, 1, &admin, 100);
+            env.ledger().set_timestamp(1_000_099);
+            assert!(is_paused(&env, 1));
+            env.ledger().set_timestamp(1_000_100);
+            assert!(!is_paused(&env, 1));
+        });
+    }
+
+    #[test]
+    fn test_get_pause_status_reports_elapsed_pause_inactive() {
+        let (env, admin) = setup_env();
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            pause_domain(&env, 1, &admin, 100);
+        });
+        env.as_contract(&cid, || {
+            env.ledger().set_timestamp(1_000_200);
+            let status = get_pause_status(&env, 1).unwrap();
+            assert!(!status.paused);
+            assert_eq!(status.paused_by, admin);
+            assert_eq!(status.paused_at, 1_000_000);
+            assert_eq!(status.expires_at, 0);
+
+            let stored = env
+                .storage()
+                .persistent()
+                .get::<_, PauseStatus>(&PauseDataKey::PauseStatus(1))
+                .unwrap();
+            assert!(stored.paused);
+            assert_eq!(stored.expires_at, 1_000_100);
+        });
+    }
+
+    #[test]
+    fn test_require_not_paused_allows_elapsed_timed_pause() {
+        let (env, admin) = setup_env();
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            pause_domain(&env, 1, &admin, 50);
+        });
+        env.as_contract(&cid, || {
+            env.ledger().set_timestamp(1_000_050);
+            require_not_paused(&env, 1);
+            assert!(!is_paused(&env, 1));
+        });
+    }
+
+    #[test]
+    fn test_unpause_elapsed_timed_pause_still_supported() {
+        let (env, admin) = setup_env();
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            pause_domain(&env, 1, &admin, 100);
+        });
+        env.as_contract(&cid, || {
+            env.ledger().set_timestamp(1_000_500);
+            assert!(!is_paused(&env, 1));
+            unpause_domain(&env, 1, &admin);
+            assert!(!is_paused(&env, 1));
+        });
+    }
+
+    #[test]
+    fn test_indefinite_pause_stays_paused_in_reads() {
+        let (env, admin) = setup_env();
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            pause_domain(&env, 1, &admin, 0);
+        });
+        env.as_contract(&cid, || {
+            env.ledger().set_timestamp(2_000_000);
+            assert!(is_paused(&env, 1));
+            let status = get_pause_status(&env, 1).unwrap();
+            assert!(status.paused);
+            assert_eq!(status.expires_at, 0);
         });
     }
 
