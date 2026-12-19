@@ -5,6 +5,7 @@ import { tlsTalos, tlsApiAuditLogs } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { randomBytes } from "crypto";
 import { regenerateKeySchema, parseBody } from "@/lib/schemas";
+import { parseOwnerProofMessage } from "@/lib/api-key-owner-message";
 
 // POST /api/talos/:id/regenerate-key — Regenerate API key (invalidates old key)
 // Requires Stellar ED25519 signature proof of wallet ownership.
@@ -20,10 +21,19 @@ async function _POST(
 
     const { stellarPublicKey, signature, message } = parsed.data;
 
-    // Verify the message contains the TALOS ID to prevent replay across TALOSes
-    if (!message.includes(id)) {
+    // Validate the timestamped owner-proof message: resource, talosId, and
+    // freshness window (5 minutes) are all verified before hitting the DB.
+    const proofResult = parseOwnerProofMessage(message, "regenerate-key", id);
+    if (!proofResult.ok) {
+      const detail: Record<string, string> = {
+        malformed: "Message must follow the format: talos-owner-proof:v1:regenerate-key:<talosId>:<unixTimestampSeconds>",
+        "wrong-resource": "Signature proof is not valid for the regenerate-key operation",
+        "wrong-talos": "Signature proof is bound to a different TALOS ID",
+        expired: "Signature proof has expired (max age: 5 minutes)",
+        "future-dated": "Signature proof timestamp is too far in the future",
+      };
       return Response.json(
-        { error: "Signature message must contain the TALOS ID" },
+        { error: detail[proofResult.reason] ?? "Invalid owner proof message" },
         { status: 400 }
       );
     }
