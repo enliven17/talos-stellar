@@ -1,298 +1,440 @@
-"""MCP server — JSON-RPC 2.0 stdio transport over an allowlisted tool subset.
+"""Minimal stdio MCP server exposing allowlisted agent tools.
 
-The server exposes a curated set of agent tools over JSON-RPC 2.0 (stdio).
-It supports both single requests and batch requests as specified in the
-JSON-RPC 2.0 specification (https://www.jsonrpc.org/specification#batch).
+Implements the Model Context Protocol (MCP) JSON-RPC 2.0 subset over
+stdio:
 
-Batch semantics
----------------
-* A batch is a JSON array of one or more request objects.
-* An empty array ``[]`` is an invalid request (error -32600).
-* Notifications (requests without an ``id``) are processed but produce no
-  response entry — only requests with an ``id`` contribute to the response
-  array.
-* A batch that contains only notifications returns no output (silent success).
-* Batch size is capped at ``MAX_BATCH_SIZE`` (default 20). Requests beyond
-  that limit receive a single error response with code -32600.
+  - ``initialize`` / ``initialized`` — protocol handshake
+  - ``tools/list`` — list allowlisted tools with their JSON schemas
+  - ``tools/call`` — invoke a tool through the existing ToolRegistry,
+    enforcing permission manifests and policy middleware on every call
+  - ``ping`` — liveness probe
 
-Sync vs async
--------------
-``handle_request`` is the synchronous entry point (used by stdio stdio loop
-and direct callers).  ``handle_request_async`` is the coroutine version that
-dispatches tool calls concurrently within a batch.  Both understand arrays and
-objects at the top level, so the batch fix applies to both paths.
+Design notes
+------------
+* **No new runtime dependencies.** The server speaks line-delimited
+  JSON-RPC 2.0 directly over ``sys.stdin`` / ``sys.stdout`` so the
+  agent's dependency tree stays unchanged.
+* **Allowlist is the only entry point.** Tools not on the allowlist are
+  invisible to MCP clients — they do not appear in ``tools/list`` and
+  ``tools/call`` returns a structured ``UNKNOWN_TOOL`` error.
+* **Secrets never reach the wire.`` Tool outputs are sanitised before
+  serialisation: values matching credential patterns are replaced with
+  ``[REDACTED]``.
+* **Policy enforcement is reused.`` Every call goes through
+  ``ToolRegistry.execute`` which already runs the permission enforcer
+  and policy middleware — the MCP layer does not duplicate that logic.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
-import logging
+import re
 import sys
-from typing import Any
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, TextIO
 
-logger = logging.getLogger(__name__)
+from talos_agent.tools.registry import ToolRegistry
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
-JSONRPC_VERSION = "2.0"
+PROTOCOL_VERSION = "2024-11-05"
+SERVER_NAME = "talos-agent-mcp"
+SERVER_VERSION = "0.1.0"
 
-# JSON-RPC 2.0 error codes
-ERR_PARSE_ERROR = -32700
-ERR_INVALID_REQUEST = -32600
-ERR_METHOD_NOT_FOUND = -32601
-ERR_INVALID_PARAMS = -32602
-ERR_INTERNAL_ERROR = -32603
-
-#: Maximum number of requests in a single batch.  Protects against
-#: resource exhaustion from oversized batches sent over stdio.
-MAX_BATCH_SIZE = 20
-
-# ── Allowlisted tools ────────────────────────────────────────────────────────
-
-#: The subset of registered tools exposed through the MCP server.  Callers
-#: that ask for a tool not in this set receive a method-not-found error.
-_ALLOWLISTED_TOOLS: frozenset[str] = frozenset(
+#: Default allowlist — read-only / side-effect-free tools safe for
+#: external MCP clients.  These match the ``_BYPASS_ACTIONS`` set in the
+#: policy middleware plus discovery / planning tools that do not move
+#: funds or publish content.
+DEFAULT_ALLOWLIST: frozenset[str] = frozenset(
     {
-        "search_web",
-        "read_url",
-        "post_x",
-        "send_discord_message",
-        "send_telegram_message",
-        "get_stellar_balance",
-        "send_usdc",
-        "get_pending_approvals",
-        "request_approval",
-        "get_playbook",
-        "list_tools",
+        # Discovery
+        "discover_services",
+        "get_pending_jobs",
+        "get_publishing_channels",
+        "evaluate_marketplace_bid",
+        # Balances / state (read-only)
+        "get_xlm_balance",
+        "get_pulse_balance",
+        "get_active_loans",
+        "check_approval",
+        # Content / scheduling (read-only)
+        "get_content_history",
+        "get_schedule_status",
+        "get_active_playbook",
+        "check_x_mentions",
+        "check_post_performance",
+        "poll_service_result",
+        "reconcile_purchases",
+        # Planning (read-only, no side effects)
+        "plan_purchase",
+        "normalize_providers",
     }
 )
 
+# Patterns that indicate a secret value that must never appear in MCP
+# tool outputs.
+_SECRET_PATTERNS = re.compile(
+    r"(?i)"
+    r"(sk-[a-zA-Z0-9]{20,})"  # OpenAI-style keys
+    r"|(S[A-Z2-7]{55,})"  # Stellar secret keys
+    r"|(gh[pousr]_[A-Za-z0-9]{36,})"  # GitHub tokens
+    r"|(Bearer\s+[A-Za-z0-9\-._~+/=]+)"  # Bearer tokens
+)
+_REDACTED = "[REDACTED]"
 
-# ── Response helpers ─────────────────────────────────────────────────────────
+
+def _redact_secrets(value: Any) -> Any:
+    """Recursively replace secret-like strings in tool outputs."""
+    if isinstance(value, str):
+        return _SECRET_PATTERNS.sub(_REDACTED, value)
+    if isinstance(value, dict):
+        return {k: _redact_secrets(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_secrets(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_secrets(v) for v in value)
+    return value
 
 
-def _error_response(
-    request_id: Any,
-    code: int,
-    message: str,
-    data: Any = None,
-) -> dict[str, Any]:
-    """Build a JSON-RPC 2.0 error response object."""
-    error: dict[str, Any] = {"code": code, "message": message}
+# ── JSON-RPC errors ──────────────────────────────────────────────────────────
+
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
+METHOD_NOT_FOUND = -32601
+INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
+
+# MCP-specific errors (use the -32000 to -32099 band)
+UNKNOWN_TOOL = -32001
+TOOL_DENIED = -32002
+
+
+def _error(code: int, message: str, data: Any | None = None) -> dict[str, Any]:
+    err: dict[str, Any] = {"code": code, "message": message}
     if data is not None:
-        error["data"] = data
-    return {"jsonrpc": JSONRPC_VERSION, "id": request_id, "error": error}
+        err["data"] = data
+    return err
 
 
-def _success_response(request_id: Any, result: Any) -> dict[str, Any]:
-    """Build a JSON-RPC 2.0 success response object."""
-    return {"jsonrpc": JSONRPC_VERSION, "id": request_id, "result": result}
+def _response(
+    req_id: Any, result: Any | None = None, error: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    resp: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id}
+    if error is not None:
+        resp["error"] = error
+    else:
+        resp["result"] = result
+    return resp
 
 
-# ── Single-request dispatch ──────────────────────────────────────────────────
+# ── MCP server ───────────────────────────────────────────────────────────────
 
 
-def _dispatch_single_sync(
-    req: Any,
-    tool_registry: Any,
-) -> dict[str, Any] | None:
-    """Validate and dispatch one request object synchronously.
+@dataclass
+class MCPServer:
+    """Stateful stdio MCP server wrapping a :class:`ToolRegistry`.
 
-    Returns ``None`` for valid notifications (no ``id``), so the caller can
-    omit them from batch responses.  Returns an error response dict for
-    invalid requests (even when they have no ``id``), because the spec
-    requires that parse/invalid-request errors are always returned.
+    Parameters
+    ----------
+    registry
+        The agent's :class:`ToolRegistry`. Tool calls go through
+        ``registry.execute`` so permission and policy checks are
+        enforced identically to the internal agent loop.
+    allowlist
+        Set of tool names exposed to MCP clients. Defaults to
+        :data:`DEFAULT_ALLOWLIST`.
     """
-    if not isinstance(req, dict):
-        return _error_response(None, ERR_INVALID_REQUEST, "Request must be an object")
 
-    request_id = req.get("id")  # None for notifications
-    is_notification = "id" not in req
+    registry: ToolRegistry
+    allowlist: frozenset[str] = field(default_factory=lambda: DEFAULT_ALLOWLIST)
+    _initialized: bool = field(default=False, init=False)
 
-    if req.get("jsonrpc") != JSONRPC_VERSION:
-        return _error_response(request_id, ERR_INVALID_REQUEST, "Invalid JSON-RPC version")
+    # ── Public API ─────────────────────────────────────────────────────────
 
-    method = req.get("method")
-    if not isinstance(method, str) or not method:
-        return _error_response(request_id, ERR_INVALID_REQUEST, "Method must be a non-empty string")
+    def handle_request(
+        self, request: dict[str, Any]
+    ) -> dict[str, Any] | list[dict[str, Any]] | None:
+        """Dispatch a single JSON-RPC request (or batch) and return a response.
 
-    params = req.get("params", {})
-    if not isinstance(params, dict):
-        return _error_response(request_id, ERR_INVALID_PARAMS, "params must be an object")
+        Returns ``None`` for notifications (requests without ``id``).
+        """
+        if not isinstance(request, dict):
+            return _response(
+                None, error=_error(PARSE_ERROR, "Request must be a JSON object")
+            )
 
-    # Allowlist check
-    if method not in _ALLOWLISTED_TOOLS:
+        req_id = request.get("id")
+        method = request.get("method")
+        params = request.get("params") or {}
+        is_notification = req_id is None and "id" not in request
+
+        # Batch request
+        if isinstance(request, list):
+            return [
+                r for r in (self.handle_request(r) for r in request) if r is not None
+            ]  # type: ignore[arg-type]
+
+        if not method or not isinstance(method, str):
+            return _response(
+                req_id, error=_error(INVALID_REQUEST, "Missing or invalid 'method'")
+            )
+
+        try:
+            result = self._dispatch(method, params, is_notification=is_notification)
+        except _MCPError as exc:
+            return _response(req_id, error=_error(exc.code, exc.message, exc.data))
+        except Exception as exc:  # noqa: BLE001 - JSON-RPC boundary: catch-all
+            return _response(
+                req_id, error=_error(INTERNAL_ERROR, f"Internal error: {exc}")
+            )
+
         if is_notification:
             return None
-        return _error_response(request_id, ERR_METHOD_NOT_FOUND, f"Method not found: {method}")
+        return _response(req_id, result=result)
 
-    # Execute
-    try:
-        result = asyncio.get_event_loop().run_until_complete(
-            tool_registry.execute(method, params)
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("Tool execution failed for method=%s", method)
+    async def handle_request_async(
+        self, request: dict[str, Any]
+    ) -> dict[str, Any] | list[dict[str, Any]] | None:
+        """Async dispatch for tool calls that may be coroutines."""
+        if not isinstance(request, dict):
+            return _response(
+                None, error=_error(PARSE_ERROR, "Request must be a JSON object")
+            )
+
+        req_id = request.get("id")
+        method = request.get("method")
+        params = request.get("params") or {}
+        is_notification = req_id is None and "id" not in request
+
+        if not method or not isinstance(method, str):
+            return _response(
+                req_id, error=_error(INVALID_REQUEST, "Missing or invalid 'method'")
+            )
+
+        try:
+            result = await self._dispatch_async(
+                method, params, is_notification=is_notification
+            )
+        except _MCPError as exc:
+            return _response(req_id, error=_error(exc.code, exc.message, exc.data))
+        except Exception as exc:  # noqa: BLE001 - JSON-RPC boundary: catch-all
+            return _response(
+                req_id, error=_error(INTERNAL_ERROR, f"Internal error: {exc}")
+            )
+
         if is_notification:
             return None
-        return _error_response(request_id, ERR_INTERNAL_ERROR, str(exc))
+        return _response(req_id, result=result)
 
-    if is_notification:
-        return None
-    return _success_response(request_id, result)
+    # ── Sync dispatch (initialize, list, ping) ─────────────────────────────
 
-
-async def _dispatch_single_async(
-    req: Any,
-    tool_registry: Any,
-) -> dict[str, Any] | None:
-    """Async counterpart to ``_dispatch_single_sync``."""
-    if not isinstance(req, dict):
-        return _error_response(None, ERR_INVALID_REQUEST, "Request must be an object")
-
-    request_id = req.get("id")
-    is_notification = "id" not in req
-
-    if req.get("jsonrpc") != JSONRPC_VERSION:
-        return _error_response(request_id, ERR_INVALID_REQUEST, "Invalid JSON-RPC version")
-
-    method = req.get("method")
-    if not isinstance(method, str) or not method:
-        return _error_response(request_id, ERR_INVALID_REQUEST, "Method must be a non-empty string")
-
-    params = req.get("params", {})
-    if not isinstance(params, dict):
-        return _error_response(request_id, ERR_INVALID_PARAMS, "params must be an object")
-
-    if method not in _ALLOWLISTED_TOOLS:
-        if is_notification:
+    def _dispatch(
+        self, method: str, params: dict[str, Any], *, is_notification: bool
+    ) -> Any:
+        if method == "initialize":
+            return self._handle_initialize(params)
+        if method == "notifications/initialized":
+            self._initialized = True
             return None
-        return _error_response(request_id, ERR_METHOD_NOT_FOUND, f"Method not found: {method}")
+        if method == "ping":
+            return {}
+        if method == "tools/list":
+            return self._handle_tools_list()
+        if method == "tools/call":
+            # Delegate to async path
+            raise _MCPError(INVALID_REQUEST, "Use handle_request_async for tools/call")
+        raise _MCPError(METHOD_NOT_FOUND, f"Unknown method: {method}")
 
-    try:
-        result = await tool_registry.execute(method, params)
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("Tool execution failed for method=%s", method)
-        if is_notification:
+    async def _dispatch_async(
+        self, method: str, params: dict[str, Any], *, is_notification: bool
+    ) -> Any:
+        if method == "initialize":
+            return self._handle_initialize(params)
+        if method == "notifications/initialized":
+            self._initialized = True
             return None
-        return _error_response(request_id, ERR_INTERNAL_ERROR, str(exc))
+        if method == "ping":
+            return {}
+        if method == "tools/list":
+            return self._handle_tools_list()
+        if method == "tools/call":
+            return await self._handle_tools_call(params)
+        raise _MCPError(METHOD_NOT_FOUND, f"Unknown method: {method}")
 
-    if is_notification:
-        return None
-    return _success_response(request_id, result)
+    # ── Method handlers ───────────────────────────────────────────────────
+
+    def _handle_initialize(self, params: dict[str, Any]) -> dict[str, Any]:
+        client_protocol = params.get("protocolVersion")
+        return {
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {
+                "tools": {"listChanged": False},
+            },
+            "serverInfo": {
+                "name": SERVER_NAME,
+                "version": SERVER_VERSION,
+            },
+            # Echo back the client's protocol version if it's compatible.
+            "clientProtocolVersion": client_protocol,
+        }
+
+    def _handle_tools_list(self) -> dict[str, Any]:
+        tools = []
+        for tool in self.registry.all_tools():
+            if tool.name not in self.allowlist:
+                continue
+            schema = tool.to_openai_schema()
+            # MCP uses "inputSchema" instead of "parameters"
+            tools.append(
+                {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "inputSchema": schema["function"]["parameters"],
+                }
+            )
+        return {"tools": tools}
+
+    async def _handle_tools_call(self, params: dict[str, Any]) -> dict[str, Any]:
+        name = params.get("name")
+        arguments = params.get("arguments") or {}
+
+        if not name or not isinstance(name, str):
+            raise _MCPError(
+                INVALID_PARAMS, "Missing or invalid 'name' in tools/call params"
+            )
+
+        # Allowlist check — this is the first gate.
+        if name not in self.allowlist:
+            raise _MCPError(
+                UNKNOWN_TOOL,
+                f"Tool '{name}' is not in the MCP allowlist",
+                data={"allowed_tools": sorted(self.allowlist)},
+            )
+
+        tool = self.registry.get(name)
+        if tool is None:
+            raise _MCPError(
+                UNKNOWN_TOOL,
+                f"Tool '{name}' is registered in the allowlist but not in the registry",
+            )
+
+        # Execute through the registry — this runs the permission enforcer
+        # and policy middleware, exactly as the internal agent loop does.
+        result = await self.registry.execute(name, arguments)
+
+        # Sanitise secrets before they reach the wire.
+        result = _redact_secrets(result)
+
+        # Structure the result per MCP conventions.
+        if isinstance(result, dict) and "error" in result:
+            # Permission or policy denial — return as a structured error.
+            raise _MCPError(
+                TOOL_DENIED,
+                str(result.get("error", "Tool call denied")),
+                data={
+                    "code": result.get("code"),
+                    "tool": result.get("tool", name),
+                    "policy_decision": result.get("policy_decision"),
+                    "evidence": result.get("evidence"),
+                },
+            )
+
+        # Successful result — wrap in MCP content format.
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(result, default=str),
+                }
+            ],
+            "isError": False,
+        }
 
 
-# ── Public API ───────────────────────────────────────────────────────────────
+# ── Internal error type ─────────────────────────────────────────────────────
 
 
-def handle_request(raw: Any, tool_registry: Any) -> Any:
-    """Dispatch a decoded JSON-RPC payload (sync).
+class _MCPError(Exception):
+    """JSON-RPC error with a code, message, and optional data."""
 
-    ``raw`` must already be a parsed Python object (dict or list), not a JSON
-    string.  The caller is responsible for JSON decoding and for writing the
-    returned value back to the transport.
+    def __init__(self, code: int, message: str, data: Any | None = None) -> None:
+        self.code = code
+        self.message = message
+        self.data = data
+        super().__init__(message)
 
-    Returns:
-        A response dict for single requests, a list of response dicts for
-        batches (omitting notification-only batches which return ``None``),
-        or an error dict for top-level protocol violations.
+
+# ── Stdio run loop ────────────────────────────────────────────────────────────
+
+
+def _read_lines(stream: TextIO) -> list[str]:
+    """Read all available lines from a stream (non-blocking for testing)."""
+    return stream.readlines()
+
+
+async def run_stdio(
+    server: MCPServer,
+    *,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    on_line: Callable[[str], None] | None = None,
+) -> None:
+    """Run the MCP server on stdio.
+
+    Reads line-delimited JSON-RPC from ``stdin`` and writes responses to
+    ``stdout``. Exits cleanly on EOF.
+
+    Parameters
+    ----------
+    stdin, stdout
+        Override the input/output streams (useful for testing).
+    on_line
+        Optional callback invoked with each outgoing JSON line (useful
+        for testing assertions without parsing stdout).
     """
-    # ── Batch ───────────────────────────────────────────────────────────────
-    if isinstance(raw, list):
-        if len(raw) == 0:
-            return _error_response(
-                None,
-                ERR_INVALID_REQUEST,
-                "Invalid Request: batch must not be empty",
-            )
-        if len(raw) > MAX_BATCH_SIZE:
-            return _error_response(
-                None,
-                ERR_INVALID_REQUEST,
-                f"Invalid Request: batch size {len(raw)} exceeds limit {MAX_BATCH_SIZE}",
-            )
-        responses: list[dict[str, Any]] = []
-        for req in raw:
-            resp = _dispatch_single_sync(req, tool_registry)
-            if resp is not None:
-                responses.append(resp)
-        # A batch of only notifications produces no output per spec.
-        return responses if responses else None
+    in_stream = stdin or sys.stdin
+    out_stream = stdout or sys.stdout
 
-    # ── Single request / object ─────────────────────────────────────────────
-    if not isinstance(raw, dict):
-        return _error_response(
-            None,
-            ERR_INVALID_REQUEST,
-            "Invalid Request: top-level value must be an object or array",
-        )
-    return _dispatch_single_sync(raw, tool_registry)
-
-
-async def handle_request_async(raw: Any, tool_registry: Any) -> Any:
-    """Dispatch a decoded JSON-RPC payload (async, concurrent batch execution).
-
-    Identical contract to ``handle_request`` but runs batch items concurrently
-    with ``asyncio.gather`` instead of sequentially.  Use this inside an
-    already-running event loop.
-    """
-    # ── Batch ───────────────────────────────────────────────────────────────
-    if isinstance(raw, list):
-        if len(raw) == 0:
-            return _error_response(
-                None,
-                ERR_INVALID_REQUEST,
-                "Invalid Request: batch must not be empty",
-            )
-        if len(raw) > MAX_BATCH_SIZE:
-            return _error_response(
-                None,
-                ERR_INVALID_REQUEST,
-                f"Invalid Request: batch size {len(raw)} exceeds limit {MAX_BATCH_SIZE}",
-            )
-        results = await asyncio.gather(
-            *(_dispatch_single_async(req, tool_registry) for req in raw),
-            return_exceptions=False,
-        )
-        responses = [r for r in results if r is not None]
-        return responses if responses else None
-
-    # ── Single request / object ─────────────────────────────────────────────
-    if not isinstance(raw, dict):
-        return _error_response(
-            None,
-            ERR_INVALID_REQUEST,
-            "Invalid Request: top-level value must be an object or array",
-        )
-    return await _dispatch_single_async(raw, tool_registry)
-
-
-# ── Stdio loop ───────────────────────────────────────────────────────────────
-
-
-def run_stdio_loop(tool_registry: Any) -> None:
-    """Read newline-delimited JSON-RPC messages from stdin and write responses to stdout.
-
-    Each input line is one complete JSON-RPC message (single request, batch,
-    or notification).  Responses are written as single-line JSON followed by a
-    newline.  Notifications and notification-only batches produce no output.
-
-    The loop exits cleanly on EOF (Ctrl-D / closed stdin) or ``KeyboardInterrupt``.
-    """
-    for line in sys.stdin:
-        line = line.strip()
+    for raw_line in in_stream:
+        line = raw_line.strip()
         if not line:
             continue
         try:
-            payload = json.loads(line)
+            request = json.loads(line)
         except json.JSONDecodeError as exc:
-            response = _error_response(None, ERR_PARSE_ERROR, f"Parse error: {exc}")
-            sys.stdout.write(json.dumps(response) + "\n")
-            sys.stdout.flush()
+            response = _response(
+                None, error=_error(PARSE_ERROR, f"Invalid JSON: {exc}")
+            )
+            out_line = json.dumps(response)
+            print(out_line, file=out_stream, flush=True)
+            if on_line:
+                on_line(out_line)
             continue
 
-        response = handle_request(payload, tool_registry)
-        if response is not None:
-            sys.stdout.write(json.dumps(response) + "\n")
-            sys.stdout.flush()
+        response = await server.handle_request_async(request)
+        if response is None:
+            continue  # notification, no response
+
+        if isinstance(response, list):
+            for r in response:
+                out_line = json.dumps(r)
+                print(out_line, file=out_stream, flush=True)
+                if on_line:
+                    on_line(out_line)
+        else:
+            out_line = json.dumps(response)
+            print(out_line, file=out_stream, flush=True)
+            if on_line:
+                on_line(out_line)
+
+
+def build_mcp_server(
+    registry: ToolRegistry,
+    allowlist: frozenset[str] | None = None,
+) -> MCPServer:
+    """Build an :class:`MCPServer` from a registry and optional allowlist."""
+    return MCPServer(
+        registry=registry,
+        allowlist=allowlist or DEFAULT_ALLOWLIST,
+    )

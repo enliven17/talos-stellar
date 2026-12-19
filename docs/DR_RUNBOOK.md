@@ -47,17 +47,36 @@ cron or scheduled workflow (see `docs/DR_RUNBOOK.md` § Wiring backups).
 └─────────────────┘                 └─────────────────┘
 ```
 
-Both backups share the same encryption envelope so a maintainer can inspect
+Both backups share the same versioned encryption envelope so a maintainer can inspect
 either with `backup-doctor` years later without source code:
 
 ```
-"ENC::" + base64(salt[16] | nonce[12] | AES-256-GCM(ct) | gcmTag[16])
+v2 (default):
+  "ENC::" + base64(version[1=0x02] | kdfId[1=0x01] | iterations[4 uint32 BE] |
+                   salt[16] | nonce[12] | AES-256-GCM(ct, aad=header[0..34]) | gcmTag[16])
+
+v1 (legacy prime-agent, decrypt-compatible):
+  "ENC::" + base64(version[1=0x01] | salt[16] | nonce[12] | AES-256-GCM(ct) | gcmTag[16])
+
+legacy unversioned (pre-v2 web, decrypt-compatible):
+  "ENC::" + base64(salt[16] | nonce[12] | AES-256-GCM(ct) | gcmTag[16])
 ```
 
-KDF: PBKDF2-HMAC-SHA256, 200 000 iterations, 32-byte derived key.
+KDF: PBKDF2-HMAC-SHA256 (`kdfId = 1`), 200 000 default iterations (v2 records the
+iteration count in the header and bounds decryption to 100 000..2 000 000), 32-byte
+derived key. In v2, the full 34-byte serialized header (`version || kdfId || iterations ||
+salt || nonce`) is authenticated as AES-GCM associated data (AAD), so tampering with any
+header field fails authentication.
+
+Both readers accept a single trailing LF or CRLF. When inspecting an old file,
+a random web salt can resemble a v1 or v2 header. Treat passwordless parsing as
+a guess. Use `parseEncryptedBlob(blob, password)` or
+`parse_encrypted_blob(blob, password)` to identify the format by decrypting
+the artifact. These calls return only metadata and fail on an incorrect password.
 
 This format is **wire-compatible** between `web/src/lib/backup-crypto.ts`
-and `packages/prime-agent/src/talos_agent/crypto.py`.
+and `packages/prime-agent/src/talos_agent/crypto.py`, locked down by shared
+cross-language vectors in `web/tests/fixtures/backup-restore/crypto-test-vectors.json`.
 
 ---
 
@@ -175,8 +194,12 @@ curl -sS -X POST "$TALOS_WEB_URL/api/ops/restore" \
 # Agent restore (dry run by default)
 uv run talos-agent restore /tmp/restore.enc
 
-# Apply agent restore (DBs are copied to .pre-restore siblings first)
-uv run talos-agent restore /tmp/restore.enc --confirm
+# Apply agent restore. Each database is first staged in an isolated candidate
+# directory and checked for SQLite integrity, required schema, schema version,
+# and agent identity. Only then is it swapped in; existing DBs are copied to
+# .pre-restore siblings first. Pass --agent-id in multi-agent mode to require
+# that the artifact belongs to that agent.
+uv run talos-agent restore /tmp/restore.enc --confirm --agent-id <agent-id>
 ```
 
 ### 2. Apply to a fresh database (web only)
@@ -211,8 +234,11 @@ Apply of a **bad** restore:
 - The restore runs inside a single Postgres transaction. If any row fails to
   insert OR the connection drops, the transaction is rolled back. The
   application database is never half-restored.
-- For the prime agent SQLite, `restore --confirm` writes sibling
-  `*.pre-restore` backups of every DB right before swap. To recover:
+- For the prime agent SQLite, `restore --confirm` stages and validates every
+  database in an isolated candidate directory before touching live state.
+  Corrupt databases, unexpected schemas, newer schema versions, and agent
+  identity mismatches abort the restore. Successful swaps write sibling
+  `*.pre-restore` backups of every DB right before replacement. To recover:
 
   ```bash
   mv ~/.talos-agent/talos-agent.db.pre-restore ~/.talos-agent/talos-agent.db
@@ -288,5 +314,5 @@ Set up an alert on `metrics.failures > 0` over a 24h window.
 | Concurrency / retry / timeout / partial failure | `test_backup_service.py` + Vitest unit tests |
 | Sensitive data handling | `sanitizeErrorMessage` regression tests; audit log review |
 | Backward-compatible migration | `0013_add_backup_runs.sql` is additive only |
-| Existing lint / tests / builds green | `pnpm lint && pnpm test && cargo test` |
+| Existing lint / tests / builds green | `pnpm lint && pnpm --dir web test && cargo test` |
 | Documentation covers setup, ops, rollback | This file + `MIGRATIONS.md`, `OBSERVABILITY.md`, `CONTRIBUTING.md`, `README.md` |

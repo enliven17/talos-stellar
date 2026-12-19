@@ -5,32 +5,40 @@ import { eq, or, inArray } from "drizzle-orm";
 import { withTimeout, TimeoutError } from "@/lib/timeout";
 import { withRequestId } from "@/lib/with-request-id";
 
-async function _GET(req: NextRequest) {
-  const wallet = req.nextUrl.searchParams.get("wallet");
-  if (!wallet) {
-    return NextResponse.json({ error: "wallet parameter required" }, { status: 400 });
-  }
+import { badRequest, errorResponse, internalError } from "@/lib/api-response";
+import { parseStellarPublicKeyParam } from "@/lib/stellar-keys";
+import { summarizeRevenueObservations } from "@/lib/revenue-observations";
 
-  // Stellar public keys are case-sensitive; compare exactly.
-  const addr = wallet;
+/** Timeout in ms for dashboard database queries (under platform function limit). */
+export const DASHBOARD_QUERY_TIMEOUT_MS = 15_000;
+
+async function _GET(req: NextRequest) {
+  const walletResult = parseStellarPublicKeyParam(req.nextUrl.searchParams.get("wallet"));
+  if (!walletResult.ok) {
+    return walletResult.response;
+  }
+  const addr = walletResult.publicKey;
+
 
   // Add timeout for patron query
   let patronTalosIds = [];
   try {
     patronTalosIds = await withTimeout(
       db.select({ talosId: tlsPatrons.talosId }).from(tlsPatrons).where(eq(tlsPatrons.stellarPublicKey, addr)).limit(100),
-      25000,
+      DASHBOARD_QUERY_TIMEOUT_MS,
       "Dashboard patron query timeout",
     );
   } catch (error) {
     if (error instanceof TimeoutError) {
-      return NextResponse.json(
-        { error: "Query timeout. Please try again with a simpler query." },
-        { status: 408 },
+      return errorResponse(
+        req,
+        504,
+        "GATEWAY_TIMEOUT",
+        "Query timeout. Please try again with a simpler query.",
       );
     }
     console.error("Dashboard query error:", error);
-    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
+    return internalError(req);
   }
 
   const patronIds = patronTalosIds.map((p) => p.talosId);
@@ -60,18 +68,20 @@ async function _GET(req: NextRequest) {
           patrons: { limit: 50 },
         },
       }),
-      30000,
+      DASHBOARD_QUERY_TIMEOUT_MS,
       "Dashboard main query timeout",
     );
   } catch (error) {
     if (error instanceof TimeoutError) {
-      return NextResponse.json(
-        { error: "Query timeout. Please try again with a simpler query." },
-        { status: 408 },
+      return errorResponse(
+        req,
+        504,
+        "GATEWAY_TIMEOUT",
+        "Query timeout. Please try again with a simpler query.",
       );
     }
     console.error("Dashboard query error:", error);
-    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
+    return internalError(req);
   }
 
   // Aggregate data
@@ -79,8 +89,17 @@ async function _GET(req: NextRequest) {
     (sum, c) => sum + Number(c.pulsePrice) * c.totalSupply,
     0,
   );
-  const totalRevenue = talosRows.reduce(
-    (sum, c) => sum + c.revenues.reduce((rs, r) => rs + Number(r.amount), 0),
+  // Absence of revenue records is not evidence of zero revenue, so the
+  // aggregate is only reported once at least one observation exists.
+  const revenueSummaries = talosRows.map((c) => ({
+    talos: c,
+    summary: summarizeRevenueObservations(c.revenues),
+  }));
+  const hasRevenueObservations = revenueSummaries.some(
+    ({ summary }) => summary.hasObservations,
+  );
+  const totalRevenue = revenueSummaries.reduce(
+    (sum, { summary }) => sum + (summary.total ?? 0),
     0,
   );
 
@@ -140,27 +159,24 @@ async function _GET(req: NextRequest) {
     lastActive: c.agentLastSeen ? getRelativeTime(c.agentLastSeen) : "never",
   }));
 
-  const revenueStreams = talosRows
-    .map((c) => {
-      const talosRevenue = c.revenues.reduce((s, r) => s + Number(r.amount), 0);
-      const bySource: Record<string, number> = {};
-      for (const r of c.revenues) {
-        bySource[r.source] = (bySource[r.source] ?? 0) + Number(r.amount);
-      }
-      return {
-        talosId: c.id,
-        talosName: c.name,
-        totalRevenue: talosRevenue,
-        bySource,
-        recentTx: c.revenues.slice(0, 5).map((r) => ({
-          amount: Number(r.amount),
-          source: r.source,
-          currency: r.currency,
-          date: r.createdAt.toISOString(),
-        })),
-      };
-    })
-    .filter((r) => r.totalRevenue > 0);
+  // Keep streams that have at least one observation, including a verified
+  // zero. Streams with no observations are omitted rather than reported as $0.
+  const revenueStreams = revenueSummaries
+    .filter(({ summary }) => summary.hasObservations)
+    .map(({ talos: c, summary }) => ({
+      talosId: c.id,
+      talosName: c.name,
+      totalRevenue: summary.total,
+      observationCount: c.revenues.length,
+      ownerPublicKeys: [c.creatorPublicKey, c.walletPublicKey],
+      bySource: summary.bySource ?? {},
+      recentTx: c.revenues.slice(0, 5).map((r) => ({
+        amount: Number(r.amount),
+        source: r.source,
+        currency: r.currency,
+        date: r.createdAt.toISOString(),
+      })),
+    }));
 
   function maskApiKey(key: string | null): string | null {
     if (!key || key.length < 12) return null;
@@ -186,7 +202,7 @@ async function _GET(req: NextRequest) {
     stats: {
       totalValue: `$${Math.round(totalValue).toLocaleString()}`,
       activeTalos: talosRows.filter((c) => c.status === "Active").length,
-      totalRevenue: `$${totalRevenue.toFixed(2)}`,
+      totalRevenue: hasRevenueObservations ? `$${totalRevenue.toFixed(2)}` : null,
       pendingCount: pendingApprovals.length,
     },
     approvals: pendingApprovals,
@@ -195,6 +211,7 @@ async function _GET(req: NextRequest) {
     agents,
     revenueStreams,
     talosManagement,
+    observedAt: new Date().toISOString(),
   });
 }
 

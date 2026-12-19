@@ -14,14 +14,75 @@ Install these before you start working locally:
 - Python 3.11 or newer
 - `uv`
 - Rust stable toolchain and `cargo`
-- Soroban CLI, installed as `stellar` via `cargo install --locked stellar-cli --features opt`
+- `pre-commit` (or install via `uv tool install pre-commit` / `pip install pre-commit`)
+- Docker (for `scripts/local-stack.sh`)
+- Optional: Soroban CLI, installed as `stellar` via `cargo install --locked stellar-cli --features opt`
 - [`gitleaks`](https://github.com/gitleaks/gitleaks) secret scanner — `brew install gitleaks`, or download a binary from the [releases page](https://github.com/gitleaks/gitleaks/releases) (required for `pnpm run secrets:check`)
+
+Before starting, run `pnpm doctor` to check the required local tool versions
+and the Rust Wasm target. The optional Stellar CLI is reported as a warning;
+missing or outdated required tools make the command exit with a non-zero code.
+Use `pnpm doctor:json` for machine-readable findings, including each tool's
+expected range and observed version. The JSON report preserves the doctor's
+stable exit codes. Run its mocked platform-independent checks with
+`pnpm doctor:test`. The doctor also reports a `codeowners` finding: every
+pattern in [`.github/CODEOWNERS`](.github/CODEOWNERS) must still match at least
+one tracked file so moved paths do not silently lose their reviewers.
+
+To run that check on its own, use `pnpm codeowners:check` (or
+`pnpm codeowners:check:json` for CI). It reads the local tracked tree with
+`git ls-files`; it never contacts GitHub. Stale patterns are reported with
+their CODEOWNERS line number. Focused fixtures live in
+`scripts/check-codeowners-patterns.test.mjs` and run with
+`pnpm test:codeowners`.
+
+For an offline-reviewable release evidence bundle, run
+`pnpm release:evidence -- --baseline <full-commit-sha>` with required check
+IDs, check results, and sanitized artifact paths. Missing required checks are
+recorded as `not-run`; the generator embeds artifact bytes and SHA-256 digests,
+and refuses environment files, secret-bearing content, and paths outside the
+repository. See [Release evidence bundle](docs/release-evidence.md) for the
+complete options and privacy limits. Run its focused tests with
+`pnpm release:evidence:test`.
+
+The supported Node.js, pnpm, Python, Rust, and schema versions are recorded in
+[`compatibility.json`](compatibility.json) and checked with
+`pnpm run compat:check`. See [`docs/compatibility.md`](docs/compatibility.md)
+when adding support for a new toolchain or schema version.
 
 For the Rust contracts, also add the Wasm target:
 
 ```bash
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 ```
+
+## Cross-Package Task Runner
+
+A `justfile` is provided for short, discoverable commands that run the same checks used by CI across all packages. Install `just`:
+
+- **Linux/macOS**: `cargo install just`
+- **Windows**: `winget install casey.just` or `scoop install just`
+
+Run from the repository root:
+
+```bash
+just                    # List all available recipes
+just test-web           # Run web package tests
+just test-sdk           # Run SDK package tests
+just test-agent         # Run prime-agent package tests
+just test-contracts     # Run contracts package tests
+just test-all           # Run all package tests
+just lint-all           # Run lint for all packages
+just stack-up           # Start local integration stack
+just stack-down         # Stop local integration stack
+just stack-logs         # View stack logs
+just stack-reset        # Reset the stack
+just stack-reset-data --yes    # Reset local test data
+```
+
+Each recipe runs the exact command used by the corresponding CI workflow, so local runs match CI behavior. The root `package.json` scripts remain unchanged; `just` is a convenience layer for contributors.
+
+**Windows note**: The `just` tool runs on Windows, but some recipes (e.g., `stack-*`) use Bash scripts. On Windows, use WSL or Git Bash for those commands, or use the equivalent `pnpm` scripts from the root `package.json`.
 
 ## Repository Layout
 
@@ -80,7 +141,7 @@ From `contracts/`:
 
 ```bash
 cargo test
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 ```
 
 To deploy the contracts to testnet, use the provided script from a Bash-compatible shell:
@@ -90,6 +151,21 @@ To deploy the contracts to testnet, use the provided script from a Bash-compatib
 ```
 
 The script prints the deployed contract IDs that need to be copied into the web app environment file.
+
+### 5. Install pre-commit hooks
+
+To automatically catch formatting, lint, and secret leaks before committing:
+
+```bash
+pre-commit install
+```
+
+To run all configured hooks manually against changed files or all files:
+
+```bash
+pre-commit run
+pre-commit run --all-files
+```
 
 ## Environment Files
 
@@ -167,6 +243,8 @@ It only ever targets a loopback database, requires `--yes` to destroy anything,
 and never logs credentials. See
 [docs/local-test-data-reset.md](./docs/local-test-data-reset.md) for the full
 behavior contract. Regression tests for the shell layer: `bash scripts/local-stack.test.sh`.
+
+For symptoms, root causes, and fixes for common local setup failures (port conflicts, stale volumes, migration journal mismatches, seed guard refusals, and missing environment variables), see the [Local Stack Troubleshooting Guide](./docs/TROUBLESHOOTING.md).
 
 The stack defaults to the web service and a mock Stellar provider. Add the optional prime-agent service with:
 
@@ -258,18 +336,23 @@ uv run talos-agent start
 ```bash
 cd contracts
 cargo test
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 ```
 
 If you are iterating on contract behavior, also run the Wasm-target test path used by CI:
 
 ```bash
-cargo test --target wasm32-unknown-unknown
+cargo test --target wasm32v1-none
 ```
 
 ## Focused Test Selection and CI Triage
 
 Run the smallest test set that covers the files you touched before falling back to a full suite. The commands below avoid database resets and hidden local state. Run them after installing dependencies with `pnpm install` at the repository root, `uv sync --extra dev` in `packages/prime-agent/`, or the Rust setup from the prerequisites. In this section, commands that call package scripts use `pnpm run <script>` so the script name can be checked directly in the package's `package.json`.
+
+If you change a documented `npm` or `pnpm` command, run
+`pnpm run docs:scripts:check` to confirm it still matches the target
+`package.json`. See
+[`docs/documented-scripts.md`](docs/documented-scripts.md).
 
 ### Web changes
 
@@ -305,10 +388,45 @@ Choose the focused command by area:
 | API route or library unit tests | `pnpm --dir web exec vitest run tests/<name>.test.ts` | `Deploy Web -> Vercel` |
 | Local test-data reset (`web/src/lib/local-test-data-reset.ts`, `web/src/db/reset-test-data.ts`, `scripts/local-stack.sh`) | `pnpm --dir web exec vitest run tests/local-test-data-reset.unit.test.ts; bash scripts/local-stack.test.sh` | `Deploy Web -> Vercel` |
 | Backup or restore paths | `pnpm --dir web exec vitest run tests/backup-restore-fixture.test.ts tests/backup-crypto.test.ts tests/backup-types.test.ts` | `Web Backups CI` |
+| `web/src/lib/governance/consistency-report.ts` | `pnpm --dir web exec vitest run tests/lifecycle-consistency-report.unit.test.ts` | `Web & SDK CI` |
+| `web/src/app/api/talos/[id]/retire/route.ts` | `pnpm --dir web exec vitest run tests/retire-lifecycle-history.unit.test.ts` | `Web & SDK CI` |
 
 Use `pnpm --dir web run test:e2e` only when API route behavior depends on the running app or cross-route state. Use the local stack with `pnpm stack:up` when you need Postgres plus the mock Stellar provider, and clean it up with `pnpm stack:down`. Do not use `pnpm stack:reset` unless you intentionally want to destroy and recreate local stack data; `pnpm stack:reset-data` clears test rows without touching the stack volumes.
 
-### SDK changes
+### Offline lifecycle consistency report
+
+`web/src/lib/governance/consistency-report.ts` exports `buildConsistencyReport`, a pure, read-only function that compares lifecycle records, active service registrations, and unresolved commerce jobs. It surfaces contradictions without mutating any funded or operational state.
+
+**Contract guarantees**
+- The function never throws, never performs I/O, and never mutates its inputs.
+- Each `Contradiction` carries a stable `code` from `CONTRADICTION_CODES`. Codes must not be repurposed once released — consumers branch on them.
+- `consistent: true` means all three collections agree with the lifecycle state machine defined in `lifecycle.ts`.
+
+**Contradiction codes**
+
+| Code | Meaning |
+|---|---|
+| `TERMINAL_AGENT_ONLINE` | Agent is in a terminal state but `agentOnline` is `true`. |
+| `TERMINAL_AGENT_WITH_ACTIVE_SERVICE` | Terminal agent has a service with a live Stellar payment key. |
+| `TERMINAL_AGENT_WITH_UNRESOLVED_JOBS` | Terminal agent has commerce jobs that have not reached a terminal status. |
+| `ACTIVE_AGENT_OFFLINE_FLAG` | Agent is `active` (should accept work) but `agentOnline` is `false`. |
+| `STALE_RETIRED_TIMESTAMP` | Non-retired agent has a `retiredAt` timestamp set. |
+| `RETIRED_STATE_MISSING_TIMESTAMP` | Agent is `retired` but has no `retiredAt` timestamp. |
+| `TRANSIENT_AGENT_ONLINE` | Agent is in an in-flight state (`provisioning`, `retiring`) but `agentOnline` is `true`. |
+
+**Usage in the retire route**
+
+`POST /api/talos/:id/retire` appends a `consistencyReport` field to the success response. The report evaluates the agent's post-retirement snapshot — it is observational only and has no effect on the retirement outcome.
+
+**Focused test command**
+
+```bash
+pnpm --dir web exec vitest run tests/lifecycle-consistency-report.unit.test.ts
+```
+
+All tests use synthetic in-memory fixtures. No database, network connection, or Stellar credentials are required. Each contradiction code has a BEFORE/AFTER case that shows the snapshot before and after the contradiction is resolved.
+
+
 
 The TypeScript SDK lives in `packages/sdk/`. The expected build artifact is `packages/sdk/dist/`, including the browser bundle at `packages/sdk/dist/browser/sdk.bundle.js`.
 
@@ -369,14 +487,14 @@ Some integration tests need external credentials or services such as Stellar, br
 
 ### Contract changes
 
-The Soroban contracts live in `contracts/`. The expected build artifacts are Wasm files under `contracts/target/wasm32-unknown-unknown/release/`.
+The Soroban contracts live in `contracts/`. The expected build artifacts are Wasm files under `contracts/target/wasm32v1-none/release/`.
 
 ```bash
 # POSIX shells
 cd contracts
 cargo test -p talos-registry
 cargo test
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 pnpm --dir contracts exec tsc --noEmit
 pnpm --dir contracts exec vitest run fixtures
 ```
@@ -386,7 +504,7 @@ pnpm --dir contracts exec vitest run fixtures
 Set-Location contracts
 cargo test -p talos-registry
 cargo test
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 pnpm --dir contracts exec tsc --noEmit
 pnpm --dir contracts exec vitest run fixtures
 Set-Location ..
@@ -402,7 +520,7 @@ Choose the focused command by area:
 | `contracts/ttl_manager/**` | `cargo test -p ttl-manager` | `Contracts CI` |
 | `contracts/storage_migration/**` | `cargo test -p storage-migration` | `Contracts CI` |
 | `contracts/fixtures/**` | `pnpm --dir contracts exec tsc --noEmit; pnpm --dir contracts exec vitest run fixtures` | `Contracts CI` |
-| Contract release output or Wasm compatibility | `cargo build --target wasm32-unknown-unknown --release` | `Contracts CI` |
+| Contract release output or Wasm compatibility | `cargo build --target wasm32v1-none --release` | `Contracts CI` |
 
 Deploy commands such as `pnpm --dir contracts run deploy:testnet` and `./deploy.sh testnet` require configured Stellar credentials and network access. Treat failures from missing signers, RPC timeouts, Horizon rate limits, or Soroban testnet availability as deployment-environment issues unless local `cargo test` or Wasm build also fails.
 
@@ -438,7 +556,7 @@ errors, and finding zero runbooks at all is treated as an error rather than sile
 | `Generated types differ from committed version` | OpenAPI snapshot and SDK generated types drifted | Run the repository's generated-type workflow and review `packages/sdk/src/generated-types.ts`. |
 | `Browser bundle not built` or missing `packages/sdk/dist/browser/sdk.bundle.js` | SDK build did not produce the expected browser artifact | Run `pnpm --filter @talos-protocol/sdk run build:browser` or the full SDK build. |
 | `ruff` violations | Python formatting or lint rule failures | Run `uv run ruff check src tests` in `packages/prime-agent/` and fix the reported files. |
-| `wasm32-unknown-unknown` target not installed | Rust cannot build Soroban Wasm artifacts | Run `rustup target add wasm32-unknown-unknown`. |
+| `wasm32v1-none` target not installed | Rust cannot build Soroban Wasm artifacts | Run `rustup target add wasm32v1-none`. |
 | `gitleaks is not installed` | The secret scanner is missing from PATH | Install gitleaks (see Prerequisites) and re-run `pnpm run secrets:check`. |
 | `secret-scan: FAILED` with `file:line:rule` | A staged change contains a detected secret | Remove the secret and load it from the environment/secrets manager. Sanctioned false positives get a trailing `# gitleaks:allow` comment. |
 | `unable to load gitleaks config` | `.gitleaks.toml` is missing or malformed | Restore/fix `.gitleaks.toml`; `pnpm run secrets:check` fails closed until the config is valid. |
@@ -555,13 +673,16 @@ stream.close();
 | `path`                 | `/api/events` | Stream endpoint path                                      |
 | `authHeader`           | —             | Sent as `Authorization` header. Never logged.             |
 | `maxReconnectAttempts` | `10`          | Total attempts before permanent close                     |
-| `baseReconnectDelayMs` | `1000`        | Base delay; doubles per attempt                           |
-| `maxReconnectDelayMs`  | `30000`       | Backoff ceiling                                           |
+| `baseReconnectDelayMs` | `1000`        | Base delay; doubles per attempt; valid server `retry:` hints are capped at the maximum delay |
+| `maxReconnectDelayMs`  | `30000`       | Backoff ceiling and server `retry:` hint cap          |
 | `jitter`               | `true`        | Full-jitter on reconnect delay                            |
 | `maxHeartbeatMisses`   | `3`           | Consecutive missed heartbeat ticks before stall reconnect |
 | `heartbeatIntervalMs`  | `30000`       | Heartbeat watchdog interval                               |
 | `seenStore`            | —             | `SeenStore` implementation for duplicate suppression      |
 | `signal`               | —             | External `AbortSignal` to close the stream                |
+
+Only `retry:` values containing ASCII digits are accepted; malformed retry
+directives and unknown SSE fields are ignored.
 
 ### Operational signals
 
@@ -607,8 +728,7 @@ class RedisSeenStore implements SeenStore {
 
 ### Compatibility notes
 
-- Requires `fetch` and `ReadableStream` (native in browsers and Node ≥ 18).
-- In Node 18 you may need `--experimental-fetch` if not enabled by default; Node 20+ needs nothing.
+- Requires `fetch` and `ReadableStream` (native in browsers and Node ≥ 20, the minimum supported Node version).
 - The `fetch` option in `TalosEventStreamOptions` lets you inject a polyfill or mock for older runtimes and tests.
 
 ### Local verification
@@ -652,6 +772,9 @@ Cost limits and TTLs (Time-To-Live) are enforced programmatically. If an environ
 
 ### Troubleshooting
 
+For common local integration stack failures (Docker, port allocation, stale volumes, migration drift, seed guard refusals, or missing environment variables), see the [Local Stack Troubleshooting Guide](./docs/TROUBLESHOOTING.md).
+
+For preview environments specifically:
 - **Database provisioning fails**: Check the GitHub Actions logs for `PR Preview Provision`. Ensure your branch passes linting and type checks, as migration errors often cause provisioning failures.
 - **Preview URL is missing**: Vercel manages the web preview natively. Ensure the Vercel GitHub integration is active for the repository.
 - **Stale data**: The environment is seeded once upon provisioning. If you change the seed script, you may need to close and reopen the PR to provision a fresh database.
@@ -729,7 +852,7 @@ The unified `ci.yml` workflow is an **additional** PR gate, not a replacement.
 
 The workflows that build Soroban wasm artifacts (`contracts-ci.yml`, the contracts job in
 `ci.yml`, `release-publish.yml`, and `sbom-provenance.yml`) cache
-`contracts/target/wasm32-unknown-unknown/release` so dependency compilation is not repeated
+`contracts/target/wasm32v1-none/release` so dependency compilation is not repeated
 on every run. The cache key combines the runner OS, a rustc fingerprint, and a strong
 content hash of the contract build inputs (sources, manifests, `Cargo.lock`, cargo/soroban
 config) computed by `scripts/ci-contract-cache.sh key-hash`. Restored entries are validated
@@ -750,9 +873,11 @@ bash scripts/ci-contract-cache.test.sh
 1. Create a branch from the latest `main`
 2. Make your changes
 3. Update documentation when setup steps or environment variables change
-4. Run the relevant tests for the area you touched, plus `pnpm run secrets:check` for the local secret scan
+4. Run the relevant tests for the area you touched, plus `pnpm run secrets:check` (or `pre-commit run`) for the local contribution checks
 5. Open a pull request using the template in [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md)
 6. Link the issue in your PR description, for example `Closes #39`
+
+**Note:** PR descriptions belong in the GitHub PR itself, not as markdown files in the repository. Do not add PR description files (e.g., `pr-*.md` or `pr-description.md`) to the repository root or elsewhere in the codebase.
 
 ## Releases
 

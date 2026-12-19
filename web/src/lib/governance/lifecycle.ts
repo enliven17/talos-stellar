@@ -7,7 +7,7 @@
  * and tests without a database.
  *
  * Legacy compatibility: `tls_talos.status` predates this machine and only ever
- * held "Active" | "Paused" | "Retired". `toLifecycleState` / `toLegacyStatus`
+ * held "Active" | "Paused" | "Retired" (plus the explicit "Draining" marketplace state). `toLifecycleState` / `toLegacyStatus`
  * map between the two so existing rows and API consumers keep working while the
  * richer state is tracked in the lifecycle event log.
  */
@@ -240,6 +240,146 @@ export class LifecycleError extends Error {
   }
 }
 
+// ── Reasons ──────────────────────────────────────────────────────────
+
+/**
+ * Lifecycle reasons are owner/operator free text. They are persisted (for
+ * example `tls_talos.retiredReason`) and copied into the lifecycle audit trail,
+ * so they are validated before either happens.
+ *
+ * A reason is never truncated or rewritten: it is stored exactly as sent or
+ * rejected whole. A reason that names an agent, proposal, or job identifier
+ * therefore can never be cut mid-identifier, and a retried request compares
+ * equal to the stored reason.
+ *
+ * Length is counted in Unicode code points (what a person sees as characters),
+ * so non-Latin text and emoji are not penalised twice by UTF-16 encoding.
+ * Because control characters are rejected, each allowed code point JSON-encodes
+ * to at most two UTF-16 units, so a reason at the largest bound encodes to at
+ * most 2,000. That keeps a retirement audit detail (`reason` + identifiers)
+ * under the 4,096-unit event detail cap in `events.ts`, which would otherwise
+ * replace the whole detail (identifiers included) with `{ truncated: true }`.
+ */
+
+/** Max reason length for governed transitions (`POST /api/talos/:id/lifecycle`). */
+export const LIFECYCLE_REASON_MAX_LENGTH = 500;
+
+/** Max reason length for `POST /api/talos/:id/retire` (its long-standing limit). */
+export const RETIREMENT_REASON_MAX_LENGTH = 1000;
+
+export type LifecycleReasonIssue = "not_a_string" | "blank" | "invalid_characters" | "too_long";
+
+export type LifecycleReasonCheck =
+  | { ok: true; reason: string; length: number }
+  | {
+      ok: false;
+      issue: LifecycleReasonIssue;
+      /** Safe to return to clients: never echoes the submitted value. */
+      message: string;
+      maxLength: number;
+      /** Code-point length of the submitted string, or null if not a string. */
+      length: number | null;
+    };
+
+/** Number of Unicode code points in `value`. */
+export function countReasonCharacters(value: string): number {
+  let count = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    // A surrogate pair is one code point.
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i++;
+    }
+    count++;
+  }
+  return count;
+}
+
+/**
+ * C0 controls other than tab/LF/CR, DEL, and unpaired UTF-16 surrogates.
+ * NUL in particular is rejected by Postgres `text` columns, so without this
+ * check such a reason fails at persistence time with a 500.
+ */
+function hasInvalidReasonCharacter(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if ((code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0x7f) {
+      return true;
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validate a lifecycle reason without modifying it. Checks run in a fixed
+ * order: type, blank (whitespace only), invalid characters, then length.
+ */
+export function checkLifecycleReason(
+  value: unknown,
+  maxLength: number = LIFECYCLE_REASON_MAX_LENGTH,
+): LifecycleReasonCheck {
+  if (typeof value !== "string") {
+    return {
+      ok: false,
+      issue: "not_a_string",
+      message: "reason must be a string",
+      maxLength,
+      length: null,
+    };
+  }
+  const length = countReasonCharacters(value);
+  if (value.trim().length === 0) {
+    return { ok: false, issue: "blank", message: "reason must not be blank", maxLength, length };
+  }
+  if (hasInvalidReasonCharacter(value)) {
+    return {
+      ok: false,
+      issue: "invalid_characters",
+      message: "reason must not contain control characters or malformed Unicode",
+      maxLength,
+      length,
+    };
+  }
+  if (length > maxLength) {
+    return {
+      ok: false,
+      issue: "too_long",
+      message: `reason must be at most ${maxLength} characters (got ${length})`,
+      maxLength,
+      length,
+    };
+  }
+  return { ok: true, reason: value, length };
+}
+
+/**
+ * Like {@link checkLifecycleReason} but throws `LIFECYCLE_INVALID_PAYLOAD`
+ * (HTTP 400) with `{ field, issue, maxLength, length }` details.
+ */
+export function assertLifecycleReason(
+  value: unknown,
+  maxLength: number = LIFECYCLE_REASON_MAX_LENGTH,
+): string {
+  const result = checkLifecycleReason(value, maxLength);
+  if (!result.ok) {
+    throw new LifecycleError("LIFECYCLE_INVALID_PAYLOAD", result.message, {
+      field: "reason",
+      issue: result.issue,
+      maxLength: result.maxLength,
+      length: result.length,
+    });
+  }
+  return result.reason;
+}
+
 // ── Transition evaluation ────────────────────────────────────────────
 
 export interface TransitionRequest {
@@ -248,6 +388,8 @@ export interface TransitionRequest {
   actor: LifecycleActor;
   /** Set when an approved governance record backs this request. */
   governanceApproved?: boolean;
+  /** Optional compare-and-set guard supplied by the caller. */
+  expectedState?: AgentLifecycleState;
 }
 
 export interface TransitionDecision {
@@ -286,6 +428,20 @@ export function evaluateTransition(request: TransitionRequest): TransitionDecisi
       "LIFECYCLE_TERMINAL_STATE",
       `Agent is ${from}; no further lifecycle transitions are possible`,
       { from },
+    );
+  }
+
+  if (request.expectedState !== undefined && !isLifecycleState(request.expectedState)) {
+    throw new LifecycleError("LIFECYCLE_UNKNOWN_STATE", `Unknown lifecycle state: ${request.expectedState}`, {
+      allowed: [...AGENT_LIFECYCLE_STATES],
+    });
+  }
+
+  if (request.expectedState !== undefined && request.expectedState !== from) {
+    throw new LifecycleError(
+      "LIFECYCLE_CONFLICT",
+      `Lifecycle state changed: expected ${request.expectedState}, observed ${from ?? "none"}`,
+      { expectedState: request.expectedState, observedState: from },
     );
   }
 
@@ -343,6 +499,7 @@ const LEGACY_TO_LIFECYCLE: Record<string, AgentLifecycleState> = {
   proposed: "proposed",
   provisioning: "provisioning",
   retiring: "retiring",
+  draining: "retiring",
   recovery_pending: "recovery_pending",
   failed: "failed",
 };
@@ -371,4 +528,247 @@ export function toLegacyStatus(state: AgentLifecycleState): "Active" | "Paused" 
 
 export function acceptsNewWork(state: AgentLifecycleState): boolean {
   return OPERATIONAL_STATES.has(state);
+}
+
+// ── Lifecycle Checklist ──────────────────────────────────────────────
+
+export type ObligationId =
+  | "owner_authorization"
+  | "in_flight_jobs"
+  | "service_availability"
+  | "governance_approval"
+  | "wallet_bound";
+
+export interface LifecycleObligation {
+  id: ObligationId;
+  title: string;
+  description: string;
+  satisfied: boolean;
+  blocking: boolean;
+  count?: number;
+  requiredFor: LifecycleAction[];
+}
+
+export interface LifecycleNextAction {
+  action: LifecycleAction;
+  label: string;
+  description: string;
+  enabled: boolean;
+  blockingObligationIds: ObligationId[];
+}
+
+export interface LifecycleChecklistContext {
+  talosId: string;
+  state: AgentLifecycleState;
+  actor: LifecycleActor;
+  agentOnline: boolean;
+  inFlightJobs: number;
+  pendingProposalsCount: number;
+  hasWallet: boolean;
+  hasApprovedProposal?: boolean;
+  retiredAt?: Date | string | null;
+}
+
+export interface LifecycleChecklist {
+  talosId: string;
+  state: AgentLifecycleState;
+  legacyStatus: "Active" | "Paused" | "Retired";
+  isOwner: boolean;
+  canRetire: boolean;
+  obligations: LifecycleObligation[];
+  allowedNextActions: LifecycleNextAction[];
+  observedAt: string;
+}
+
+/**
+ * Evaluate the owner-facing lifecycle checklist for an agent.
+ *
+ * Checks all blocking obligations (in-flight commerce jobs, service intake availability,
+ * governance proposals, owner authorization) and returns the allowed next actions.
+ * Preserves private financial details by returning only high-level status, counts,
+ * and public addresses.
+ */
+export function evaluateLifecycleChecklist(ctx: LifecycleChecklistContext): LifecycleChecklist {
+  if (!isLifecycleState(ctx.state)) {
+    throw new LifecycleError("LIFECYCLE_UNKNOWN_STATE", `Unknown lifecycle state: ${ctx.state}`, {
+      allowed: [...AGENT_LIFECYCLE_STATES],
+    });
+  }
+
+  const isOwner = ctx.actor.roles.includes("creator") || ctx.actor.roles.includes("operator");
+  const isRetired = ctx.state === "retired" || Boolean(ctx.retiredAt);
+
+  const obligations: LifecycleObligation[] = [];
+
+  // 1. Owner authorization
+  obligations.push({
+    id: "owner_authorization",
+    title: "Owner Authorization",
+    description: isOwner
+      ? "Connected wallet is verified as agent owner/operator"
+      : "Connected wallet holds no owner role on this agent",
+    satisfied: isOwner,
+    blocking: !isOwner,
+    requiredFor: ["activate", "pause", "retire", "recover"],
+  });
+
+  // 2. In-flight jobs
+  const inFlightCount = Math.max(0, ctx.inFlightJobs);
+  const jobsSettled = isRetired || inFlightCount === 0;
+  obligations.push({
+    id: "in_flight_jobs",
+    title: "In-Flight Commerce Jobs",
+    description: isRetired
+      ? "Historical commerce jobs are settled"
+      : inFlightCount === 0
+        ? "No commerce jobs in flight"
+        : `${inFlightCount} in-flight job(s) must drain before retirement`,
+    satisfied: jobsSettled,
+    blocking: !jobsSettled,
+    count: inFlightCount,
+    requiredFor: ["retire"],
+  });
+
+  // 3. Service availability (intake paused)
+  const intakePaused = isRetired || !ctx.agentOnline || ctx.state === "paused";
+  obligations.push({
+    id: "service_availability",
+    title: "Service Intake Paused",
+    description: isRetired
+      ? "Agent services are permanently retired"
+      : intakePaused
+        ? "Service intake is paused and agent is offline"
+        : "Agent is online and accepting new requests (pause required before retirement)",
+    satisfied: intakePaused,
+    blocking: ctx.state === "active" && ctx.agentOnline,
+    requiredFor: ["retire"],
+  });
+
+  // 4. Governance proposals
+  const pendingCount = Math.max(0, ctx.pendingProposalsCount);
+  const govSatisfied = isRetired ? true : pendingCount === 0 || Boolean(ctx.hasApprovedProposal);
+  obligations.push({
+    id: "governance_approval",
+    title: "Governance Approvals",
+    description: isRetired
+      ? "All governance proposals concluded"
+      : ctx.state === "proposed"
+        ? (ctx.hasApprovedProposal ? "Governance proposal approved" : "Awaiting governance proposal approval")
+        : pendingCount === 0
+          ? "No unresolved governance proposals"
+          : `${pendingCount} pending proposal(s) awaiting resolution`,
+    satisfied: govSatisfied,
+    blocking: ctx.state === "proposed" && !ctx.hasApprovedProposal,
+    count: pendingCount,
+    requiredFor: ["activate", "retire"],
+  });
+
+  // 5. Wallet binding
+  obligations.push({
+    id: "wallet_bound",
+    title: "Agent Wallet Bound",
+    description: ctx.hasWallet
+      ? "Agent wallet is provisioned and bound"
+      : "No agent wallet assigned",
+    satisfied: ctx.hasWallet,
+    blocking: !ctx.hasWallet && ctx.state === "proposed",
+    requiredFor: ["activate"],
+  });
+
+  // Determine canRetire
+  const canRetire =
+    !isRetired &&
+    isOwner &&
+    (ctx.state === "active" || ctx.state === "paused") &&
+    inFlightCount === 0 &&
+    intakePaused;
+
+  // Determine allowedNextActions
+  const allowedNextActions: LifecycleNextAction[] = [];
+
+  if (!isRetired) {
+    if (ctx.state === "active") {
+      const pauseBlockedBy: ObligationId[] = [];
+      if (!isOwner) pauseBlockedBy.push("owner_authorization");
+
+      allowedNextActions.push({
+        action: "pause",
+        label: "Pause Agent",
+        description: "Halt new request intake so in-flight work can drain",
+        enabled: isOwner,
+        blockingObligationIds: pauseBlockedBy,
+      });
+
+      const retireBlockedBy: ObligationId[] = [];
+      if (!isOwner) retireBlockedBy.push("owner_authorization");
+      if (inFlightCount > 0) retireBlockedBy.push("in_flight_jobs");
+      if (ctx.agentOnline) retireBlockedBy.push("service_availability");
+
+      allowedNextActions.push({
+        action: "retire",
+        label: "Retire Agent",
+        description: "Permanently retire this agent and preserve historical records",
+        enabled: canRetire,
+        blockingObligationIds: retireBlockedBy,
+      });
+    } else if (ctx.state === "paused") {
+      const activateBlockedBy: ObligationId[] = [];
+      if (!isOwner) activateBlockedBy.push("owner_authorization");
+
+      allowedNextActions.push({
+        action: "activate",
+        label: "Resume Agent",
+        description: "Unpause agent and resume accepting customer requests",
+        enabled: isOwner,
+        blockingObligationIds: activateBlockedBy,
+      });
+
+      const retireBlockedBy: ObligationId[] = [];
+      if (!isOwner) retireBlockedBy.push("owner_authorization");
+      if (inFlightCount > 0) retireBlockedBy.push("in_flight_jobs");
+
+      allowedNextActions.push({
+        action: "retire",
+        label: "Retire Agent",
+        description: "Permanently retire this agent and preserve historical records",
+        enabled: canRetire,
+        blockingObligationIds: retireBlockedBy,
+      });
+    } else if (ctx.state === "proposed") {
+      const activateBlockedBy: ObligationId[] = [];
+      if (!isOwner) activateBlockedBy.push("owner_authorization");
+      if (!ctx.hasApprovedProposal) activateBlockedBy.push("governance_approval");
+      if (!ctx.hasWallet) activateBlockedBy.push("wallet_bound");
+
+      allowedNextActions.push({
+        action: "activate",
+        label: "Activate Agent",
+        description: "Provision agent wallet and services once proposal is approved",
+        enabled: isOwner && Boolean(ctx.hasApprovedProposal) && ctx.hasWallet,
+        blockingObligationIds: activateBlockedBy,
+      });
+    } else if (ctx.state === "failed") {
+      const recoverBlockedBy: ObligationId[] = [];
+      if (!isOwner) recoverBlockedBy.push("owner_authorization");
+
+      allowedNextActions.push({
+        action: "recover",
+        label: "Recover Agent",
+        description: "Initiate recovery workflow after failed provisioning",
+        enabled: isOwner,
+        blockingObligationIds: recoverBlockedBy,
+      });
+    }
+  }
+
+  return {
+    talosId: ctx.talosId,
+    state: ctx.state,
+    legacyStatus: toLegacyStatus(ctx.state),
+    isOwner,
+    canRetire,
+    obligations,
+    allowedNextActions,
+    observedAt: new Date().toISOString(),
+  };
 }

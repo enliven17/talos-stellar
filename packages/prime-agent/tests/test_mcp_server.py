@@ -1,387 +1,504 @@
-"""Tests for JSON-RPC batch request support in the MCP server.
+"""Tests for the MCP server exposing selected agent tools.
 
-Covers:
-- Sync and async dispatch paths for batch requests
-- Empty-batch invalid-request error (JSON-RPC 2.0 §6)
-- Batch size cap
-- Notification omission within batches
-- Mixed batches (requests + notifications)
-- Notification-only batches returning None
-- Existing single-request behavior is preserved
-- Top-level non-object / non-array invalid-request error
-- Method-not-found and allowlist enforcement in batch context
+Drives the server over in-memory streams with a fake registry, covering:
+
+- initialize / ping handshake
+- tools/list returns only allowlisted tools with MCP-style inputSchema
+- tools/call succeeds for allowlisted read-only tools
+- tools/call returns UNKNOWN_TOOL for non-allowlisted tools
+- tools/call returns TOOL_DENIED when the registry returns an error
+  (permission / policy denial)
+- secrets are redacted from tool outputs
+- the stdio run loop processes a sequence of requests correctly
 """
 
 from __future__ import annotations
 
-import asyncio
-from unittest.mock import AsyncMock, MagicMock
-from typing import Any
+import io
+import json
 
 import pytest
 
 from talos_agent.mcp_server import (
-    ERR_INTERNAL_ERROR,
-    ERR_INVALID_PARAMS,
-    ERR_INVALID_REQUEST,
-    ERR_METHOD_NOT_FOUND,
-    ERR_PARSE_ERROR,
-    MAX_BATCH_SIZE,
-    _ALLOWLISTED_TOOLS,
-    handle_request,
-    handle_request_async,
-    run_stdio_loop,
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    INVALID_REQUEST,
+    METHOD_NOT_FOUND,
+    PARSE_ERROR,
+    PROTOCOL_VERSION,
+    SERVER_NAME,
+    TOOL_DENIED,
+    UNKNOWN_TOOL,
+    MCPServer,
+    _redact_secrets,
+    run_stdio,
 )
+from talos_agent.tools.registry import Tool, ToolRegistry
+
+# ── Fake registry helpers ─────────────────────────────────────────────────────
 
 
-# ── Helpers ──────────────────────────────────────────────────────────────────
+def _make_tool(
+    name: str,
+    description: str = "test tool",
+    parameters: dict | None = None,
+) -> Tool:
+    return Tool(
+        name=name,
+        description=description,
+        fn=lambda **kwargs: {"ok": True, "name": name, "args": kwargs},
+        parameters=parameters or {"type": "object", "properties": {}},
+    )
 
 
-def _make_registry(result: Any = {"ok": True}, *, raises: Exception | None = None) -> MagicMock:
-    """Return a fake ToolRegistry whose execute() coroutine returns *result*."""
-    registry = MagicMock()
-    if raises is not None:
-        registry.execute = AsyncMock(side_effect=raises)
-    else:
-        registry.execute = AsyncMock(return_value=result)
-    return registry
+def _make_registry(tools: list[Tool], execute_result=None) -> ToolRegistry:
+    """Build a fake registry with pre-populated tools and a custom execute."""
+    reg = ToolRegistry()
+    for t in tools:
+        reg._tools[t.name] = t
+    # Override execute to return a canned result or call the real fn.
+    if execute_result is not None:
+
+        async def _fake_execute(name, arguments, **kwargs):
+            if name not in reg._tools:
+                return {"error": f"Unknown tool: {name}"}
+            return execute_result
+
+        reg.execute = _fake_execute  # type: ignore[method-assign]
+    return reg
 
 
-def _valid_tool() -> str:
-    """Return one tool name that is on the allowlist."""
-    return next(iter(_ALLOWLISTED_TOOLS))
+# ══════════════════════════════════════════════════════════════════════════════
+# initialize / handshake
+# ══════════════════════════════════════════════════════════════════════════════
 
 
-def _rpc(method: str, params: dict | None = None, *, request_id: Any = 1) -> dict:
-    obj: dict = {"jsonrpc": "2.0", "method": method, "id": request_id}
-    if params is not None:
-        obj["params"] = params
-    return obj
-
-
-def _notification(method: str, params: dict | None = None) -> dict:
-    """A JSON-RPC notification (no id field)."""
-    obj: dict = {"jsonrpc": "2.0", "method": method}
-    if params is not None:
-        obj["params"] = params
-    return obj
-
-
-# ── Single-request baseline (must not regress) ───────────────────────────────
-
-
-class TestSingleRequestBaseline:
-    def test_valid_single_request_returns_result(self):
-        registry = _make_registry({"balance": 42})
-        tool = _valid_tool()
-        response = handle_request(_rpc(tool, request_id=7), registry)
-        assert response["id"] == 7
-        assert response["result"] == {"balance": 42}
-        assert "error" not in response
-
-    def test_method_not_found_returns_error(self):
-        registry = _make_registry()
-        response = handle_request(_rpc("not_a_real_tool", request_id=3), registry)
-        assert response["error"]["code"] == ERR_METHOD_NOT_FOUND
-
-    def test_wrong_jsonrpc_version(self):
-        registry = _make_registry()
-        req = {"jsonrpc": "1.0", "method": _valid_tool(), "id": 1}
-        response = handle_request(req, registry)
-        assert response["error"]["code"] == ERR_INVALID_REQUEST
-
-    def test_top_level_string_returns_invalid_request(self):
-        registry = _make_registry()
-        response = handle_request("hello", registry)
-        assert response["error"]["code"] == ERR_INVALID_REQUEST
-
-    def test_top_level_number_returns_invalid_request(self):
-        registry = _make_registry()
-        response = handle_request(42, registry)
-        assert response["error"]["code"] == ERR_INVALID_REQUEST
-
-    def test_notification_returns_none(self):
-        registry = _make_registry()
-        result = handle_request(_notification(_valid_tool()), registry)
-        assert result is None
-
-    def test_params_non_dict_returns_invalid_params(self):
-        registry = _make_registry()
-        req = {"jsonrpc": "2.0", "method": _valid_tool(), "id": 1, "params": ["list", "params"]}
-        response = handle_request(req, registry)
-        assert response["error"]["code"] == ERR_INVALID_PARAMS
-
-
-# ── Batch: empty array ───────────────────────────────────────────────────────
-
-
-class TestBatchEmptyArray:
-    def test_sync_empty_batch_returns_invalid_request_error(self):
-        registry = _make_registry()
-        response = handle_request([], registry)
-        assert isinstance(response, dict), "empty batch must return an error object, not a list"
-        assert response["error"]["code"] == ERR_INVALID_REQUEST
-        assert response["id"] is None
+class TestInitialize:
+    @pytest.mark.asyncio
+    async def test_initialize_returns_server_info(self):
+        reg = _make_registry([])
+        server = MCPServer(registry=reg)
+        resp = await server.handle_request_async(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05"},
+            }
+        )
+        assert resp["jsonrpc"] == "2.0"
+        assert resp["id"] == 1
+        result = resp["result"]
+        assert result["protocolVersion"] == PROTOCOL_VERSION
+        assert result["serverInfo"]["name"] == SERVER_NAME
+        assert "capabilities" in result
 
     @pytest.mark.asyncio
-    async def test_async_empty_batch_returns_invalid_request_error(self):
-        registry = _make_registry()
-        response = await handle_request_async([], registry)
-        assert isinstance(response, dict)
-        assert response["error"]["code"] == ERR_INVALID_REQUEST
-        assert response["id"] is None
-
-
-# ── Batch: size cap ──────────────────────────────────────────────────────────
-
-
-class TestBatchSizeCap:
-    def _make_batch(self, size: int) -> list:
-        tool = _valid_tool()
-        return [_rpc(tool, request_id=i) for i in range(size)]
-
-    def test_sync_batch_at_limit_succeeds(self):
-        registry = _make_registry({"ok": True})
-        batch = self._make_batch(MAX_BATCH_SIZE)
-        response = handle_request(batch, registry)
-        assert isinstance(response, list)
-        assert len(response) == MAX_BATCH_SIZE
-
-    def test_sync_batch_over_limit_returns_error(self):
-        registry = _make_registry()
-        batch = self._make_batch(MAX_BATCH_SIZE + 1)
-        response = handle_request(batch, registry)
-        assert isinstance(response, dict)
-        assert response["error"]["code"] == ERR_INVALID_REQUEST
+    async def test_initialized_notification_no_response(self):
+        reg = _make_registry([])
+        server = MCPServer(registry=reg)
+        resp = await server.handle_request_async(
+            {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        )
+        assert resp is None
 
     @pytest.mark.asyncio
-    async def test_async_batch_over_limit_returns_error(self):
-        registry = _make_registry()
-        batch = self._make_batch(MAX_BATCH_SIZE + 1)
-        response = await handle_request_async(batch, registry)
-        assert isinstance(response, dict)
-        assert response["error"]["code"] == ERR_INVALID_REQUEST
+    async def test_ping_returns_empty(self):
+        reg = _make_registry([])
+        server = MCPServer(registry=reg)
+        resp = await server.handle_request_async(
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+        )
+        assert resp["result"] == {}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# tools/list
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+class TestToolsList:
+    @pytest.mark.asyncio
+    async def test_list_returns_only_allowlisted_tools(self):
+        allowed = _make_tool("discover_services", "Discover services")
+        blocked = _make_tool("transfer_xlm", "Transfer XLM")
+        reg = _make_registry([allowed, blocked])
+        server = MCPServer(registry=reg, allowlist=frozenset({"discover_services"}))
+        resp = await server.handle_request_async(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        )
+        tools = resp["result"]["tools"]
+        assert len(tools) == 1
+        assert tools[0]["name"] == "discover_services"
+        assert "inputSchema" in tools[0]
 
     @pytest.mark.asyncio
-    async def test_async_batch_at_limit_succeeds(self):
-        registry = _make_registry({"ok": True})
-        batch = self._make_batch(MAX_BATCH_SIZE)
-        response = await handle_request_async(batch, registry)
-        assert isinstance(response, list)
-        assert len(response) == MAX_BATCH_SIZE
-
-
-# ── Batch: notification omission ─────────────────────────────────────────────
-
-
-class TestBatchNotificationOmission:
-    def test_notifications_omitted_from_response(self):
-        registry = _make_registry({"done": True})
-        tool = _valid_tool()
-        batch = [
-            _rpc(tool, request_id=1),
-            _notification(tool),          # must be omitted
-            _rpc(tool, request_id=2),
-        ]
-        response = handle_request(batch, registry)
-        assert isinstance(response, list)
-        ids = [r["id"] for r in response]
-        assert 1 in ids
-        assert 2 in ids
-        # Notifications have no id: none of the response entries should have id=None
-        # originating from a notification (they all have explicit ids 1 and 2 here)
-        assert len(response) == 2
+    async def test_list_uses_default_allowlist(self):
+        allowed = _make_tool("get_xlm_balance")
+        blocked = _make_tool("transfer_xlm")
+        reg = _make_registry([allowed, blocked])
+        server = MCPServer(registry=reg)  # default allowlist
+        resp = await server.handle_request_async(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        )
+        names = [t["name"] for t in resp["result"]["tools"]]
+        assert "get_xlm_balance" in names
+        assert "transfer_xlm" not in names
 
     @pytest.mark.asyncio
-    async def test_async_notifications_omitted_from_response(self):
-        registry = _make_registry({"done": True})
-        tool = _valid_tool()
-        batch = [
-            _rpc(tool, request_id=10),
-            _notification(tool),
-        ]
-        response = await handle_request_async(batch, registry)
-        assert isinstance(response, list)
-        assert len(response) == 1
-        assert response[0]["id"] == 10
+    async def test_default_allowlist_includes_reconciliation(self):
+        reconciliation = _make_tool("reconcile_purchases")
+        reg = _make_registry([reconciliation])
+        server = MCPServer(registry=reg)
 
-    def test_notification_only_batch_returns_none(self):
-        """A batch with only notifications must produce no response (None)."""
-        registry = _make_registry()
-        tool = _valid_tool()
-        batch = [_notification(tool), _notification(tool)]
-        result = handle_request(batch, registry)
-        assert result is None
+        resp = await server.handle_request_async(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        )
+
+        names = [tool["name"] for tool in resp["result"]["tools"]]
+        assert "reconcile_purchases" in names
 
     @pytest.mark.asyncio
-    async def test_async_notification_only_batch_returns_none(self):
-        registry = _make_registry()
-        tool = _valid_tool()
-        batch = [_notification(tool)]
-        result = await handle_request_async(batch, registry)
-        assert result is None
+    async def test_list_empty_when_no_tools_match(self):
+        reg = _make_registry([_make_tool("transfer_xlm")])
+        server = MCPServer(registry=reg, allowlist=frozenset({"discover_services"}))
+        resp = await server.handle_request_async(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        )
+        assert resp["result"]["tools"] == []
 
 
-# ── Batch: valid mixed requests ──────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+# tools/call — allowlisted
+# ══════════════════════════════════════════════════════════════════════════════
 
 
-class TestBatchMixedRequests:
-    def test_sync_batch_multiple_requests_all_succeed(self):
-        registry = _make_registry({"value": 1})
-        tool = _valid_tool()
-        batch = [_rpc(tool, request_id=i) for i in range(3)]
-        response = handle_request(batch, registry)
-        assert isinstance(response, list)
-        assert len(response) == 3
-        returned_ids = {r["id"] for r in response}
-        assert returned_ids == {0, 1, 2}
+class TestToolsCallAllowlisted:
+    @pytest.mark.asyncio
+    async def test_call_allowlisted_tool_succeeds(self):
+        tool = _make_tool("get_xlm_balance", "Get XLM balance")
+        reg = _make_registry([tool])
+        server = MCPServer(registry=reg, allowlist=frozenset({"get_xlm_balance"}))
+        resp = await server.handle_request_async(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "get_xlm_balance", "arguments": {}},
+            }
+        )
+        result = resp["result"]
+        assert result["isError"] is False
+        assert len(result["content"]) == 1
+        assert result["content"][0]["type"] == "text"
+        payload = json.loads(result["content"][0]["text"])
+        assert payload["ok"] is True
 
     @pytest.mark.asyncio
-    async def test_async_batch_multiple_requests_all_succeed(self):
-        registry = _make_registry({"value": 2})
-        tool = _valid_tool()
-        batch = [_rpc(tool, request_id=i) for i in range(5)]
-        response = await handle_request_async(batch, registry)
-        assert isinstance(response, list)
-        assert len(response) == 5
+    async def test_call_with_arguments(self):
+        tool = _make_tool(
+            "discover_services",
+            parameters={
+                "type": "object",
+                "properties": {"target": {"type": "string"}},
+            },
+        )
+        reg = _make_registry([tool])
+        server = MCPServer(registry=reg, allowlist=frozenset({"discover_services"}))
+        resp = await server.handle_request_async(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "discover_services",
+                    "arguments": {"target": "marketing"},
+                },
+            }
+        )
+        payload = json.loads(resp["result"]["content"][0]["text"])
+        assert payload["args"]["target"] == "marketing"
 
-    def test_batch_with_method_not_found_returns_error_entry(self):
-        registry = _make_registry({"ok": True})
-        tool = _valid_tool()
-        batch = [
-            _rpc(tool, request_id=1),
-            _rpc("nonexistent_tool", request_id=2),
-        ]
-        response = handle_request(batch, registry)
-        assert isinstance(response, list)
-        assert len(response) == 2
-        by_id = {r["id"]: r for r in response}
-        assert "result" in by_id[1]
-        assert by_id[2]["error"]["code"] == ERR_METHOD_NOT_FOUND
 
-    def test_batch_with_invalid_request_entry_returns_error_for_that_entry(self):
-        """A non-dict inside a batch gets an invalid-request error."""
-        registry = _make_registry({"ok": True})
-        tool = _valid_tool()
-        batch = [
-            _rpc(tool, request_id=1),
-            "not an object",
-        ]
-        response = handle_request(batch, registry)
-        assert isinstance(response, list)
-        # The valid request and the invalid-request error both appear
-        assert len(response) == 2
-        # The string entry produces an error with id=None
-        errors = [r for r in response if "error" in r]
-        assert len(errors) == 1
-        assert errors[0]["error"]["code"] == ERR_INVALID_REQUEST
+# ══════════════════════════════════════════════════════════════════════════════
+# tools/call — non-allowlisted
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+class TestToolsCallNonAllowlisted:
+    @pytest.mark.asyncio
+    async def test_call_non_allowlisted_returns_unknown_tool(self):
+        tool = _make_tool("transfer_xlm")
+        reg = _make_registry([tool])
+        server = MCPServer(registry=reg, allowlist=frozenset({"discover_services"}))
+        resp = await server.handle_request_async(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "transfer_xlm", "arguments": {}},
+            }
+        )
+        assert resp["error"]["code"] == UNKNOWN_TOOL
+        assert "not in the MCP allowlist" in resp["error"]["message"]
+        assert "transfer_xlm" in resp["error"]["message"]
 
     @pytest.mark.asyncio
-    async def test_async_batch_with_invalid_request_entry(self):
-        registry = _make_registry({"ok": True})
-        tool = _valid_tool()
-        batch = [_rpc(tool, request_id=1), 99]
-        response = await handle_request_async(batch, registry)
-        assert isinstance(response, list)
-        assert len(response) == 2
-        errors = [r for r in response if "error" in r]
-        assert errors[0]["error"]["code"] == ERR_INVALID_REQUEST
+    async def test_call_missing_name_returns_invalid_params(self):
+        reg = _make_registry([])
+        server = MCPServer(registry=reg)
+        resp = await server.handle_request_async(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"arguments": {}},
+            },
+        )
+        assert resp["error"]["code"] == INVALID_PARAMS
 
 
-# ── Batch: allowlist enforcement ─────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+# tools/call — policy / permission denial
+# ══════════════════════════════════════════════════════════════════════════════
 
 
-class TestBatchAllowlist:
-    def test_disallowed_tool_in_batch_returns_method_not_found(self):
-        registry = _make_registry()
-        batch = [_rpc("send_funds_hack", request_id=5)]
-        response = handle_request(batch, registry)
-        assert isinstance(response, list)
-        assert response[0]["error"]["code"] == ERR_METHOD_NOT_FOUND
-
-    def test_disallowed_notification_in_batch_is_silently_dropped(self):
-        """Notifications for disallowed methods produce no response entry."""
-        registry = _make_registry()
-        batch = [_notification("delete_everything")]
-        result = handle_request(batch, registry)
-        assert result is None
-
-
-# ── Batch: tool execution error ──────────────────────────────────────────────
-
-
-class TestBatchToolError:
-    def test_tool_exception_returns_internal_error_for_that_entry(self):
-        registry = _make_registry(raises=RuntimeError("boom"))
-        tool = _valid_tool()
-        batch = [_rpc(tool, request_id=1)]
-        response = handle_request(batch, registry)
-        assert isinstance(response, list)
-        assert response[0]["error"]["code"] == ERR_INTERNAL_ERROR
+class TestToolsCallPolicyDenial:
+    @pytest.mark.asyncio
+    async def test_policy_denial_returns_tool_denied(self):
+        tool = _make_tool("purchase_service")
+        reg = _make_registry(
+            [tool],
+            execute_result={
+                "error": "Policy denied this action",
+                "policy_decision": "deny",
+                "evidence": ["Budget exceeded"],
+            },
+        )
+        server = MCPServer(registry=reg, allowlist=frozenset({"purchase_service"}))
+        resp = await server.handle_request_async(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "purchase_service", "arguments": {"price": 999}},
+            }
+        )
+        assert resp["error"]["code"] == TOOL_DENIED
+        assert "Policy denied" in resp["error"]["message"]
+        assert resp["error"]["data"]["policy_decision"] == "deny"
 
     @pytest.mark.asyncio
-    async def test_async_tool_exception_returns_internal_error(self):
-        registry = _make_registry(raises=ValueError("bad value"))
-        tool = _valid_tool()
-        batch = [_rpc(tool, request_id=99)]
-        response = await handle_request_async(batch, registry)
-        assert isinstance(response, list)
-        assert response[0]["error"]["code"] == ERR_INTERNAL_ERROR
+    async def test_permission_denial_returns_tool_denied(self):
+        tool = _make_tool("transfer_xlm")
+        reg = _make_registry(
+            [tool],
+            execute_result={
+                "error": "Permission denied: wallet.transfer not granted",
+                "code": "PERMISSION_DENIED",
+                "tool": "transfer_xlm",
+            },
+        )
+        server = MCPServer(registry=reg, allowlist=frozenset({"transfer_xlm"}))
+        resp = await server.handle_request_async(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "transfer_xlm", "arguments": {}},
+            }
+        )
+        assert resp["error"]["code"] == TOOL_DENIED
 
 
-# ── Stdio loop ───────────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+# Secret redaction
+# ══════════════════════════════════════════════════════════════════════════════
 
 
-class TestStdioLoop:
-    def test_parse_error_on_malformed_json(self, monkeypatch, capsys):
-        import io
+class TestSecretRedaction:
+    def test_redact_openai_key(self):
+        result = _redact_secrets({"key": "sk-abc123def456ghi789jkl012mno345pqr"})
+        assert "[REDACTED]" in result["key"]
 
-        registry = _make_registry()
-        monkeypatch.setattr("sys.stdin", io.StringIO("not valid json\n"))
-        run_stdio_loop(registry)
-        out = capsys.readouterr().out
-        import json
+    def test_redact_stellar_secret(self):
+        secret = "S" + "A" * 55
+        result = _redact_secrets({"secret": secret})
+        assert "[REDACTED]" in result["secret"]
 
-        resp = json.loads(out.strip())
-        assert resp["error"]["code"] == ERR_PARSE_ERROR
+    def test_redact_nested(self):
+        secret = "sk-" + "a" * 30
+        result = _redact_secrets({"data": {"nested": {"key": secret}}})
+        assert "[REDACTED]" in result["data"]["nested"]["key"]
 
-    def test_valid_single_request_written_to_stdout(self, monkeypatch, capsys):
-        import io
-        import json
+    def test_redact_list(self):
+        secret = "sk-" + "b" * 30
+        result = _redact_secrets([secret, "clean"])
+        assert "[REDACTED]" in result[0]
+        assert result[1] == "clean"
 
-        registry = _make_registry({"result": "ok"})
-        tool = _valid_tool()
-        line = json.dumps(_rpc(tool, request_id=42)) + "\n"
-        monkeypatch.setattr("sys.stdin", io.StringIO(line))
-        run_stdio_loop(registry)
-        out = capsys.readouterr().out
-        resp = json.loads(out.strip())
-        assert resp["id"] == 42
-        assert resp["result"] == {"result": "ok"}
+    def test_non_string_unchanged(self):
+        assert _redact_secrets(42) == 42
+        assert _redact_secrets(True) is True
+        assert _redact_secrets(None) is None
 
-    def test_notification_produces_no_output(self, monkeypatch, capsys):
-        import io
-        import json
+    @pytest.mark.asyncio
+    async def test_secrets_redacted_in_tool_output(self):
+        tool = _make_tool("get_config")
+        secret = "sk-" + "x" * 30
+        reg = _make_registry([tool], execute_result={"api_key": secret, "balance": 100})
+        server = MCPServer(registry=reg, allowlist=frozenset({"get_config"}))
+        resp = await server.handle_request_async(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "get_config", "arguments": {}},
+            }
+        )
+        payload = json.loads(resp["result"]["content"][0]["text"])
+        assert "[REDACTED]" in payload["api_key"]
+        assert payload["balance"] == 100
 
-        registry = _make_registry()
-        tool = _valid_tool()
-        line = json.dumps(_notification(tool)) + "\n"
-        monkeypatch.setattr("sys.stdin", io.StringIO(line))
-        run_stdio_loop(registry)
-        out = capsys.readouterr().out
-        assert out.strip() == ""
 
-    def test_batch_written_as_array_to_stdout(self, monkeypatch, capsys):
-        import io
-        import json
+# ══════════════════════════════════════════════════════════════════════════════
+# Error handling
+# ══════════════════════════════════════════════════════════════════════════════
 
-        registry = _make_registry({"ok": True})
-        tool = _valid_tool()
-        batch = [_rpc(tool, request_id=i) for i in range(2)]
-        line = json.dumps(batch) + "\n"
-        monkeypatch.setattr("sys.stdin", io.StringIO(line))
-        run_stdio_loop(registry)
-        out = capsys.readouterr().out
-        resp = json.loads(out.strip())
-        assert isinstance(resp, list)
-        assert len(resp) == 2
+
+class TestErrorHandling:
+    @pytest.mark.asyncio
+    async def test_unknown_method(self):
+        reg = _make_registry([])
+        server = MCPServer(registry=reg)
+        resp = await server.handle_request_async(
+            {"jsonrpc": "2.0", "id": 1, "method": "foo/bar"}
+        )
+        assert resp["error"]["code"] == METHOD_NOT_FOUND
+
+    @pytest.mark.asyncio
+    async def test_missing_method(self):
+        reg = _make_registry([])
+        server = MCPServer(registry=reg)
+        resp = await server.handle_request_async({"jsonrpc": "2.0", "id": 1})
+        assert resp["error"]["code"] == INVALID_REQUEST
+
+    @pytest.mark.asyncio
+    async def test_internal_error_caught(self):
+        reg = _make_registry([])
+        server = MCPServer(registry=reg)
+
+        # Force an internal error by monkey-patching _handle_tools_list
+        def _boom():
+            raise RuntimeError("boom")
+
+        server._handle_tools_list = _boom  # type: ignore[method-assign]
+
+        resp = await server.handle_request_async(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        )
+        assert resp["error"]["code"] == INTERNAL_ERROR
+        assert "boom" in resp["error"]["message"]
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Stdio run loop
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+class TestStdioRunLoop:
+    @pytest.mark.asyncio
+    async def test_stdio_processes_multiple_requests(self):
+        tool = _make_tool("get_xlm_balance")
+        reg = _make_registry([tool])
+        server = MCPServer(registry=reg, allowlist=frozenset({"get_xlm_balance"}))
+
+        # Simulate a client sending multiple JSON-RPC lines.
+        stdin = io.StringIO(
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+            + "\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            + "\n"
+            + json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "get_xlm_balance", "arguments": {}},
+                }
+            )
+            + "\n"
+        )
+        stdout = io.StringIO()
+
+        await run_stdio(server, stdin=stdin, stdout=stdout)
+
+        lines = [json.loads(ln) for ln in stdout.getvalue().strip().splitlines()]
+        assert len(lines) == 3
+        assert lines[0]["id"] == 1
+        assert lines[0]["result"] == {}
+        assert lines[1]["id"] == 2
+        assert len(lines[1]["result"]["tools"]) == 1
+        assert lines[2]["id"] == 3
+        assert lines[2]["result"]["isError"] is False
+
+    @pytest.mark.asyncio
+    async def test_stdio_handles_invalid_json(self):
+        reg = _make_registry([])
+        server = MCPServer(registry=reg)
+        stdin = io.StringIO("not valid json\n")
+        stdout = io.StringIO()
+
+        await run_stdio(server, stdin=stdin, stdout=stdout)
+
+        lines = [json.loads(ln) for ln in stdout.getvalue().strip().splitlines()]
+        assert lines[0]["error"]["code"] == PARSE_ERROR
+
+    @pytest.mark.asyncio
+    async def test_stdio_skips_notifications(self):
+        reg = _make_registry([])
+        server = MCPServer(registry=reg)
+        stdin = io.StringIO(
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            + "\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+            + "\n"
+        )
+        stdout = io.StringIO()
+
+        await run_stdio(server, stdin=stdin, stdout=stdout)
+
+        lines = [json.loads(ln) for ln in stdout.getvalue().strip().splitlines()]
+        # Only the ping response, not the notification.
+        assert len(lines) == 1
+        assert lines[0]["id"] == 1
+
+    @pytest.mark.asyncio
+    async def test_stdio_on_line_callback(self):
+        reg = _make_registry([])
+        server = MCPServer(registry=reg)
+        stdin = io.StringIO(
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n"
+        )
+        stdout = io.StringIO()
+        captured: list[str] = []
+
+        await run_stdio(server, stdin=stdin, stdout=stdout, on_line=captured.append)
+
+        assert len(captured) == 1
+        parsed = json.loads(captured[0])
+        assert parsed["id"] == 1
+
+    @pytest.mark.asyncio
+    async def test_stdio_handles_empty_lines(self):
+        reg = _make_registry([])
+        server = MCPServer(registry=reg)
+        stdin = io.StringIO(
+            "\n\n" + json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n\n"
+        )
+        stdout = io.StringIO()
+
+        await run_stdio(server, stdin=stdin, stdout=stdout)
+
+        lines = [json.loads(ln) for ln in stdout.getvalue().strip().splitlines()]
+        assert len(lines) == 1

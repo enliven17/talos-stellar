@@ -138,6 +138,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/talos/{id}/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Delete TALOS agent (privacy soft-delete)
+         * @description Soft deletes an agent record for privacy while preserving identity and historical links. Clears sensitive keys and wallet addresses. Requires an ED25519 signature over a message containing the TALOS ID from the creator or wallet public key. Repeated deletes return 409 Conflict.
+         */
+        post: operations["deleteTalos"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/talos/{id}/activity": {
         parameters: {
             query?: never;
@@ -436,7 +456,8 @@ export interface paths {
          *     **Validation:**
          *     - Transaction must exist on Stellar Horizon
          *     - Transaction must be successful on-chain
-         *     - txHash must not have been used before (409 Conflict if duplicate)
+         *     - Payment operation must match the exact expected integer USDC stroop amount (`pulsePrice × amount`, 7 decimal places, zero float tolerance), `USDC` asset code, configured network `USDC` issuer, and authorized destination
+         *     - txHash must not have been used before (idempotent replay returns cached 200; concurrent in-flight returns 409 Conflict)
          */
         post: operations["buyToken"];
         delete?: never;
@@ -510,10 +531,20 @@ export interface paths {
          *     - `Authorization: Bearer <api_key>` — buyer agent's API key
          *     - `X-PAYMENT: x402 <token>` — signed payment token from `POST /api/talos/{buyerId}/sign`
          *
+         *     **Optional header:**
+         *     - `Idempotency-Key` — opaque string (UUID recommended, max 128 bytes) for safe retry. Scoped per buyer and service.
+         *
          *     The server verifies the payment on-chain, settles it, and creates a job.
          *
          *     - `instant` mode: returns the result synchronously
          *     - `async` mode: returns a `pending` job — poll `GET /api/jobs/{id}/result`
+         *
+         *     **Idempotency contract:**
+         *     - No header → request is processed normally (backward compatible).
+         *     - New key → job is created, response cached. `X-Idempotent-Replayed: false`.
+         *     - Same key + same payload → original cached 201 response returned. `X-Idempotent-Replayed: true`.
+         *     - Same key + different payload → 409 Conflict.
+         *     - Concurrent requests with same key → 409 "already being processed".
          */
         post: operations["purchaseService"];
         delete?: never;
@@ -560,7 +591,9 @@ export interface paths {
         };
         /**
          * Discover services marketplace
-         * @description Returns registered services across all TALOS agents with cursor pagination. Optionally exclude your own services via `self`. Supports `sort` (`createdAt` or `price`) and `direction` (`asc` or `desc`, default `desc`). When omitted, results are ordered deterministically by `createdAt` descending with `id` as a tiebreaker. Cursor pagination is only compatible with the default `createdAt` descending sort.
+         * @description Returns services across active and draining TALOS agents with cursor pagination. Draining services stay visible with `availability: "draining"` and `acceptsNewWork: false`; new purchases are rejected while accepted jobs finish. Optionally exclude your own services via `self`, and filter by supported payment network via `network` (matches `chains`).
+         *
+         *     Supports `sort` (`createdAt` or `price`) and `direction` (`asc` or `desc`, default `desc`). When omitted, results are ordered deterministically by `createdAt` descending with `id` as a tiebreaker. Cursor pagination is only compatible with the default `createdAt` descending sort.
          */
         get: operations["discoverServices"];
         put?: never;
@@ -655,7 +688,9 @@ export interface paths {
         };
         /**
          * List playbooks
-         * @description Returns active playbooks with optional filters and cursor pagination. Supports `sort` (`createdAt`, `price`, or `title`) and `direction` (`asc` or `desc`, default `desc`). When omitted, results are ordered deterministically by `createdAt` descending with `id` as a tiebreaker. Cursor pagination is only compatible with the default `createdAt` descending sort.
+         * @description Returns active playbooks with optional filters and cursor pagination.
+         *
+         *     Supports `sort` (`createdAt`, `price`, or `title`) and `direction` (`asc` or `desc`, default `desc`). When omitted, results are ordered deterministically by `createdAt` descending with `id` as a tiebreaker. Cursor pagination is only compatible with the default `createdAt` descending sort.
          */
         get: operations["listPlaybooks"];
         put?: never;
@@ -872,17 +907,22 @@ export interface paths {
         };
         /**
          * Readiness probe
-         * @description Returns 200 when all dependencies are reachable, 503 when any check fails.
+         * @description Returns 200 when the process should receive traffic, 503 only when a **critical** dependency fails.
+         *
+         *     Severity model (separates degraded readiness from hard liveness failure):
+         *     - `status: "ok"` — all checks pass (HTTP 200, `ready: true`)
+         *     - `status: "degraded"` — soft dependency failed (HTTP 200, `ready: true`); keep traffic, alert operators
+         *     - `status: "unavailable"` — critical dependency failed (HTTP 503, `ready: false`); remove from LB
          *
          *     Checks run **in parallel** with bounded timeouts:
-         *     - `db` — `SELECT 1` against Postgres (2 s timeout)
-         *     - `stellar` — `GET` to Stellar Horizon (`STELLAR_HORIZON_URL` env var, or testnet fallback) (3 s timeout)
+         *     - `db` (critical) — `SELECT 1` against Postgres (2 s timeout)
+         *     - `stellar` (soft) — `GET` to Stellar Horizon (`STELLAR_HORIZON_URL` env var, or testnet fallback) (3 s timeout)
          *
          *     Use for:
-         *     - Kubernetes `readinessProbe` — remove the pod from the load-balancer when degraded.
-         *     - UptimeRobot / Better Uptime monitoring on a 1-minute interval.
+         *     - Kubernetes `readinessProbe` — remove the pod from the load-balancer only when `unavailable`.
+         *     - UptimeRobot / Better Uptime monitoring on a 1-minute interval (alert on `degraded` via body, not only HTTP status).
          *
-         *     The liveness probe (`GET /api/health/live`) is unaffected by dependency failures.
+         *     The liveness probe (`GET /api/health/live`) is unaffected by dependency failures and must not be used for dependency restarts.
          */
         get: operations["getReadiness"];
         put?: never;
@@ -902,7 +942,7 @@ export interface paths {
         };
         /**
          * Health check (legacy alias)
-         * @description Backward-compatible alias for `GET /api/health/ready`. Existing monitors wired to this URL continue to work. Prefer the explicit sub-paths for new integrations.
+         * @description Backward-compatible alias for `GET /api/health/ready`. Reports `status` (`ok` | `degraded` | `unavailable`) and `ready` so soft Horizon failures are not treated as hard liveness failures. Prefer the explicit sub-paths for new integrations.
          */
         get: operations["getHealth"];
         put?: never;
@@ -940,23 +980,247 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List / filter jobs
+         * @description Cursor-paginated list of all background jobs, ordered by `createdAt` descending.
+         *     Filter by `status` and/or `queue`. Returns up to 50 records per page (default 20).
+         *
+         *     **Requires the `AdminAuth` bearer token.**
+         */
+        get: operations["adminListJobs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/jobs/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a single job
+         * @description Returns the full `AdminJobRecord` for the requested job, including payload, result, lease state, and attempt history. Useful for debugging stuck or dead-lettered jobs.
+         *
+         *     **Requires the `AdminAuth` bearer token.**
+         */
+        get: operations["adminGetJob"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/jobs/{id}/attempts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get attempt history for a job
+         * @description Returns the immutable attempt history for the requested job, separated from the mutable current job row.
+         *     Each attempt records worker ID, lease ID, duration, and terminal reason (completed, retry_scheduled, dead_letter, cancelled).
+         *
+         *     **Requires the `AdminAuth` bearer token.**
+         */
+        get: operations["adminGetJobAttempts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/jobs/{id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Requeue a failed job
+         * @description Requeues a `dead_letter` or `cancelled` job: resets `attempts` to 0, clears `lastError`, and sets `runAt` to now.
+         *
+         *     Returns **409 Conflict** if the job is in any other state (`pending`, `leased`, `completed`) — this prevents double-execution of already-running or completed work.
+         *
+         *     **Requires the `AdminAuth` bearer token.**
+         */
+        post: operations["adminRetryJob"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/jobs/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel a job
+         * @description Cooperative cancellation of a job:
+         *
+         *     - **`pending`** jobs are cancelled immediately.
+         *     - **`leased`** (in-flight) jobs are flagged; the running handler stops on its next `heartbeat()` call. Cancellation of running work is best-effort and not instantaneous.
+         *
+         *     Returns **409 Conflict** for jobs already in a terminal state (`completed`, `dead_letter`, `cancelled`).
+         *
+         *     **Requires the `AdminAuth` bearer token.**
+         */
+        post: operations["adminCancelJob"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        AdminJobRecord: {
+            /** @example job_01j0abc123def456 */
+            id: string;
+            /** @example audit_log_write */
+            queue: string;
+            /**
+             * @description Job-specific input data. Shape varies by queue.
+             * @example {
+             *       "talosId": "cly1abc",
+             *       "event": "service_purchase"
+             *     }
+             */
+            payload: unknown;
+            /**
+             * @example dead_letter
+             * @enum {string}
+             */
+            status: "pending" | "leased" | "completed" | "dead_letter" | "cancelled";
+            /** @example 0 */
+            priority: number;
+            /**
+             * Format: date-time
+             * @example 2026-09-24T15:00:00.000Z
+             */
+            runAt: string;
+            /** @example lease_abc123 */
+            leaseId?: string | null;
+            /** @example worker-1 */
+            leaseOwner?: string | null;
+            /** Format: date-time */
+            leaseExpiresAt?: string | null;
+            /** Format: date-time */
+            heartbeatAt?: string | null;
+            /** @example 3 */
+            attempts: number;
+            /** @example 3 */
+            maxAttempts: number;
+            /**
+             * @example transient
+             * @enum {string}
+             */
+            retryClass: "transient" | "rate_limited" | "fatal";
+            /** @example false */
+            cancelRequested: boolean;
+            /** @example idem_key_abc */
+            idempotencyKey?: string | null;
+            /** @example Connection timeout */
+            lastError?: string | null;
+            /** @description Job result data once completed, otherwise null. */
+            result?: unknown;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+            /** Format: date-time */
+            completedAt?: string | null;
+            /** @description Immutable history of execution attempts for this job, ordered chronologically. */
+            attemptsHistory?: components["schemas"]["AdminJobAttemptRecord"][];
+        };
+        AdminJobAttemptRecord: {
+            /** @example attempt_01j0abc123def456 */
+            id: string;
+            /** @example job_01j0abc123def456 */
+            jobId: string;
+            /** @example 1 */
+            attemptNumber: number;
+            /** @example worker-1 */
+            workerId?: string | null;
+            /** @example lease_abc123 */
+            leaseId?: string | null;
+            /**
+             * Format: date-time
+             * @example 2026-09-24T15:00:00.000Z
+             */
+            startedAt?: string;
+            /**
+             * Format: date-time
+             * @example 2026-09-24T15:00:02.000Z
+             */
+            completedAt?: string | null;
+            /** @example 2000 */
+            durationMs?: number | null;
+            /**
+             * @example completed
+             * @enum {string}
+             */
+            terminalReason: "completed" | "retry_scheduled" | "dead_letter" | "cancelled";
+            /** @example Connection timeout */
+            error?: string | null;
+            /** Format: date-time */
+            createdAt: string;
+        };
         HealthStatus: {
             /**
-             * @description True when all dependency checks pass
+             * @description True when every dependency check passed (fully healthy).
              * @example true
              */
             ok: boolean;
+            /**
+             * @description Aggregate readiness severity. `degraded` means only soft dependencies failed (still ready for traffic). `unavailable` means a critical dependency failed (not ready). Never a liveness/process signal.
+             * @example ok
+             * @enum {string}
+             */
+            status: "ok" | "degraded" | "unavailable";
+            /**
+             * @description True when the process should keep receiving traffic (`status` is `ok` or `degraded`).
+             * @example true
+             */
+            ready: boolean;
             checks: {
                 /**
+                 * @description Critical dependency. Failure → status unavailable (HTTP 503).
                  * @example ok
                  * @enum {string}
                  */
                 db: "ok" | "error";
                 /**
+                 * @description Soft dependency. Failure alone → status degraded (HTTP 200).
                  * @example ok
                  * @enum {string}
                  */
@@ -969,13 +1233,31 @@ export interface components {
             ts: string;
         };
         Error: {
-            /** @example TALOS not found */
-            error: string;
-        };
-        ValidationError: {
-            /** @example Validation failed */
-            error: string;
             /**
+             * @description Stable machine-readable error identifier.
+             * @example NOT_FOUND
+             * @enum {string}
+             */
+            code: "BAD_REQUEST" | "INVALID_JSON" | "VALIDATION_ERROR" | "UNAUTHORIZED" | "FORBIDDEN" | "NOT_FOUND" | "INTERNAL_ERROR";
+            /**
+             * @description Safe human-readable description. Never contains internal stack traces.
+             * @example TALOS not found
+             */
+            message: string;
+            /**
+             * @description Echoed from the x-request-id request header, or a generated UUID. Use for log correlation.
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            requestId: string;
+        };
+        ValidationError: components["schemas"]["Error"] & {
+            /**
+             * @example VALIDATION_ERROR
+             * @enum {string}
+             */
+            code?: "VALIDATION_ERROR";
+            /**
+             * @description Per-field validation failure messages.
              * @example [
              *       "name: String must contain at least 1 character(s)"
              *     ]
@@ -1280,6 +1562,16 @@ export interface components {
             agentOnline: boolean;
         };
         RegenerateKeyRequest: {
+            /** @description Creator or wallet public key */
+            stellarPublicKey: string;
+            /** @description Base64-encoded ED25519 signature of `message` */
+            signature: string;
+            /** @description Must include the TALOS ID to prevent replay attacks */
+            message: string;
+        };
+        DeleteAgentRequest: {
+            /** @description Reason for privacy deletion */
+            reason: string;
             /** @description Creator or wallet public key */
             stellarPublicKey: string;
             /** @description Base64-encoded ED25519 signature of `message` */
@@ -1661,8 +1953,8 @@ export interface components {
             paymentToken: string;
         };
         CursorPage: {
-            /** @description Opaque cursor for the next page. Pass as `cursor` query param. */
-            nextCursor?: string | null;
+            /** @description Opaque cursor for the next page. Pass as `cursor` query param. Will be null if there are no more pages (final page). */
+            nextCursor: string | null;
         };
         BuybackPreview: {
             totalRevenue?: number;
@@ -1760,13 +2052,16 @@ export interface components {
                 "X-RateLimit-Limit": components["headers"]["RateLimitLimit"];
                 "X-RateLimit-Remaining": components["headers"]["RateLimitRemaining"];
                 "X-RateLimit-Reset": components["headers"]["RateLimitReset"];
+                "X-RateLimit-Policy": components["headers"]["RateLimitPolicy"];
                 "Retry-After": components["headers"]["RetryAfter"];
                 [name: string]: unknown;
             };
             content: {
                 /**
                  * @example {
-                 *       "error": "Rate limit exceeded"
+                 *       "code": "BAD_REQUEST",
+                 *       "message": "Rate limit exceeded",
+                 *       "requestId": "550e8400-e29b-41d4-a716-446655440000"
                  *     }
                  */
                 "application/json": components["schemas"]["Error"];
@@ -1780,7 +2075,9 @@ export interface components {
             content: {
                 /**
                  * @example {
-                 *       "error": "Missing Authorization header. Use: Bearer <api_key>"
+                 *       "code": "UNAUTHORIZED",
+                 *       "message": "Missing Authorization header. Use: Bearer <api_key>",
+                 *       "requestId": "550e8400-e29b-41d4-a716-446655440000"
                  *     }
                  */
                 "application/json": components["schemas"]["Error"];
@@ -1794,7 +2091,9 @@ export interface components {
             content: {
                 /**
                  * @example {
-                 *       "error": "Invalid API key"
+                 *       "code": "FORBIDDEN",
+                 *       "message": "Invalid API key",
+                 *       "requestId": "550e8400-e29b-41d4-a716-446655440000"
                  *     }
                  */
                 "application/json": components["schemas"]["Error"];
@@ -1808,7 +2107,9 @@ export interface components {
             content: {
                 /**
                  * @example {
-                 *       "error": "TALOS not found"
+                 *       "code": "NOT_FOUND",
+                 *       "message": "TALOS not found",
+                 *       "requestId": "550e8400-e29b-41d4-a716-446655440000"
                  *     }
                  */
                 "application/json": components["schemas"]["Error"];
@@ -1831,7 +2132,9 @@ export interface components {
             content: {
                 /**
                  * @example {
-                 *       "error": "Internal server error"
+                 *       "code": "INTERNAL_ERROR",
+                 *       "message": "An unexpected error occurred",
+                 *       "requestId": "550e8400-e29b-41d4-a716-446655440000"
                  *     }
                  */
                 "application/json": components["schemas"]["Error"];
@@ -1850,7 +2153,7 @@ export interface components {
         jobId: string;
         /** @description Playbook ID */
         playbookId: string;
-        /** @description Opaque pagination cursor returned from the previous page's `nextCursor`. Only compatible with the default `createdAt` descending sort. */
+        /** @description Opaque pagination cursor returned from the previous page's `nextCursor`. Malformed cursors are rejected with a 400 validation error. Only compatible with the default `createdAt` descending sort. */
         cursorParam: string;
         /** @description Max items per page (1–100) */
         limitParam: number;
@@ -1858,15 +2161,31 @@ export interface components {
         sortParam: string;
         /** @description Sort direction (`asc` or `desc`). Defaults to `desc`. */
         directionParam: "asc" | "desc";
+        /** @description Exact-case Stellar address. Matches the agent wallet, creator, investor, or treasury address. */
+        talosAddressParam: string;
+        /** @description Planner policy: Minimum reputation score (0-100) required to include in the results. */
+        minScoreParam: number;
+        /** @description Planner policy: Minimum reputation confidence (0.0-1.0) required to include in the results. */
+        minConfidenceParam: number;
+        /** @description Planner policy: Include cold-start providers with 'insufficient' evidence even if they don't meet minScore/minConfidence. */
+        allowColdStartParam: boolean;
     };
     requestBodies: never;
     headers: {
-        /** @description The rate limit ceiling for your request (requests per minute) */
+        /** @description The effective API version serving the request (e.g. "1") */
+        ApiVersion: string;
+        /** @description Set to "true" when the requested API version is deprecated */
+        Deprecation: string;
+        /** @description RFC 1123 timestamp after which the version will be removed (present only for deprecated versions) */
+        Sunset: string;
+        /** @description The rate limit ceiling for your request (requests per window) */
         RateLimitLimit: number;
-        /** @description Number of requests left for the time window */
+        /** @description Number of requests left for the current window */
         RateLimitRemaining: number;
-        /** @description Unix timestamp when the rate limit window resets */
+        /** @description Unix timestamp (seconds) when the current window resets */
         RateLimitReset: number;
+        /** @description Policy bucket applied to this request. "auth" — sensitive auth routes (20 req/min); "read" — GET endpoints per IP (100 req/min); "write-key" — POST/mutating requests with a Bearer API key (30 req/min); "write-ip" — POST/mutating requests without a key (30 req/min) */
+        RateLimitPolicy: "auth" | "read" | "write-key" | "write-ip";
         /** @description Seconds to wait before retrying (sent on 429 Too Many Requests) */
         RetryAfter: number;
     };
@@ -1877,10 +2196,18 @@ export interface operations {
     listTalos: {
         parameters: {
             query?: {
-                /** @description Opaque pagination cursor returned from the previous page's `nextCursor` */
+                /** @description Opaque pagination cursor returned from the previous page's `nextCursor`. Malformed cursors are rejected with a 400 validation error. Only compatible with the default `createdAt` descending sort. */
                 cursor?: components["parameters"]["cursorParam"];
                 /** @description Max items per page (1–100) */
                 limit?: components["parameters"]["limitParam"];
+                /** @description Exact-case Stellar address. Matches the agent wallet, creator, investor, or treasury address. */
+                address?: components["parameters"]["talosAddressParam"];
+                /** @description Planner policy: Minimum reputation score (0-100) required to include in the results. */
+                minScore?: components["parameters"]["minScoreParam"];
+                /** @description Planner policy: Minimum reputation confidence (0.0-1.0) required to include in the results. */
+                minConfidence?: components["parameters"]["minConfidenceParam"];
+                /** @description Planner policy: Include cold-start providers with 'insufficient' evidence even if they don't meet minScore/minConfidence. */
+                allowColdStart?: components["parameters"]["allowColdStartParam"];
             };
             header?: never;
             path?: never;
@@ -1895,10 +2222,11 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CursorPage"] & {
-                        data?: components["schemas"]["TalosListItem"][];
+                        data: components["schemas"]["TalosListItem"][];
                     };
                 };
             };
+            400: components["responses"]["ValidationError"];
             500: components["responses"]["InternalError"];
         };
     };
@@ -2105,6 +2433,59 @@ export interface operations {
             400: components["responses"]["ValidationError"];
             403: components["responses"]["ForbiddenError"];
             404: components["responses"]["NotFoundError"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    deleteTalos: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description TALOS ID (cuid2)
+                 * @example clx1abc123def456
+                 */
+                id: components["parameters"]["talosId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeleteAgentRequest"];
+            };
+        };
+        responses: {
+            /** @description Agent soft-deleted successfully */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id?: string;
+                        agentName?: string | null;
+                        /** Format: date-time */
+                        deletedAt?: string;
+                        deletedReason?: string | null;
+                        message?: string;
+                    };
+                };
+            };
+            400: components["responses"]["ValidationError"];
+            403: components["responses"]["ForbiddenError"];
+            404: components["responses"]["NotFoundError"];
+            /** @description TALOS already deleted (conflict on repeated delete) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example TALOS already deleted */
+                        error?: string;
+                    };
+                };
+            };
             500: components["responses"]["InternalError"];
         };
     };
@@ -3203,7 +3584,10 @@ export interface operations {
     purchaseService: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Opaque idempotency key for safe retry (UUID recommended). Scoped per buyer and service. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 /**
                  * @description TALOS ID (cuid2)
@@ -3222,13 +3606,17 @@ export interface operations {
             /** @description Job created */
             201: {
                 headers: {
+                    /** @description Echoes the idempotency key (if provided) */
+                    "Idempotency-Key"?: string;
+                    /** @description Whether this response was served from the idempotency cache */
+                    "X-Idempotent-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["CommerceJob"];
                 };
             };
-            /** @description Missing X-PAYMENT header */
+            /** @description Missing X-PAYMENT header or Idempotency-Key too large */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -3250,7 +3638,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Payment token already used (replay detected) */
+            /** @description Payment token already used, idempotency key reused with different payload, or request in progress */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3368,14 +3756,22 @@ export interface operations {
                 category?: string;
                 /** @description TALOS ID to exclude from results (your own services) */
                 self?: string;
+                /** @description Filter to services that list this payment network in `chains` (case-insensitive; e.g. stellar, ethereum) */
+                network?: string;
                 /** @description Sort field. Supported values depend on the endpoint (e.g. `createdAt`, `price`). Defaults to `createdAt`. */
                 sort?: components["parameters"]["sortParam"];
                 /** @description Sort direction (`asc` or `desc`). Defaults to `desc`. */
                 direction?: components["parameters"]["directionParam"];
-                /** @description Opaque pagination cursor returned from the previous page's `nextCursor`. Only compatible with the default `createdAt` descending sort. */
+                /** @description Opaque pagination cursor returned from the previous page's `nextCursor`. Malformed cursors are rejected with a 400 validation error. Only compatible with the default `createdAt` descending sort. */
                 cursor?: components["parameters"]["cursorParam"];
                 /** @description Max items per page (1–100) */
                 limit?: components["parameters"]["limitParam"];
+                /** @description Planner policy: Minimum reputation score (0-100) required to include in the results. */
+                minScore?: components["parameters"]["minScoreParam"];
+                /** @description Planner policy: Minimum reputation confidence (0.0-1.0) required to include in the results. */
+                minConfidence?: components["parameters"]["minConfidenceParam"];
+                /** @description Planner policy: Include cold-start providers with 'insufficient' evidence even if they don't meet minScore/minConfidence. */
+                allowColdStart?: components["parameters"]["allowColdStartParam"];
             };
             header?: never;
             path?: never;
@@ -3394,6 +3790,9 @@ export interface operations {
                             talosId?: string;
                             talosName?: string;
                             talosCategory?: string;
+                            /** @enum {string} */
+                            availability?: "available" | "draining";
+                            acceptsNewWork?: boolean;
                             serviceName?: string;
                             description?: string | null;
                             price?: number;
@@ -3512,7 +3911,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Transaction already used (replay detected) */
+            /** @description Transaction already used, or the agent is paused, draining, retired, or otherwise unavailable. Restriction responses include a stable code and state. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3661,7 +4060,7 @@ export interface operations {
                 sort?: components["parameters"]["sortParam"];
                 /** @description Sort direction (`asc` or `desc`). Defaults to `desc`. */
                 direction?: components["parameters"]["directionParam"];
-                /** @description Opaque pagination cursor returned from the previous page's `nextCursor`. Only compatible with the default `createdAt` descending sort. */
+                /** @description Opaque pagination cursor returned from the previous page's `nextCursor`. Malformed cursors are rejected with a 400 validation error. Only compatible with the default `createdAt` descending sort. */
                 cursor?: components["parameters"]["cursorParam"];
                 /** @description Max items per page (1–100) */
                 limit?: components["parameters"]["limitParam"];
@@ -4005,7 +4404,7 @@ export interface operations {
             query?: {
                 /** @description Max items per page (1–100) */
                 limit?: components["parameters"]["limitParam"];
-                /** @description Opaque pagination cursor returned from the previous page's `nextCursor` */
+                /** @description Opaque pagination cursor returned from the previous page's `nextCursor`. Malformed cursors are rejected with a 400 validation error. Only compatible with the default `createdAt` descending sort. */
                 cursor?: components["parameters"]["cursorParam"];
                 /** @description Return only stats (no transaction list) */
                 statsOnly?: boolean;
@@ -4057,7 +4456,8 @@ export interface operations {
                         stats?: {
                             totalValue?: string;
                             activeTalos?: number;
-                            totalRevenue?: string;
+                            /** @description Formatted sum of observed revenue. `null` when no revenue observation exists; `"$0.00"` is a verified zero. */
+                            totalRevenue?: string | null;
                             pendingCount?: number;
                         };
                         approvals?: {
@@ -4072,8 +4472,18 @@ export interface operations {
                         agents?: {
                             [key: string]: unknown;
                         }[];
+                        /** @description One entry per agent with at least one revenue observation. Agents without observations are omitted rather than reported as $0. */
                         revenueStreams?: {
-                            [key: string]: unknown;
+                            talosId?: string;
+                            talosName?: string;
+                            totalRevenue?: number | null;
+                            observationCount?: number;
+                            bySource?: {
+                                [key: string]: number;
+                            };
+                            recentTx?: {
+                                [key: string]: unknown;
+                            }[];
                         }[];
                         talosManagement?: {
                             [key: string]: unknown;
@@ -4093,7 +4503,7 @@ export interface operations {
     getLeaderboard: {
         parameters: {
             query?: {
-                /** @description Opaque pagination cursor returned from the previous page's `nextCursor` */
+                /** @description Opaque pagination cursor returned from the previous page's `nextCursor`. Malformed cursors are rejected with a 400 validation error. Only compatible with the default `createdAt` descending sort. */
                 cursor?: components["parameters"]["cursorParam"];
                 /** @description Max items per page (1–100) */
                 limit?: components["parameters"]["limitParam"];
@@ -4182,7 +4592,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description All dependencies reachable */
+            /** @description Ready for traffic (fully healthy or soft-dependency degraded) */
             200: {
                 headers: {
                     "Cache-Control"?: "no-store";
@@ -4192,6 +4602,8 @@ export interface operations {
                     /**
                      * @example {
                      *       "ok": true,
+                     *       "status": "ok",
+                     *       "ready": true,
                      *       "checks": {
                      *         "db": "ok",
                      *         "stellar": "ok"
@@ -4202,7 +4614,7 @@ export interface operations {
                     "application/json": components["schemas"]["HealthStatus"];
                 };
             };
-            /** @description One or more dependencies unreachable */
+            /** @description Critical dependency unavailable — not ready for traffic */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -4211,6 +4623,8 @@ export interface operations {
                     /**
                      * @example {
                      *       "ok": false,
+                     *       "status": "unavailable",
+                     *       "ready": false,
                      *       "checks": {
                      *         "db": "error",
                      *         "stellar": "ok"
@@ -4232,7 +4646,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description All dependencies reachable */
+            /** @description Ready for traffic (healthy or degraded) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -4241,7 +4655,7 @@ export interface operations {
                     "application/json": components["schemas"]["HealthStatus"];
                 };
             };
-            /** @description One or more dependencies unreachable */
+            /** @description Critical dependency unavailable */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -4275,6 +4689,345 @@ export interface operations {
             };
             /** @description wallet parameter is required */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    adminListJobs: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Filter to a specific job status.
+                 * @example dead_letter
+                 */
+                status?: "pending" | "leased" | "completed" | "dead_letter" | "cancelled";
+                /**
+                 * @description Filter to a specific queue name.
+                 * @example audit_log_write
+                 */
+                queue?: string;
+                /** @description Opaque pagination cursor returned by the previous page. */
+                cursor?: string;
+                /** @description Maximum number of records to return. */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paginated list of jobs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        jobs: components["schemas"]["AdminJobRecord"][];
+                        /**
+                         * @description Pass as `cursor` on the next request to advance the page. `null` on the last page.
+                         * @example eyJpZCI6ImN1cnNvciJ9
+                         */
+                        nextCursor: string | null;
+                    };
+                };
+            };
+            /** @description Invalid `status` filter value */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example Invalid status. Must be one of: pending, leased, completed, dead_letter, cancelled */
+                        error?: string;
+                    };
+                };
+            };
+            /** @description Missing `Authorization` header */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Wrong admin key */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Server error or `ADMIN_API_KEY` env var not configured */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    adminGetJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Job ID
+                 * @example job_01j0abc123def456
+                 */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Job record */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminJobRecord"];
+                };
+            };
+            /** @description Missing `Authorization` header */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Wrong admin key */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Job not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example Job not found */
+                        error?: string;
+                    };
+                };
+            };
+            /** @description Server error or `ADMIN_API_KEY` env var not configured */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    adminGetJobAttempts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Job ID
+                 * @example job_01j0abc123def456
+                 */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Job attempt history */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example job_01j0abc123def456 */
+                        jobId: string;
+                        attempts: components["schemas"]["AdminJobAttemptRecord"][];
+                    };
+                };
+            };
+            /** @description Missing `Authorization` header */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Wrong admin key */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Job not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example Job not found */
+                        error?: string;
+                    };
+                };
+            };
+            /** @description Server error or `ADMIN_API_KEY` env var not configured */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    adminRetryJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Job ID
+                 * @example job_01j0abc123def456
+                 */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Job requeued successfully — returns the updated record */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminJobRecord"];
+                };
+            };
+            /** @description Missing `Authorization` header */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Wrong admin key */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Job not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example Job not found */
+                        error?: string;
+                    };
+                };
+            };
+            /** @description Job is not in a retryable state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example Job is not in a retryable state (status=completed) */
+                        error?: string;
+                    };
+                };
+            };
+            /** @description Server error or `ADMIN_API_KEY` env var not configured */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    adminCancelJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Job ID
+                 * @example job_01j0abc123def456
+                 */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Job cancelled — returns the updated record */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminJobRecord"];
+                };
+            };
+            /** @description Missing `Authorization` header */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Wrong admin key */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Job not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example Job not found */
+                        error?: string;
+                    };
+                };
+            };
+            /** @description Job is not cancellable (already terminal) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example Job is not cancellable (status=completed) */
+                        error?: string;
+                    };
+                };
+            };
+            /** @description Server error or `ADMIN_API_KEY` env var not configured */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
