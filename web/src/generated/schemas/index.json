@@ -1,5 +1,5 @@
 {
-  "generated": "2026-07-24T17:47:18.187Z",
+  "generated": "2026-12-17T20:37:49.889Z",
   "schemas": [
     {
       "name": "createTalos",
@@ -146,6 +146,13 @@
       "file": "buyToken.json",
       "routes": [
         "POST /api/talos/:id/buy-token"
+      ]
+    },
+    {
+      "name": "buyback",
+      "file": "buyback.json",
+      "routes": [
+        "POST /api/talos/:id/revenue/buyback"
       ]
     },
     {

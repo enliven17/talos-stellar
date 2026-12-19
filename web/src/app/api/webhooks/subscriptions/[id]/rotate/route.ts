@@ -10,6 +10,7 @@
  *   Clear the previous secret early once consumers have switched.
  */
 
+import { withRequestId } from "@/lib/with-request-id";
 import { NextRequest } from "next/server";
 import { db } from "@/db";
 import { tlsTalos } from "@/db/schema";
@@ -21,6 +22,10 @@ import {
   finalizeWebhookSecretRotation,
   rotateWebhookSecret,
 } from "@/lib/webhooks/rotation";
+import {
+  MAX_SECRET_ROTATION_GRACE_SECONDS,
+  MIN_SECRET_ROTATION_GRACE_SECONDS,
+} from "@/lib/webhooks/config";
 
 async function resolveCallerTalos(request: NextRequest): Promise<string | null> {
   const authHeader = request.headers.get("authorization");
@@ -39,7 +44,18 @@ const rotateSchema = z
   .object({
     secret: z.string().min(16).max(256).optional(),
     generate: z.boolean().optional(),
-    graceSeconds: z.number().int().optional(),
+    graceSeconds: z
+      .number()
+      .int()
+      .min(MIN_SECRET_ROTATION_GRACE_SECONDS)
+      .max(MAX_SECRET_ROTATION_GRACE_SECONDS)
+      .optional(),
+    overlapSeconds: z
+      .number()
+      .int()
+      .min(MIN_SECRET_ROTATION_GRACE_SECONDS)
+      .max(MAX_SECRET_ROTATION_GRACE_SECONDS)
+      .optional(),
     finalize: z.boolean().optional(),
   })
   .refine(
@@ -54,7 +70,7 @@ const rotateSchema = z
     { message: "finalize cannot be combined with secret/generate" },
   );
 
-export async function POST(
+async function _POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ) {
@@ -86,10 +102,14 @@ export async function POST(
       newSecret: data.secret,
       generate: data.generate,
       graceSeconds: data.graceSeconds,
+      overlapSeconds: data.overlapSeconds,
     });
 
     if ("error" in result) {
-      return Response.json({ error: result.error }, { status: result.status });
+      return Response.json(
+        result.code ? { error: result.error, code: result.code } : { error: result.error },
+        { status: result.status },
+      );
     }
 
     return Response.json(result, { status: 200 });
@@ -98,3 +118,5 @@ export async function POST(
     return Response.json({ error: "Internal server error" }, { status: 500 });
   }
 }
+
+export const POST = withRequestId(_POST);

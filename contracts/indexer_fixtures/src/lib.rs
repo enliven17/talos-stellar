@@ -23,7 +23,7 @@
 //!    a. Sets up a minimal contract environment.
 //!    b. Calls the contract entry-point that emits the event.
 //!    c. Reads the raw `(contract_id, topics, data)` tuple from
-//!       `env.events().all()`.
+//!       `all_events(&env)`.
 //!    d. Decodes topics and data into the typed struct.
 //!    e. Asserts equality with the fixture value.
 //!
@@ -521,6 +521,50 @@ pub fn ttl_batch_fixture(total: u32, touched: u32, skipped: u32) -> TtlBatchEven
     TtlBatchEvent { total, touched, skipped }
 }
 
+// ── Budget gate typed event (#610) ──────────────────────────────────
+//
+// `bgt_gate` — emitted (test-only, never in production WASM) when a budget
+// regression gate fires, recording which entry-point was measured and the
+// two resource dimensions that were captured.
+//
+// | Symbol     | Topics                          | Data                                         |
+// |------------|---------------------------------|----------------------------------------------|
+// | `bgt_gate` | `(symbol, contract: String)`    | `(entry_point: String, cpu: u64, mem: u64)`  |
+//
+// The struct is `#[contracttype]` so it can round-trip through the Soroban
+// XDR codec in the same way as every other event struct in this crate.
+// It is intentionally NOT emitted by the production contract code — budget
+// gates live exclusively in `#[cfg(test)]` modules.  The struct lives here so
+// off-chain test tooling (indexer CI, property tests) has a single typed
+// representation to decode if it ever wants to parse gate failures from
+// diagnostic-event streams.
+
+/// `bgt_gate` — records one budget gate measurement.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BudgetGateEvent {
+    /// Short name of the entry-point that was measured (e.g. `"create_talos"`).
+    pub entry_point: String,
+    /// CPU instruction cost reported by `env.budget().cpu_instruction_cost()`.
+    pub cpu_cost: u64,
+    /// Memory byte cost reported by `env.budget().memory_bytes_cost()`.
+    pub mem_cost: u64,
+}
+
+/// Construct a canonical `BudgetGateEvent` fixture for test assertions.
+pub fn budget_gate_fixture(
+    env: &Env,
+    entry_point: &str,
+    cpu_cost: u64,
+    mem_cost: u64,
+) -> BudgetGateEvent {
+    BudgetGateEvent {
+        entry_point: String::from_str(env, entry_point),
+        cpu_cost,
+        mem_cost,
+    }
+}
+
 // ── Round-trip tests ────────────────────────────────────────────────
 //
 // These tests exercise the full emit → capture → decode pipeline.
@@ -530,6 +574,29 @@ pub fn ttl_batch_fixture(total: u32, touched: u32, skipped: u32) -> TtlBatchEven
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
+
+    /// soroban-sdk >= 25 returns `ContractEvents` from `events().all()`; convert
+    /// to the legacy `(contract, topics, data)` tuple list these tests assert on.
+    fn all_events(
+        env: &soroban_sdk::Env,
+    ) -> soroban_sdk::Vec<(soroban_sdk::Address, soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val)> {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::xdr::{ContractEventBody, ScAddress};
+        use soroban_sdk::TryFromVal as _;
+        let mut out = soroban_sdk::Vec::new(env);
+        for e in env.events().all().events() {
+            let ContractEventBody::V0(body) = &e.body;
+            let contract = e.contract_id.clone().expect("contract event");
+            let addr = soroban_sdk::Address::try_from_val(env, &ScAddress::Contract(contract)).unwrap();
+            let mut topics = soroban_sdk::Vec::new(env);
+            for t in body.topics.iter() {
+                topics.push_back(soroban_sdk::Val::try_from_val(env, t).unwrap());
+            }
+            let data = soroban_sdk::Val::try_from_val(env, &body.data).unwrap();
+            out.push_back((addr, topics, data));
+        }
+        out
+    }
     use soroban_sdk::{
         symbol_short,
         testutils::{Address as _, Events as _, MockAuth, MockAuthInvoke},
@@ -641,7 +708,7 @@ mod tests {
         contract_id: &Address,
         expected_sym: Symbol,
     ) -> Option<(soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val)> {
-        for (addr, topics, data) in env.events().all().iter() {
+        for (addr, topics, data) in all_events(&env).iter() {
             if addr != *contract_id {
                 continue;
             }
@@ -1033,11 +1100,14 @@ mod tests {
         let ns_id = env.register_contract(None, TalosNameService);
 
         let ns_client = TalosNameServiceClient::new(&env, &ns_id);
-        ns_client.initialize(&registry_id);
+        ns_client.initialize(&registry_id, &Address::generate(&env), &0i128);
 
         let reg_client = TalosRegistryClient::new(&env, &registry_id);
         let owner = Address::generate(&env);
         let protocol_wallet = Address::generate(&env);
+        // Build the patron once: it generates fresh investor/treasury addresses,
+        // so the mocked auth args must be the same value as the call args.
+        let p = patron(&env, &owner);
 
         let talos_id = reg_client
             .mock_auths(&[MockAuth {
@@ -1049,7 +1119,7 @@ mod tests {
                         s(&env, "genesis"),
                         s(&env, "Marketing"),
                         s(&env, "desc"),
-                        patron(&env, &owner),
+                        p.clone(),
                         kernel(),
                         pulse(&env),
                         protocol_wallet.clone(),
@@ -1062,7 +1132,7 @@ mod tests {
                 &s(&env, "genesis"),
                 &s(&env, "Marketing"),
                 &s(&env, "desc"),
-                &patron(&env, &owner),
+                &p,
                 &kernel(),
                 &pulse(&env),
                 &protocol_wallet,
@@ -1112,7 +1182,8 @@ mod tests {
     fn fixture_reg_upd_round_trip() {
         let (env, registry_id, ns_id, _reg, ns, _owner, _pw, _tid) = setup_name_service();
         let admin = Address::generate(&env);
-        ns.set_admin(&admin);
+        // initialize() now installs an admin, so rotating it needs that admin's auth.
+        ns.mock_all_auths().set_admin(&admin);
 
         let new_registry = Address::generate(&env);
         ns.mock_auths(&[MockAuth {
@@ -1143,7 +1214,8 @@ mod tests {
     fn fixture_ns_tl_sch_round_trip() {
         let (env, _registry_id, ns_id, _reg, ns, _owner, _pw, _tid) = setup_name_service();
         let admin = Address::generate(&env);
-        ns.set_admin(&admin);
+        // initialize() now installs an admin, so rotating it needs that admin's auth.
+        ns.mock_all_auths().set_admin(&admin);
 
         let new_registry = Address::generate(&env);
         let action = NsAction::SetRegistryContract(new_registry);
@@ -1180,7 +1252,8 @@ mod tests {
     fn fixture_ns_tl_exec_round_trip() {
         let (env, _registry_id, ns_id, _reg, ns, _owner, _pw, _tid) = setup_name_service();
         let admin = Address::generate(&env);
-        ns.set_admin(&admin);
+        // initialize() now installs an admin, so rotating it needs that admin's auth.
+        ns.mock_all_auths().set_admin(&admin);
 
         let new_registry = Address::generate(&env);
         let action = NsAction::SetRegistryContract(new_registry);
@@ -1218,7 +1291,8 @@ mod tests {
     fn fixture_ns_tl_cnl_round_trip() {
         let (env, _registry_id, ns_id, _reg, ns, _owner, _pw, _tid) = setup_name_service();
         let admin = Address::generate(&env);
-        ns.set_admin(&admin);
+        // initialize() now installs an admin, so rotating it needs that admin's auth.
+        ns.mock_all_auths().set_admin(&admin);
 
         let new_registry = Address::generate(&env);
         let action = NsAction::SetRegistryContract(new_registry);
@@ -1323,8 +1397,11 @@ mod tests {
 
         let decoded_pid: u32 =
             TryFromVal::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
-        let (decoded_talos_id, decoded_proposer): (u32, Address) =
+        // prop_crt data is the typed EventProposalCreated struct (#606).
+        let payload: talos_governance::EventProposalCreated =
             TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload.proposal_id, decoded_pid);
+        let (decoded_talos_id, decoded_proposer) = (payload.talos_id, payload.proposer);
 
         let fixture = proposal_created_fixture(proposal_id, 7, proposer.clone());
 
@@ -1385,8 +1462,12 @@ mod tests {
 
         let decoded_pid: u32 =
             TryFromVal::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
-        let (decoded_voter, decoded_choice, decoded_weight): (Address, VoteChoice, i128) =
+        // vote data is the typed EventVoteCast struct (#606).
+        let payload: talos_governance::EventVoteCast =
             TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload.proposal_id, decoded_pid);
+        let (decoded_voter, decoded_choice, decoded_weight) =
+            (payload.voter, payload.choice, payload.weight);
 
         let fixture = vote_cast_fixture(proposal_id, voter.clone(), VoteChoice::Approve, 150);
 
@@ -1429,8 +1510,11 @@ mod tests {
 
         let decoded_pid: u32 =
             TryFromVal::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
-        let decoded_status: ProposalStatus =
+        // prop_stat data is the typed EventProposalStatusChanged struct (#606).
+        let payload: talos_governance::EventProposalStatusChanged =
             TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload.proposal_id, decoded_pid);
+        let decoded_status: ProposalStatus = payload.status;
 
         let fixture = proposal_status_changed_fixture(proposal_id, ProposalStatus::Rejected);
 
@@ -1489,8 +1573,11 @@ mod tests {
 
         let decoded_pid: u32 =
             TryFromVal::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
-        let decoded_status: ProposalStatus =
+        // prop_stat data is the typed EventProposalStatusChanged struct (#606).
+        let payload: talos_governance::EventProposalStatusChanged =
             TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload.proposal_id, decoded_pid);
+        let decoded_status: ProposalStatus = payload.status;
 
         let fixture = proposal_status_changed_fixture(proposal_id, ProposalStatus::Approved);
 
@@ -1611,5 +1698,52 @@ mod tests {
         let addr = Address::generate(&env);
         let f = proposal_created_fixture(1, 0, addr);
         assert_eq!(f.talos_id, 0);
+    }
+
+    // ── BudgetGateEvent fixture tests (#610) ─────────────────────────────
+
+    /// `budget_gate_fixture` produces a struct with the correct fields.
+    #[test]
+    fn fixture_budget_gate_basic_fields() {
+        let env = Env::default();
+        let f = budget_gate_fixture(&env, "create_talos", 512_000, 98_304);
+        assert_eq!(f.cpu_cost, 512_000);
+        assert_eq!(f.mem_cost, 98_304);
+        assert_eq!(f.entry_point, soroban_sdk::String::from_str(&env, "create_talos"));
+    }
+
+    /// Two fixtures with different entry-points must not be equal.
+    #[test]
+    fn fixture_budget_gate_different_entry_points_not_equal() {
+        let env = Env::default();
+        let a = budget_gate_fixture(&env, "create_talos",   500_000, 90_000);
+        let b = budget_gate_fixture(&env, "register_name",  500_000, 90_000);
+        assert_ne!(a, b);
+    }
+
+    /// Boundary: zero costs are valid (no-op / initialization paths).
+    #[test]
+    fn fixture_budget_gate_zero_costs_boundary() {
+        let env = Env::default();
+        let f = budget_gate_fixture(&env, "version", 0, 0);
+        assert_eq!(f.cpu_cost, 0);
+        assert_eq!(f.mem_cost, 0);
+    }
+
+    /// Boundary: u64::MAX costs must not cause overflow in the struct.
+    #[test]
+    fn fixture_budget_gate_max_costs_boundary() {
+        let env = Env::default();
+        let f = budget_gate_fixture(&env, "worst_case", u64::MAX, u64::MAX);
+        assert_eq!(f.cpu_cost, u64::MAX);
+        assert_eq!(f.mem_cost, u64::MAX);
+    }
+
+    /// Fixture equality is symmetric and reflexive.
+    #[test]
+    fn fixture_budget_gate_equality_is_reflexive() {
+        let env = Env::default();
+        let f = budget_gate_fixture(&env, "commit_epoch", 600_000, 100_000);
+        assert_eq!(f.clone(), f);
     }
 }

@@ -4,18 +4,18 @@
   "description": "Soroban smart contracts for Talos Protocol on Stellar",
   "private": true,
   "scripts": {
-    "build": "cargo build --target wasm32-unknown-unknown --release",
-    "build:registry": "cargo build --target wasm32-unknown-unknown --release -p talos-registry",
-    "build:name-service": "cargo build --target wasm32-unknown-unknown --release -p talos-name-service",
+    "build": "cargo build --target wasm32v1-none --release",
+    "build:registry": "cargo build --target wasm32v1-none --release -p talos-registry",
+    "build:name-service": "cargo build --target wasm32v1-none --release -p talos-name-service",
     "test": "cargo test",
-    "deploy:testnet": "soroban contract deploy --wasm target/wasm32-unknown-unknown/release/talos_registry.wasm --network testnet",
-    "deploy:name-service:testnet": "soroban contract deploy --wasm target/wasm32-unknown-unknown/release/talos_name_service.wasm --network testnet",
+    "deploy:testnet": "soroban contract deploy --wasm target/wasm32v1-none/release/talos_registry.wasm --network testnet",
+    "deploy:name-service:testnet": "soroban contract deploy --wasm target/wasm32v1-none/release/talos_name_service.wasm --network testnet",
     "invoke:registry": "soroban contract invoke --source-account alice --network testnet",
     "invoke:name-service": "soroban contract invoke --source-account alice --network testnet",
     "test:fixtures": "tsc --noEmit && vitest run fixtures"
   },
   "devDependencies": {
-    "typescript": "^5.7.0",
+    "typescript": "^5.9.3",
     "vitest": "^4.1.2"
   },
   "keywords": [

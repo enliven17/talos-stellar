@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import {
   DEFAULT_SELLER_QUOTE_TTL_SECONDS,
   SellerQuoteError,
@@ -14,6 +14,24 @@ const PROVIDER =
 // the future (quotes are validated against the real wall clock by
 // verifyQuoteNotExpired); bump it forward if this test ever time-bombs.
 const FIXED_NOW = new Date("2030-06-15T12:00:00.000Z");
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(FIXED_NOW);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(FIXED_NOW);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe("toCanonicalDecimalAmount", () => {
   it("accepts canonical six-digit strings", () => {
@@ -33,6 +51,50 @@ describe("toCanonicalDecimalAmount", () => {
     expect(toCanonicalDecimalAmount("")).toBeNull();
     expect(toCanonicalDecimalAmount("abc")).toBeNull();
     expect(toCanonicalDecimalAmount(Number.NaN)).toBeNull();
+  });
+
+  it("rejects inputs that would be rounded to six fractional digits", () => {
+    expect(toCanonicalDecimalAmount("1.2345678")).toBeNull();
+    expect(toCanonicalDecimalAmount("0.0000009")).toBeNull();
+    expect(toCanonicalDecimalAmount(1.2345678)).toBeNull();
+    expect(toCanonicalDecimalAmount(0.1 + 0.2)).toBeNull();
+  });
+
+  it("accepts exactly six fractional digits and preserves large string values", () => {
+    expect(toCanonicalDecimalAmount("1.234567")).toBe("1.234567");
+    expect(toCanonicalDecimalAmount("999999999999.123456")).toBe(
+      "999999999999.123456",
+    );
+    expect(toCanonicalDecimalAmount("999999999999.999999")).toBe(
+      "999999999999.999999",
+    );
+    expect(toCanonicalDecimalAmount("1000000000000")).toBeNull();
+  });
+
+  it("rejects string amounts that would round through constructSellerQuote", () => {
+    try {
+      constructSellerQuote({
+        providerId: PROVIDER,
+        amount: "1.2345678",
+        now: FIXED_NOW,
+        ttlSeconds: 60,
+      });
+      expect.unreachable();
+    } catch (err) {
+      expect(err).toBeInstanceOf(SellerQuoteError);
+      expect((err as SellerQuoteError).code).toBe("INVALID_AMOUNT");
+    }
+  });
+
+  it("preserves large decimal strings through constructSellerQuote", () => {
+    const quote = constructSellerQuote({
+      providerId: PROVIDER,
+      amount: "999999999999.123456",
+      now: FIXED_NOW,
+      ttlSeconds: 60,
+    });
+    expect(quote.amount).toBe("999999999999.123456");
+    expect(validateQuote(quote)).toEqual([]);
   });
 });
 

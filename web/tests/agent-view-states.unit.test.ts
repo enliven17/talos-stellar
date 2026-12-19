@@ -7,6 +7,7 @@ import {
   AgentEmptyState,
   AgentErrorState,
 } from "../src/components/agent-view-states";
+import { AgentAvailabilityBadge } from "../src/components/agent-availability-badge";
 
 describe("toPrivacySafeAgentError", () => {
   it("returns fallback for nullish / empty input (boundary)", () => {
@@ -126,5 +127,68 @@ describe("AgentEmptyState / AgentErrorState element contracts", () => {
     expect(retry).toBeTruthy();
     expect(retry.props.type).toBe("button");
     expect(retry.props.children).toBe("Retry load");
+  });
+});
+
+describe("AgentAvailabilityBadge accessibility", () => {
+  // The badge derives its state from lifecycle `status` plus `agentOnline`.
+  const states = [
+    ["online", { agentOnline: true }],
+    ["paused", { status: "Paused" }],
+    ["retired", { status: "Retired" }],
+    ["offline", { agentOnline: false }],
+  ] as const;
+
+  function flatten(node: unknown, out: unknown[] = []): unknown[] {
+    if (!node || typeof node !== "object") return out;
+    out.push(node);
+    const kids = (node as { props?: Record<string, unknown> }).props
+      ?.children;
+    if (Array.isArray(kids)) {
+      for (const k of kids) flatten(k, out);
+    } else if (kids) {
+      flatten(kids, out);
+    }
+    return out;
+  }
+
+  it.each(states)(
+    "announces %s state to screen readers (positive)",
+    (state, props) => {
+      const el = AgentAvailabilityBadge(props);
+      const nodes = flatten(el);
+      const roled = nodes.find(
+        (n) =>
+          (n as { props?: Record<string, unknown> }).props?.role ===
+          "status",
+      ) as { props: Record<string, unknown> } | undefined;
+      expect(roled).toBeTruthy();
+      const label = String(roled?.props["aria-label"] ?? "");
+      expect(label.toLowerCase()).toContain(state);
+    },
+  );
+
+  it("marks the colour dot as decorative (regression)", () => {
+    const el = AgentAvailabilityBadge({ agentOnline: true });
+    const nodes = flatten(el) as Array<{ props: Record<string, unknown> }>;
+    const dot = nodes.find(
+      (n) =>
+        n.props["aria-hidden"] === "true" ||
+        n.props["aria-hidden"] === true,
+    );
+    expect(dot).toBeTruthy();
+  });
+
+  it("paused label colour meets AA contrast on default background (negative)", () => {
+    const el = AgentAvailabilityBadge({ status: "Paused" });
+    const flat = JSON.stringify(el);
+    // text-yellow-400 fails WCAAG 4A on #FCF8F8.
+    expect(flat).not.toMatch(/text-yellow-400/);
+  });
+
+  it("preserves data-testid and status props (regression)", () => {
+    const el = AgentAvailabilityBadge({ status: "busy" });
+    const flat = JSON.stringify(el);
+    expect(flat).toMatch(/agent-availability-badge/);
   });
 });
