@@ -9,6 +9,9 @@ interface BackoffPolicy {
   capMs: number;
 }
 
+/** Minimum retry delay so a failing handler is never retried immediately. */
+export const MIN_RETRY_DELAY_MS = 250;
+
 const POLICIES: Record<Exclude<RetryClass, "fatal">, BackoffPolicy> = {
   // Network blips, transient DB errors, upstream 5xx: fast first retry,
   // exponential growth, capped at 5 minutes.
@@ -19,13 +22,14 @@ const POLICIES: Record<Exclude<RetryClass, "fatal">, BackoffPolicy> = {
 
 /**
  * Full jitter exponential backoff (AWS-style): a random value in
- * [0, min(cap, base * 2^attempts)). Deterministic given a jitter source, so
- * tests can pin it by passing `random`.
+ * [MIN_RETRY_DELAY_MS, min(cap, base * 2^attempts)). Deterministic given a
+ * jitter source, so tests can pin it by passing `random`.
  */
 export function backoffMs(retryClass: Exclude<RetryClass, "fatal">, attempts: number, random: () => number = Math.random): number {
   const policy = POLICIES[retryClass];
   const exp = Math.min(policy.capMs, policy.baseMs * 2 ** Math.max(0, attempts - 1));
-  return Math.floor(random() * exp);
+  const floor = Math.min(MIN_RETRY_DELAY_MS, exp);
+  return Math.max(floor, Math.floor(random() * exp));
 }
 
 /**

@@ -19,9 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from talos_agent.db import LocalDB, _MIGRATIONS
+from talos_agent.db import LocalDB
 from talos_agent.scheduler import DurableBackoff
-
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
@@ -42,10 +41,18 @@ def test_migration_creates_retry_state_table(db: LocalDB):
     assert cursor.fetchone() is not None, "retry_state table missing after migration"
 
 
-def test_migration_6_is_latest(db: LocalDB):
-    """The DB user_version must equal the latest migration index (6)."""
+def test_migration_latest_matches_user_version(db: LocalDB):
+    """The DB user_version must equal the latest migration index.
+
+    Originally pinned to 6 when retry_state was the newest migration;
+    later features (durable job effects, telegram queue, adapter
+    invocations) appended migrations 7+, so the check stays structural:
+    the applied user_version must always match the last migration entry.
+    """
+    from talos_agent.db import _MIGRATIONS
+
     latest = _MIGRATIONS[-1][0]
-    assert latest == 6
+    assert latest >= 6
     version = db._conn.execute("PRAGMA user_version").fetchone()[0]
     assert version == latest
 
@@ -143,14 +150,14 @@ def test_durable_backoff_max_backoff_cap(db: LocalDB):
 
 
 def test_durable_backoff_jitter_bounds(db: LocalDB):
-    """With jitter=0.2, 100 samples of next_delay must fall within ±20 % of base delay."""
+    """With jitter=0.2, delay stays between eligibility and 20% above it."""
     b = DurableBackoff("jitter", db, base_delay=5.0, initial_backoff=100.0, jitter=0.2)
     b.failure()  # fail_count=1 → nominal=100.0
 
     delays = [b.next_delay() for _ in range(100)]
     for d in delays:
-        assert 80.0 <= d <= 120.0, f"delay {d} out of ±20% band"
-    assert len(set(delays)) > 1, "all delays are identical — jitter not applied"
+        assert 100.0 <= d <= 120.0, f"delay {d} outside eligibility-to-jitter band"
+    assert len(set(delays)) == 1, "same task attempt should produce stable jitter"
 
 
 def test_durable_backoff_success_resets_and_clears_db(db: LocalDB):
@@ -262,3 +269,48 @@ def test_durable_backoff_success_after_terminal_clears_state(db: LocalDB):
     assert b.terminal is False
     assert b.fail_count == 0
     assert db.get_retry_state("term_clear") is None
+
+
+def test_durable_backoff_cancel_clears_state_on_draining(db: LocalDB):
+    """cancel() clears retry state and marks terminal when agent enters draining."""
+    b = DurableBackoff("cancel_test", db, base_delay=10.0, max_attempts=5, jitter=0)
+    b.failure()
+    b.failure()
+    assert b.fail_count == 2
+    assert b.terminal is False
+    assert db.get_retry_state("cancel_test") is not None
+
+    # Simulate agent draining (shutdown initiated)
+    b.cancel()
+
+    # State should be cleared
+    assert b.fail_count == 0
+    assert b.terminal is True
+    assert b._next_attempt_at is None
+    assert db.get_retry_state("cancel_test") is None
+
+
+def test_durable_backoff_cancel_idempotent(db: LocalDB):
+    """Calling cancel() multiple times is a no-op after first call."""
+    b = DurableBackoff("cancel_idempotent", db, base_delay=10.0, jitter=0)
+    b.failure()
+
+    b.cancel()
+    b.cancel()  # second call must not raise
+
+    assert b.fail_count == 0
+    assert b.terminal is True
+    assert db.get_retry_state("cancel_idempotent") is None
+
+
+def test_durable_backoff_cancel_on_fresh_instance(db: LocalDB):
+    """cancel() on a fresh backoff (no failures) is a no-op and marks terminal."""
+    b = DurableBackoff("cancel_fresh", db, base_delay=10.0, jitter=0)
+    assert b.fail_count == 0
+    assert b.terminal is False
+
+    b.cancel()
+
+    assert b.fail_count == 0
+    assert b.terminal is True
+    assert db.get_retry_state("cancel_fresh") is None

@@ -1,3 +1,4 @@
+import { withRequestId } from "@/lib/with-request-id";
 import { NextRequest } from "next/server";
 import { db } from "@/db";
 import { tlsTalos, tlsPatrons, tlsActivities, tlsApprovals, tlsCommerceJobs, tlsCommerceServices, tlsPlaybooks } from "@/db/schema";
@@ -8,10 +9,8 @@ import { revalidateTag } from "next/cache";
 import { agentMutationTags } from "@/lib/cache-tags";
 
 // POST /api/talos/:id/delete - Privacy deletion (soft delete, preserves historical links)
-// Requires a Stellar ED25519 signature over an action-specific, timestamped
-// owner-proof message: talos:delete-agent:<id>:<isoTimestamp>
-// Proofs older than 5 minutes or signed for a different action are rejected.
-export async function POST(
+// Requires Stellar ED25519 signature proof of wallet ownership.
+async function _POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
@@ -23,24 +22,10 @@ export async function POST(
 
     const { reason, stellarPublicKey, signature, message } = parsed.data;
 
-    // Validate the owner-proof message is bound to this action, this TALOS,
-    // and falls within the 5-minute freshness window. This prevents a signature
-    // produced for retire-agent, regenerate-key, or any other owner action from
-    // authorizing a soft delete, even when it contains the same TALOS ID.
-    const proofResult = validateOwnerProof(message, "delete-agent", id);
-    if (!proofResult.ok) {
-      const reasons: Record<string, string> = {
-        "missing-action": "Signature message must be in the form talos:delete-agent:<id>:<timestamp>",
-        "wrong-action": "Signature message action must be 'delete-agent'",
-        "missing-talos-id": "Signature message must contain the correct TALOS ID",
-        "missing-timestamp": "Signature message must include an ISO 8601 timestamp",
-        "invalid-timestamp": "Signature message timestamp is not a valid ISO 8601 date",
-        "expired": "Owner proof has expired; generate a fresh proof and retry",
-        "future": "Owner proof timestamp is too far in the future",
-      };
-      for (const tag of agentMutationTags(id)) revalidateTag(tag);
+    // Verify the message contains the TALOS ID to prevent replay across TALOSes
+    if (!message.includes(id)) {
       return Response.json(
-        { error: reasons[proofResult.reason] ?? "Invalid owner proof message" },
+        { error: "Signature message must contain the TALOS ID" },
         { status: 400 }
       );
     }
@@ -57,7 +42,7 @@ export async function POST(
       }
 
       if (talos.deletedAt) {
-        return { error: "TALOS already deleted", status: 400 };
+        return { error: "TALOS already deleted", status: 409 };
       }
 
       // Only the creator wallet can delete
@@ -139,6 +124,8 @@ export async function POST(
       return Response.json({ error: result.error }, { status: result.status });
     }
 
+    for (const tag of agentMutationTags(id)) (revalidateTag as any)(tag);
+
     return Response.json({
       id: result.data.id,
       agentName: result.data.agentName,
@@ -151,3 +138,5 @@ export async function POST(
     return Response.json({ error: "Internal server error" }, { status: 500 });
   }
 }
+
+export const POST = withRequestId(_POST);

@@ -287,15 +287,16 @@ export function AuditLogClient() {
           </div>
           <div className="overflow-x-auto border border-border">
             <table className="w-full text-left text-xs font-mono">
+              <caption className="sr-only">Admin audit log entries</caption>
               <thead className="bg-surface border-b border-border text-muted">
                 <tr>
-                  <th className="px-3 py-2 font-medium">Time</th>
-                  <th className="px-3 py-2 font-medium">Method</th>
-                  <th className="px-3 py-2 font-medium">Status</th>
-                  <th className="px-3 py-2 font-medium">Path</th>
-                  <th className="px-3 py-2 font-medium">TALOS</th>
-                  <th className="px-3 py-2 font-medium">Denial</th>
-                  <th className="px-3 py-2 font-medium">IP</th>
+                  <th scope="col" className="px-3 py-2 font-medium">Time</th>
+                  <th scope="col" className="px-3 py-2 font-medium">Method</th>
+                  <th scope="col" className="px-3 py-2 font-medium">Status</th>
+                  <th scope="col" className="px-3 py-2 font-medium">Path</th>
+                  <th scope="col" className="px-3 py-2 font-medium">TALOS</th>
+                  <th scope="col" className="px-3 py-2 font-medium">Denial</th>
+                  <th scope="col" className="px-3 py-2 font-medium">IP</th>
                 </tr>
               </thead>
               <tbody>
