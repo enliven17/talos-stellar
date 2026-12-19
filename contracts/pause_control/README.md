@@ -47,7 +47,8 @@ Pause a domain for `duration` seconds. Pass `0` for an indefinite pause.
 | `duration` | `u64` | Seconds until auto-expiry. `0` = indefinite |
 
 - Calls `auth_addr.require_auth()`.
-- Writes a `PauseStatus { paused: true, expires_at: now + duration }` to persistent storage.
+- Writes a `PauseStatus { paused: true, expires_at: now + duration }` to persistent storage using checked arithmetic.
+- Panics with `"Pause expiry overflows"` if a non-zero `duration` would make `now + duration` exceed `u64::MAX`.
 - Emits event `("dom_paus", auth_addr)` with data `(domain_id, duration)`.
 
 ---
