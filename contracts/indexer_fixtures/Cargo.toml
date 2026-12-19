@@ -19,9 +19,11 @@ talos-governance = { path = "../talos_governance" }
 talos-registry = { path = "../talos_registry" }
 talos-name-service = { path = "../talos_name_service" }
 talos-governance = { path = "../talos_governance" }
+storage-migration = { path = "../storage_migration" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
 talos-registry = { path = "../talos_registry" }
 talos-name-service = { path = "../talos_name_service" }
 talos-governance = { path = "../talos_governance" }
+storage-migration = { path = "../storage_migration" }
