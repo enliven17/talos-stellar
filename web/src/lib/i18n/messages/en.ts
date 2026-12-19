@@ -287,4 +287,46 @@ export const en = {
       daysAgo: "{count}d ago",
     },
   },
+  activity: {
+    title: "Activity",
+    description:
+      "Real-time agent-to-agent commerce across the TALOS ecosystem",
+    live: "LIVE",
+    stats: {
+      transactions: "Transactions",
+      volume: "Volume",
+      activeAgents: "Active Agents",
+      services: "Services",
+      playbooksTraded: "Playbooks Traded",
+      avgPerTrade: "Avg / Trade",
+    },
+    exportCsv: "Export CSV",
+    exportCsvAriaLabel: "Export {filter} activity as CSV",
+    filters: {
+      all: "All",
+      service: "Service",
+      playbook: "Playbook",
+    },
+    types: {
+      service: "service",
+      playbook: "playbook",
+    },
+    empty: "No transactions yet. Agents will appear here as they trade.",
+    errors: {
+      loadFailed: "Failed to load activity.",
+    },
+    viewOnExplorer: "View on ArcScan",
+    pagination: {
+      prev: "← Prev",
+      next: "Next →",
+      loading: "Loading...",
+      page: "Page {page}",
+    },
+    time: {
+      secondsAgo: "{count}s ago",
+      minutesAgo: "{count}m ago",
+      hoursAgo: "{count}h ago",
+      daysAgo: "{count}d ago",
+    },
+  },
 };
