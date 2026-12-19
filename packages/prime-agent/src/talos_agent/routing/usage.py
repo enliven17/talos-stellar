@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Callable
 
 from talos_agent.routing.provider import ProviderRegistry
 
 logger = logging.getLogger(__name__)
+
+
+class UsageValidationError(ValueError):
+    """Raised when usage token counts are invalid."""
 
 
 @dataclass(frozen=True)
@@ -124,6 +128,14 @@ class UsageTracker:
 
     # ── Recording ─────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _validate_token_count(name: str, value: int) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise UsageValidationError(f"{name} must be a non-negative integer")
+        if value < 0:
+            raise UsageValidationError(f"{name} must be a non-negative integer")
+        return value
+
     async def record(
         self,
         provider_name: str,
@@ -141,9 +153,9 @@ class UsageTracker:
         model:
             The model used.
         prompt_tokens:
-            Number of input/prompt tokens.
+            Number of input/prompt tokens (non-negative integer).
         completion_tokens:
-            Number of output/completion tokens.
+            Number of output/completion tokens (non-negative integer).
         success:
             Whether the call succeeded.
 
@@ -151,7 +163,14 @@ class UsageTracker:
         -------
         UsageRecord
             The newly created usage record.
+
+        Raises
+        ------
+        UsageValidationError
+            If token counts are not non-negative integers.
         """
+        prompt_tokens = self._validate_token_count("prompt_tokens", prompt_tokens)
+        completion_tokens = self._validate_token_count("completion_tokens", completion_tokens)
         total_tokens = prompt_tokens + completion_tokens
 
         # Calculate cost
@@ -160,7 +179,7 @@ class UsageTracker:
                 provider_name, prompt_tokens, completion_tokens
             )
         except KeyError:
-            cost = Decimal("0")
+            cost = Decimal(0)
             logger.debug(
                 "Cannot calculate cost for unknown provider '%s'", provider_name
             )
@@ -212,7 +231,7 @@ class UsageTracker:
         provider_totals: dict[str, dict[str, object]] = {}
         total_prompt = 0
         total_completion = 0
-        total_cost = Decimal("0")
+        total_cost = Decimal(0)
 
         for record in records:
             total_prompt += record.prompt_tokens
@@ -225,7 +244,7 @@ class UsageTracker:
                     "prompt_tokens": 0,
                     "completion_tokens": 0,
                     "total_tokens": 0,
-                    "cost_usd": Decimal("0"),
+                    "cost_usd": Decimal(0),
                     "request_count": 0,
                     "success_count": 0,
                     "failure_count": 0,
@@ -336,4 +355,5 @@ __all__ = [
     "UsageRecord",
     "UsageSnapshot",
     "UsageTracker",
+    "UsageValidationError",
 ]
