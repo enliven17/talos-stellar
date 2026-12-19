@@ -163,7 +163,71 @@ Returns comprehensive ecosystem metrics.
 - Screen reader support via `sr-only` descriptions
 - Live regions for dynamic content
 - Proper table semantics with scope attributes
-- Keyboard navigation support
+- Full keyboard navigation in the commerce network graph (see below)
+
+## Commerce Network Graph and Table
+
+### `commerce-network-graph.tsx`
+
+A canvas-based, interactive graph of commerce network nodes.
+
+**Keyboard interaction (all standard — no custom key remapping):**
+
+| Key | Action |
+|-----|--------|
+| Tab | Focus the canvas |
+| ArrowRight / ArrowDown | Move focus to the next node (wraps) |
+| ArrowLeft / ArrowUp | Move focus to the previous node (wraps) |
+| Enter / Space | Select the focused node |
+| Escape | Deselect the current node |
+
+When focus reaches the canvas, it automatically highlights either the
+previously selected node or the first available node.  A polite ARIA live
+region (`role="status" aria-live="polite"`) announces each selection and
+deselection to screen-reader users without interrupting reading flow.
+
+A hidden `<ul>` lists every node with `aria-selected` and `aria-current`
+attributes for assistive-technology tree walkers.
+
+Props:
+
+| Prop | Type | Description |
+|------|------|-------------|
+| `nodes` | `NetworkNode[]` | Array of graph nodes |
+| `edges` | `NetworkEdge[]` | Array of directed edges |
+| `selectedNodeId` | `string \| null` | Controlled selection |
+| `onSelectNode` | `(id: string \| null) => void` | Selection callback |
+| `width` | `number` | Canvas pixel width (default 600) |
+| `height` | `number` | Canvas pixel height (default 400) |
+| `ariaLabel` | `string` | Canvas accessible label |
+
+### `commerce-network-table.tsx`
+
+A table that mirrors the graph selection state.  It is kept in sync via the
+same `selectedNodeId` / `onSelectNode` props so that any selection made in
+either component is immediately reflected in both.  Each row is focusable
+(`tabIndex={0}`) and responds to Enter, Space (select/toggle) and Escape
+(deselect).
+
+### Keeping graph and table in sync
+
+Mount both components with a shared state value and updater:
+
+```tsx
+const [selectedId, setSelectedId] = useState<string | null>(null);
+
+<CommerceNetworkGraph
+  nodes={nodes}
+  edges={edges}
+  selectedNodeId={selectedId}
+  onSelectNode={setSelectedId}
+/>
+<CommerceNetworkTable
+  nodes={nodes}
+  selectedNodeId={selectedId}
+  onSelectNode={setSelectedId}
+/>
+```
 
 ## Charts and Visualizations
 
