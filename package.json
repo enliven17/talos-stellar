@@ -59,7 +59,7 @@
     "test:path-collisions": "node --test scripts/check-tracked-path-collisions.test.mjs"
   },
   "dependencies": {
-    "next": "16.4.5"
+    "next": "16.5.2"
   },
   "engines": {
     "node": ">=20"
