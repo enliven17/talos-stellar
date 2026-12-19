@@ -22,8 +22,8 @@ function write(root, filename, content) {
   mkdirSync(path.dirname(target), { recursive: true });
   writeFileSync(target, content, "utf8");
 }
-function track(root) {
-  const result = spawnSync("git", ["add", "."], { cwd: root });
+function track(root, files) {
+  const result = spawnSync("git", ["add", "--", ...files], { cwd: root });
   assert.equal(result.status, 0, result.stderr?.toString());
 }
 afterEach(() => {
@@ -38,7 +38,7 @@ test("accepts valid tracked TS, TSX, JS, MJS and Python files and ignores untrac
   write(root, "src/valid.mjs", "export default function ready() { return true; }\n");
   write(root, "agent/valid.py", "def ready():\n    return True\n");
   write(root, "untracked.py", "def broken(:\n");
-  track(root);
+  track(root, ["src/valid.ts", "src/component.tsx", "src/valid.js", "src/valid.mjs", "agent/valid.py"]);
   const report = checkTrackedSyntax({ root, typescript: loadTypeScript(repositoryRoot) });
   assert.equal(report.exitCode, 0);
   assert.equal(report.filesChecked, 5);
@@ -52,10 +52,10 @@ test("reports parser failures with tracked file names and one-based source locat
   write(root, "src/bad.js", "const = 1;\n");
   write(root, "src/bad.mjs", "export default ;\n");
   write(root, "agent/bad.py", "def broken(:\n    pass\n");
-  track(root);
+  track(root, ["src/bad.ts", "src/bad.tsx", "src/bad.js", "src/bad.mjs", "agent/bad.py"]);
   const report = checkTrackedSyntax({ root, typescript: loadTypeScript(repositoryRoot) });
   assert.equal(report.exitCode, 1);
-  assert.equal(report.errors.length, 5);
+  assert.deepEqual([...new Set(report.errors.map((error) => error.file))], ["agent/bad.py", "src/bad.js", "src/bad.mjs", "src/bad.ts", "src/bad.tsx"]);
   assert.ok(report.errors.every((error) => error.line >= 1 && error.column >= 1));
   assert.deepEqual(report.errors.map((error) => error.file), ["agent/bad.py", "src/bad.js", "src/bad.mjs", "src/bad.ts", "src/bad.tsx"]);
 });
@@ -63,7 +63,7 @@ test("reports parser failures with tracked file names and one-based source locat
 test("returns a stable infrastructure exit code when the TypeScript parser is unavailable", () => {
   const root = fixture();
   write(root, "src/file.ts", "export const value = 1;\n");
-  track(root);
+  track(root, ["src/file.ts"]);
   const report = checkTrackedSyntax({ root, typescript: null });
   assert.equal(report.exitCode, 2);
   assert.match(report.infrastructureError, /TypeScript is unavailable/);
