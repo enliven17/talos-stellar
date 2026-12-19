@@ -230,7 +230,9 @@ def scheduler_preview(count: int, as_json: bool) -> None:
                 [
                     {
                         "task": entry.task_name,
-                        "scheduled_at": entry.scheduled_at.isoformat().replace("+00:00", "Z"),
+                        "scheduled_at": entry.scheduled_at.isoformat().replace(
+                            "+00:00", "Z"
+                        ),
                         "interval_seconds": entry.interval_seconds,
                     }
                     for entry in entries
@@ -569,9 +571,7 @@ def status(talos_id: str | None, db_path: str | None, as_json: bool):
     """
     from pathlib import Path as _Path
 
-    from talos_agent.adapters.health import (
-        _sanitize_health_detail,
-    )
+    from talos_agent.adapters.health import _sanitize_health_detail
     from talos_agent.circuit_breaker import CircuitState, cb_registry
     from talos_agent.db import LocalDB, get_db_path
     from talos_agent.job_effects import (
@@ -781,7 +781,12 @@ def status(talos_id: str | None, db_path: str | None, as_json: bool):
 
 
 @main.command()
-@click.option("--db-dir", default=None, type=click.Path(file_okay=False, path_type=Path), help="Directory containing talos-agent.db and agent-*.db.")
+@click.option(
+    "--db-dir",
+    default=None,
+    type=click.Path(file_okay=False, path_type=Path),
+    help="Directory containing talos-agent.db and agent-*.db.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Emit per-agent results as JSON.")
 def doctor(db_dir: Path | None, as_json: bool):
     """Run read-only integrity and schema checks for every local agent DB."""
@@ -789,7 +794,11 @@ def doctor(db_dir: Path | None, as_json: bool):
 
     directory = db_dir or APP_DIR
     reports = check_agent_databases(directory)
-    overall = "healthy" if reports and all(report.status == "healthy" for report in reports) else "degraded"
+    overall = (
+        "healthy"
+        if reports and all(report.status == "healthy" for report in reports)
+        else "degraded"
+    )
     payload = {
         "directory": str(directory),
         "overall": overall,
@@ -803,11 +812,19 @@ def doctor(db_dir: Path | None, as_json: bool):
             console.print("  No agent databases found.")
         for report in reports:
             colour = "green" if report.status == "healthy" else "red"
-            console.print(f"  [{colour}]{report.agent_id}[/{colour}] {report.status} — {report.path}")
+            console.print(
+                f"  [{colour}]{report.agent_id}[/{colour}] {report.status} — {report.path}"
+            )
             if report.error:
                 console.print(f"    {report.error}")
-            if report.missing_tables or report.missing_columns or report.foreign_key_errors:
-                console.print(f"    missing_tables={list(report.missing_tables)} missing_columns={list(report.missing_columns)} foreign_key_errors={report.foreign_key_errors}")
+            if (
+                report.missing_tables
+                or report.missing_columns
+                or report.foreign_key_errors
+            ):
+                console.print(
+                    f"    missing_tables={list(report.missing_tables)} missing_columns={list(report.missing_columns)} foreign_key_errors={report.foreign_key_errors}"
+                )
     if overall != "healthy":
         raise click.exceptions.Exit(1)
 
@@ -962,7 +979,11 @@ def backup(output, agent_id, passphrase, web_endpoint, web_api_url, ops_token):
     is_flag=True,
     help="Overwrite existing agent DB. Required if state already exists.",
 )
-@click.option("--agent-id", default=None, help="Talos ID for multi-agent mode")
+@click.option(
+    "--agent-id",
+    default=None,
+    help="Expected agent ID; restore rejects a database with a different identity",
+)
 @click.option(
     "--restore-root",
     default=None,

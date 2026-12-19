@@ -61,7 +61,7 @@ export interface FinancialStatementInput {
   maxRows?: number;
 }
 
-const SCALE = 1_000_000n;
+const SCALE = BigInt(1_000_000);
 
 function stringValue(value: unknown): string | null {
   if (typeof value === "string") {
@@ -93,7 +93,7 @@ function parseScaledAmount(value: unknown): bigint | null {
 }
 
 function formatScaledAmount(value: bigint): string {
-  const negative = value < 0n;
+  const negative = value < BigInt(0);
   const absolute = negative ? -value : value;
   const whole = absolute / SCALE;
   const fraction = (absolute % SCALE).toString().padStart(6, "0");
@@ -178,8 +178,8 @@ export function buildOwnerFinancialStatement(input: FinancialStatementInput): Ow
     })
     .map(({ item }) => item);
 
-  let credits = 0n;
-  let debits = 0n;
+  let credits = BigInt(0);
+  let debits = BigInt(0);
   let unavailableEntries = 0;
   for (const { entry, scaled } of ordered) {
     if (scaled == null) {
@@ -190,10 +190,16 @@ export function buildOwnerFinancialStatement(input: FinancialStatementInput): Ow
     if (entry.direction === "debit") debits += scaled;
   }
 
-  const statement = {
+  /**
+   * Canonical content covered by the statement digest.
+   * Covers: schemaVersion, sourcePolicyVersion, talosId, agentName, network,
+   * observationWindow, observedAt, entries, totals, limits, and privacy.
+   * Excludes generatedAt (export generation time) and digest so identical
+   * statement data produces the same digest across exports.
+   */
+  const digestContent = {
     schemaVersion: FINANCIAL_STATEMENT_SCHEMA_VERSION,
     sourcePolicyVersion: FINANCIAL_STATEMENT_SOURCE_POLICY_VERSION,
-    generatedAt,
     talosId: stringValue(input.talos.id) ?? "unknown",
     agentName: stringValue(input.talos.agentName) ?? stringValue(input.talos.name),
     network,
@@ -216,8 +222,22 @@ export function buildOwnerFinancialStatement(input: FinancialStatementInput): Ow
     },
   };
 
-  const digest = createHash("sha256").update(JSON.stringify(statement)).digest("hex");
-  return { ...statement, digest: `sha256:${digest}` };
+  const digest = createHash("sha256").update(JSON.stringify(digestContent)).digest("hex");
+  return {
+    schemaVersion: digestContent.schemaVersion,
+    sourcePolicyVersion: digestContent.sourcePolicyVersion,
+    generatedAt,
+    talosId: digestContent.talosId,
+    agentName: digestContent.agentName,
+    network: digestContent.network,
+    observationWindow: digestContent.observationWindow,
+    observedAt: digestContent.observedAt,
+    entries: digestContent.entries,
+    totals: digestContent.totals,
+    limits: digestContent.limits,
+    privacy: digestContent.privacy,
+    digest: `sha256:${digest}`,
+  };
 }
 
 function escapeCsvCell(value: string | null): string {

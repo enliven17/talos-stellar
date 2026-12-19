@@ -22,6 +22,6 @@ mod tests {
         
         // 4. Verify state is preserved and compatible
         let version = client.version();
-        assert_eq!(version, (1, 3, 0)); // Assuming current version
+        assert_eq!(version, crate::CONTRACT_VERSION);
     }
 }

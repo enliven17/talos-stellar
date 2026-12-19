@@ -6,7 +6,18 @@
  */
 export { startReconciler, stopReconciler, runOneTick, registerTx, getStats, isRunning } from "./scheduler";
 export { reconcilerConfig, loadReconcilerConfig } from "./config";
-export { pollTransaction, fetchCurrentLedger, extractObservationSource } from "./horizon";
+export {
+  pollTransaction,
+  fetchCurrentLedger,
+  classifyHorizonError,
+  getFailureCategory,
+  isAuthorizationFailure,
+  isThrottlingFailure,
+  isProviderFailure,
+  extractHttpStatus,
+  isTrustedObservation,
+  extractObservationSource,
+} from "./horizon";
 export { applyRepair } from "./repair";
 export {
   buildPaymentRepairPlan,
@@ -19,6 +30,17 @@ export {
 } from "./plan";
 export type { DryRunPlanDeps, ExecutePlanDeps } from "./plan";
 export {
+  recordEvidence,
+  getEvidenceTrail,
+  clearEvidenceTrail,
+  getEvidenceCount,
+  truncateTxHash,
+  sanitizeEvidenceMetadata,
+  DEFAULT_MAX_EVIDENCE_ENTRIES,
+  MAX_READ_LIMIT,
+  DEFAULT_READ_LIMIT,
+} from "./evidence";
+export {
   computeTransition,
   transitionFromPending,
   transitionFromConfirming,
@@ -27,12 +49,18 @@ export {
   isTerminal,
   isWallClockExpired,
   isLedgerExpired,
+  normalizeNetworkPassphrase,
+  isMatchingNetwork,
   normalizePaymentIdentity,
   detectAssociationConflict,
   hasConflictingAssociation,
   canCreditJob,
   formatAssociationConflictError,
   TxAssociationConflictError,
+  getObservationAge,
+  isObservationStale,
+  getPaymentObservation,
+  buildFinalityEvidence,
 } from "./state-machine";
 export type {
   FinalityStatus,
@@ -57,4 +85,8 @@ export type {
   RepairPlanErrorCode,
   RepairPlanExecutionItemResult,
   RepairPlanExecutionResult,
+  ObservationStatus,
+  PaymentObservation,
+  FinalityEvidence,
+  ObservationSource,
 } from "./types";

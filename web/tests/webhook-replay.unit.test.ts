@@ -22,7 +22,7 @@ vi.mock("@/db", () => ({
     insert: (...args: any[]) => mockInsert(...args),
     update: (...args: any[]) => mockUpdate(...args),
     delete: (...args: any[]) => mockDelete(...args),
-    transaction: (...args: any[]) => mockTransaction(...args),
+    transaction: (cb: (tx: any) => Promise<any>) => mockTransaction(cb),
   },
 }));
 

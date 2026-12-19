@@ -990,6 +990,11 @@ export const tlsOutboxEvents = pgTable(
     // Lineage link to original failed attempt when requeued from dead_letter. Nullable.
     originalEventId: text("originalEventId"),
 
+    // Declared payload schema version the event was validated against, and
+    // the bounded validation summary when it was quarantined (0023).
+    schemaVersion: integer("schemaVersion"),
+    validationSummary: jsonb("validationSummary"),
+
     createdAt: timestamp("createdAt", { mode: "date", precision: 3 }).notNull().defaultNow(),
     updatedAt: timestamp("updatedAt", { mode: "date", precision: 3 }).notNull().$onUpdate(() => new Date()),
     dispatchedAt: timestamp("dispatchedAt", { mode: "date", precision: 3 }),

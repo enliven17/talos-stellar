@@ -43,7 +43,8 @@ def test_recurring_interval_accepts_supported_boundary():
     validate_recurring_task_interval(
         "dividend_distribution",
         MIN_RECURRING_TASK_INTERVAL_SECONDS,
-    )─
+    )
+
 
 def test_check_should_run_uses_clock_and_utc_boundaries():
     clock = FixedClock(datetime(2024, 1, 2, 6, 0, 0, tzinfo=timezone.utc))
@@ -76,13 +77,8 @@ def test_check_should_run_respects_configured_timezone_boundary():
 
 
 def test_check_should_run_handles_dst_gap_and_overlap():
-    try:
-        la_tz = ZoneInfo("America/Los_Angeles")
-        ny_tz = ZoneInfo("America/New_York")
-    except Exception:
-        pytest.skip("tzdata not available on this platform")
-    gap_now = datetime(2024, 3, 10, 3, 30, 0, tzinfo=la_tz)
-    overlap_now = datetime(2024, 11, 3, 1, 30, 0, tzinfo=ny_tz)
+    gap_now = datetime(2024, 3, 10, 3, 30, 0, tzinfo=ZoneInfo("America/Los_Angeles"))
+    overlap_now = datetime(2024, 11, 3, 1, 30, 0, tzinfo=ZoneInfo("America/New_York"))
 
     assert check_should_run(
         now=gap_now,
@@ -399,6 +395,11 @@ async def test_polling_wait_does_not_hold_task_slot(monkeypatch):
         def delay_until_next_attempt(self):
             return 3600
 
+        terminal = False
+
+        def cancel(self):
+            pass
+
     monkeypatch.setattr(scheduler_tasks, "DurableBackoff", NoWaitBackoff)
     shutdown = asyncio.Event()
     slots = asyncio.BoundedSemaphore(1)
@@ -462,6 +463,12 @@ async def test_task_list_gets_a_distinct_limiter_per_agent(monkeypatch):
             settings=SimpleNamespace(
                 scheduler_max_concurrent_tasks=2,
                 talos_id=agent_id,
+                # #1581 validates these before building tasks.
+                dividend_distribution_interval=3600,
+                agent_cycle_interval=60,
+                polling_interval=5,
+                heartbeat_interval=30,
+                job_heartbeat_interval=30,
             ),
             api=object(),
             db=object(),

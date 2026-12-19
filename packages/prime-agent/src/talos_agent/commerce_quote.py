@@ -346,7 +346,9 @@ def quote_clock_policy_diagnostics(
     return {
         "verdict": verdict.get("code") if isinstance(verdict, Mapping) else None,
         "expires_at": _expiry_iso(expires_at) if expires_at is not None else None,
-        "max_clock_skew_secs": policy.max_clock_skew_secs if policy is not None else None,
+        "max_clock_skew_secs": policy.max_clock_skew_secs
+        if policy is not None
+        else None,
         "min_remaining_validity_secs": (
             policy.min_remaining_validity_secs if policy is not None else None
         ),
@@ -375,7 +377,9 @@ def canonical_request_digest(request: Any) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def normalize_stellar_network(network: object, *, default: object = "testnet") -> str | None:
+def normalize_stellar_network(
+    network: object, *, default: object = "testnet"
+) -> str | None:
     """Normalize supported Stellar network labels to a chain-qualified value."""
     value = network.strip().lower() if isinstance(network, str) else ""
     if not value or value == "stellar":
@@ -467,7 +471,9 @@ def verify_quote_acceptance_receipt(
                 "code": INVALID_QUOTE_RECEIPT,
             }
 
-    if any(receipt.get(key) != expected[key] for key in expected if key != "receipt_digest"):
+    if any(
+        receipt.get(key) != expected[key] for key in expected if key != "receipt_digest"
+    ):
         return {
             "error": "Quote acceptance receipt does not match this purchase",
             "code": QUOTE_RECEIPT_MISMATCH,

@@ -42,7 +42,7 @@ test-agent:
 test-contracts:
     @echo "Running contracts tests..."
     cd contracts && cargo test
-    cd contracts && cargo build --target wasm32-unknown-unknown --release
+    cd contracts && cargo build --target wasm32v1-none --release
 
 # Run all package tests
 test-all: test-web test-sdk test-agent test-contracts

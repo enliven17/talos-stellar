@@ -631,7 +631,7 @@ Talos local toolchain doctor
 ✗ uv not found. Install uv using the instructions at https://docs.astral.sh/uv/getting-started/installation/.
 ✓ Rust compiler 1.98.1
 ✗ Cargo could not be executed (cargo). spawn cargo EACCES: permission denied. Install the stable Rust toolchain with rustup: https://rustup.rs/.
-✗ wasm32-unknown-unknown is not installed. Run `rustup target add wasm32-unknown-unknown`.
+✗ wasm32v1-none is not installed. Run `rustup target add wasm32v1-none`.
 ✗ Docker not found. Install Docker Desktop or Docker Engine: https://docs.docker.com/get-docker/.
 ! not installed (optional). Optional: install the Stellar CLI with `cargo install --locked stellar-cli --features opt`.
 ```
@@ -643,7 +643,7 @@ Talos local toolchain doctor
 - Python >= 3.11.0
 - `uv` package manager
 - Rust compiler and `cargo`
-- Rust target `wasm32-unknown-unknown` (for Soroban smart contracts in `contracts/`)
+- Rust target `wasm32v1-none` (for Soroban smart contracts in `contracts/`)
 - Docker (for the local stack)
 - Stellar CLI (optional)
 
@@ -671,7 +671,7 @@ pnpm doctor:test
    - Windows PowerShell: `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`
 3. **Rust Wasm Target**:
    ```bash
-   rustup target add wasm32-unknown-unknown
+   rustup target add wasm32v1-none
    ```
 4. **Node & pnpm**:
    ```bash
