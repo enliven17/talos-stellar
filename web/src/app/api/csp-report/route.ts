@@ -4,6 +4,7 @@ import {
   MAX_CSP_REPORT_BYTES,
   MAX_REPORTS_PER_BATCH,
   parseCspReports,
+  readCspReportBody,
 } from "@/lib/csp-report";
 
 export const runtime = "nodejs";
@@ -15,9 +16,10 @@ export const runtime = "nodejs";
  * src/proxy.ts.
  *
  * Reports are unauthenticated fire-and-forget telemetry: the handler is
- * cheap, size-capped, sanitised in `parseCspReports`, and rate-limited in
- * the proxy under its own `csp-report` bucket. Browsers ignore the response
- * body, so successful intake answers with an empty 204.
+ * cheap, size-capped while streaming by UTF-8 byte length, sanitised in
+ * `parseCspReports`, and rate-limited in the proxy under its own `csp-report`
+ * bucket. Browsers ignore the response body, so successful intake answers
+ * with an empty 204.
  */
 export async function POST(request: NextRequest) {
   const declaredLength = Number(request.headers.get("content-length"));
@@ -25,12 +27,12 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "payload_too_large" }, { status: 413 });
   }
 
-  const raw = await request.text();
-  if (raw.length > MAX_CSP_REPORT_BYTES) {
+  const body = await readCspReportBody(request.body);
+  if (body.tooLarge) {
     return NextResponse.json({ error: "payload_too_large" }, { status: 413 });
   }
 
-  const reports = parseCspReports(raw);
+  const reports = parseCspReports(body.text);
   if (reports === null) {
     return NextResponse.json({ error: "invalid_json" }, { status: 400 });
   }
