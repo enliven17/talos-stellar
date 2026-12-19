@@ -80,7 +80,7 @@ pub fn unpause_domain(env: &Env, domain_id: DomainId, auth_addr: &Address) {
 
     let status = PauseStatus {
         paused: false,
-        paused_by: auth_addr.clone(),
+        paused_by: old.paused_by,
         paused_at: old.paused_at,
         expires_at: 0,
     };
@@ -145,7 +145,8 @@ fn emit_domain_expired(env: &Env, domain_id: DomainId) {
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::{Address as _, Ledger};
+    use soroban_sdk::testutils::{Address as _, Events, Ledger};
+    use soroban_sdk::IntoVal;
 
     // soroban-sdk >= 22 only allows storage access inside a contract frame,
     // and one frame may not require_auth the same address twice, so each
@@ -376,6 +377,55 @@ mod tests {
             assert_eq!(status.paused_by, admin);
             assert_eq!(status.paused_at, 1_000_000);
             assert_eq!(status.expires_at, 1_000_500);
+        });
+    }
+
+    #[test]
+    fn test_unpause_preserves_original_pauser_and_emits_unpauser() {
+        let (env, pauser) = setup_env();
+        let unpauser = Address::generate(&env);
+        assert_ne!(pauser, unpauser);
+
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            pause_domain(&env, 1, &pauser, 100);
+        });
+        env.as_contract(&cid, || {
+            unpause_domain(&env, 1, &unpauser);
+            let status = get_pause_status(&env, 1).unwrap();
+            assert!(!status.paused);
+            assert_eq!(status.paused_by, pauser);
+            assert_eq!(status.paused_at, 1_000_000);
+            assert_eq!(status.expires_at, 0);
+
+            assert_eq!(
+                env.events().all(),
+                soroban_sdk::vec![
+                    &env,
+                    (
+                        cid.clone(),
+                        (symbol_short!("dom_resm"), unpauser.clone()).into_val(&env),
+                        (1u32,).into_val(&env),
+                    )
+                ]
+            );
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "Domain is not paused")]
+    fn test_unpause_already_unpaused_domain_panics() {
+        let (env, pauser) = setup_env();
+        let unpauser = Address::generate(&env);
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            pause_domain(&env, 1, &pauser, 0);
+        });
+        env.as_contract(&cid, || {
+            unpause_domain(&env, 1, &unpauser);
+        });
+        env.as_contract(&cid, || {
+            unpause_domain(&env, 1, &unpauser);
         });
     }
 }
