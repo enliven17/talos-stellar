@@ -4531,7 +4531,8 @@ export interface operations {
                             patronCount?: number;
                             activityCount?: number;
                             totalRevenue?: number;
-                            marketCap?: number;
+                            /** @description Exact pulsePrice × totalSupply product as a decimal string */
+                            marketCap?: string | null;
                         }[];
                     };
                 };
