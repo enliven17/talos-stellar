@@ -21,6 +21,18 @@ This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-
 
 Pass `limit` (1-100) and the returned `nextCursor` to continue from the next transaction. Results are ordered by timestamp descending with deterministic source and id tie-breakers. Cursors are opaque and malformed cursors return `400`.
 
+## Launch exit guard
+
+The `/launch` flow runs wallet-signed steps (Soroban registry registration, agent identity registration, database save) and then shows the agent API key exactly once on the genesis screen. Losing that screen mid-deployment or before the key is copied loses the work or the credential.
+
+The page therefore installs an exit guard while `submitting` is true or while the genesis API key is displayed but uncopied:
+
+- `beforeunload` blocks tab closes and reloads; the listener is removed as soon as the guard turns off.
+- In-app navigation away from `/launch` (header links, any other `<a>` including Next.js `<Link>`, and the genesis screen's "View TALOS" push) asks a confirmation dialog first.
+- Copying the API key clears the uncopied-key reason; the guard stays inactive on every wizard step before submission.
+
+Guard decisions live in `src/lib/launch-exit-guard.ts`, the confirmation copy in the i18n catalogue under the `launch.exitGuard.*` keys (`src/lib/i18n/messages/en.ts`, fail-closed to English like every other message), and the DOM wiring in `src/app/launch/use-launch-exit-guard.ts`. Focused tests: `tests/launch-exit-guard.unit.test.ts`.
+
 ## Payment route coverage
 
 Run the focused token-purchase and revenue-distribution route suites and enforce per-route V8 coverage thresholds locally:
