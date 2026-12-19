@@ -6,7 +6,11 @@ import { withTransactionRetry } from "@/db/db-retry";
 import { tlsTalos, tlsRevenues, tlsBuybackRequests } from "@/db/schema";
 import { and, eq, sum } from "drizzle-orm";
 import { verifyAgentApiKey } from "@/lib/auth";
-import { OPERATOR_PUBLIC_KEY } from "@/lib/stellar-config";
+import {
+  OPERATOR_PUBLIC_KEY,
+  STELLAR_HORIZON_URL,
+  STELLAR_NETWORK_PASSPHRASE,
+} from "@/lib/stellar-config";
 import { errorResponse } from "@/lib/api-response";
 import { parseBody, buybackSchema, idempotencyKeySchema, formatValidationIssues } from "@/lib/schemas";
 
@@ -79,6 +83,10 @@ async function _POST(
       return Response.json({ error: "STELLAR_OPERATOR_SECRET_KEY not configured" }, { status: 500 });
     }
 
+    if (!STELLAR_HORIZON_URL || !STELLAR_NETWORK_PASSPHRASE) {
+      return Response.json({ error: "Invalid Stellar network configuration" }, { status: 500 });
+    }
+
     // ── Idempotency check / claim ──────────────────────────────────
     if (idempotencyKey) {
       const existing = await db.query.tlsBuybackRequests.findFirst({
@@ -141,11 +149,11 @@ async function _POST(
 
     const [mitosCode, mitosIssuer] = assetCode.split(":");
     const {
-      Keypair, Asset, TransactionBuilder, Operation, BASE_FEE, Networks, Horizon,
+      Keypair, Asset, TransactionBuilder, Operation, BASE_FEE, Horizon,
     } = await import("@stellar/stellar-sdk");
 
     const operatorKeypair = Keypair.fromSecret(operatorSecret);
-    const server = new Horizon.Server("https://horizon-testnet.stellar.org");
+    const server = new Horizon.Server(STELLAR_HORIZON_URL);
 
     let txHash: string;
     try {
@@ -156,7 +164,7 @@ async function _POST(
       // Build TX: send USDC to burn address (issuer) + burn Mitos (send to issuer)
       const tx = new TransactionBuilder(account, {
         fee: BASE_FEE,
-        networkPassphrase: Networks.TESTNET,
+        networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
       })
         // Burn Mitos: send tokens back to issuer (issuer can't spend own tokens = effective burn)
         .addOperation(Operation.payment({
@@ -266,11 +274,11 @@ async function _GET(
 
     // Check on-chain Mitos balance of operator
     let operatorMitosBalance = 0;
-    if (talos.stellarAssetCode?.includes(":")) {
+    if (talos.stellarAssetCode?.includes(":") && STELLAR_HORIZON_URL) {
       try {
         const [mitosCode, mitosIssuer] = talos.stellarAssetCode.split(":");
         const { Horizon } = await import("@stellar/stellar-sdk");
-        const server = new Horizon.Server("https://horizon-testnet.stellar.org");
+        const server = new Horizon.Server(STELLAR_HORIZON_URL);
         const account = await server.loadAccount(OPERATOR_PUBLIC_KEY);
         const balance = (account.balances as Array<{ asset_code?: string; asset_issuer?: string; balance?: string }>).find(
           b => b.asset_code === mitosCode && b.asset_issuer === mitosIssuer,

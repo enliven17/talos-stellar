@@ -6,22 +6,30 @@ vi.mock("@/db", () => ({ db: {} }));
 vi.mock("@/lib/fulfillment", () => ({ fulfillInstant: vi.fn() }));
 vi.mock("@/lib/reputation-ledger", () => ({ ingestJobToLedger: vi.fn() }));
 
-// Routes that build USDC payments from USDC_ISSUER.
+// Routes that build Stellar transactions from validated stellar-config.
 const PAYMENT_ROUTES = [
   ["POST /api/talos/:id/jobs", () => import("../src/app/api/talos/[id]/jobs/route")],
   [
     "POST /api/talos/:id/revenue/distribute",
     () => import("../src/app/api/talos/[id]/revenue/distribute/route"),
   ],
+  [
+    "POST /api/talos/:id/revenue/buyback",
+    () => import("../src/app/api/talos/[id]/revenue/buyback/route"),
+  ],
 ] as const;
 
 function stubStellarEnv(env: {
   network?: string;
   publicNetwork?: string;
+  horizonUrl?: string;
+  publicHorizonUrl?: string;
   issuer?: string;
 }) {
   vi.stubEnv("STELLAR_NETWORK", env.network ?? "");
   vi.stubEnv("NEXT_PUBLIC_STELLAR_NETWORK", env.publicNetwork ?? "");
+  vi.stubEnv("STELLAR_HORIZON_URL", env.horizonUrl ?? "");
+  vi.stubEnv("NEXT_PUBLIC_STELLAR_HORIZON_URL", env.publicHorizonUrl ?? "");
   vi.stubEnv("STELLAR_USDC_ISSUER", env.issuer ?? "");
   vi.stubEnv("NEXT_PUBLIC_STELLAR_USDC_ISSUER", "");
   vi.resetModules();
@@ -65,6 +73,19 @@ describe("payment routes honour Stellar asset config validation", () => {
       );
       expect(error?.message).toMatch(/invalid_issuer/);
       expect(error?.message).not.toContain(malformed);
+    });
+
+    it("refuses to load when mainnet is paired with the testnet Horizon URL", async () => {
+      stubStellarEnv({
+        network: "mainnet",
+        horizonUrl: "https://horizon-testnet.stellar.org",
+      });
+      await expect(load()).rejects.toThrow(/horizon_network_mismatch/);
+    });
+
+    it("refuses to load with a malformed Horizon URL", async () => {
+      stubStellarEnv({ horizonUrl: "not-a-url" });
+      await expect(load()).rejects.toThrow(/invalid_horizon_url/);
     });
   });
 });

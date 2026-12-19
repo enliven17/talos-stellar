@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Keypair, Networks } from "@stellar/stellar-sdk";
 import {
+  CANONICAL_HORIZON_URLS,
   CANONICAL_USDC_ISSUERS,
   StellarConfigError,
   resolveStellarAssetConfig,
@@ -28,6 +29,7 @@ describe("validateStellarAssetConfig", () => {
         config: {
           network: "testnet",
           networkPassphrase: Networks.TESTNET,
+          horizonUrl: CANONICAL_HORIZON_URLS.testnet,
           usdcIssuer: TESTNET_ISSUER,
           customIssuer: false,
         },
@@ -41,6 +43,7 @@ describe("validateStellarAssetConfig", () => {
         config: {
           network: "mainnet",
           networkPassphrase: Networks.PUBLIC,
+          horizonUrl: CANONICAL_HORIZON_URLS.mainnet,
           usdcIssuer: MAINNET_ISSUER,
           customIssuer: false,
         },

@@ -2,7 +2,12 @@ import { NextRequest } from "next/server";
 import { db } from "@/db";
 import { tlsTalos, tlsPatrons, tlsRevenues, tlsDividends } from "@/db/schema";
 import { eq, and, sum } from "drizzle-orm";
-import { OPERATOR_PUBLIC_KEY, USDC_ISSUER } from "@/lib/stellar-config";
+import {
+  OPERATOR_PUBLIC_KEY,
+  STELLAR_HORIZON_URL,
+  STELLAR_NETWORK_PASSPHRASE,
+  USDC_ISSUER,
+} from "@/lib/stellar-config";
 import { createId } from "@paralleldrive/cuid2";
 import { withTraceContext } from "@/lib/tracing";
 
@@ -91,14 +96,18 @@ async function handlePost(
       return Response.json({ error: "STELLAR_OPERATOR_SECRET_KEY not configured" }, { status: 500 });
     }
 
+    if (!STELLAR_HORIZON_URL || !STELLAR_NETWORK_PASSPHRASE) {
+      return Response.json({ error: "Invalid Stellar network configuration" }, { status: 500 });
+    }
+
     const {
-      Keypair, Asset, TransactionBuilder, Operation, BASE_FEE, Networks, Horizon,
+      Keypair, Asset, TransactionBuilder, Operation, BASE_FEE, Horizon,
     } = await import("@stellar/stellar-sdk");
 
     const USDC_ISSUER_VAL = USDC_ISSUER;
     const usdc = new Asset("USDC", USDC_ISSUER_VAL);
     const operatorKeypair = Keypair.fromSecret(operatorSecret);
-    const server = new Horizon.Server("https://horizon-testnet.stellar.org");
+    const server = new Horizon.Server(STELLAR_HORIZON_URL);
 
     const transfers: { patron: string; amount: number; txHash: string }[] = [];
     const errors: { patron: string; error: string }[] = [];
@@ -113,7 +122,7 @@ async function handlePost(
         const operatorAccount = await server.loadAccount(operatorKeypair.publicKey());
         const tx = new TransactionBuilder(operatorAccount, {
           fee: BASE_FEE,
-          networkPassphrase: Networks.TESTNET,
+          networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
         })
           .addOperation(Operation.payment({
             destination: patron.stellarPublicKey,
