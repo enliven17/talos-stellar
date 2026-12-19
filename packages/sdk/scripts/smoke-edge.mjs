@@ -1,3 +1,4 @@
+
 #!/usr/bin/env node
 /**
  * Edge / Worker-like runtime smoke test.
@@ -11,8 +12,10 @@
  *   - Uint8Array, ArrayBuffer, Promise, Date, Map, Set, AbortController, Headers, URL, ...
  *
  * Then it asserts the ESM SDK can be evaluated in that restricted environment
- * and its exported classes can be instantiated without touching Node APIs —
- * proving the SDK is safe to load inside an Edge worker.
+ * and its exported classes can be instantiated without touching Node APIs.
+ *
+ * It also verifies a real talos-request-v1 Ed25519 signature inside the
+ * restricted sandbox and checks that replay protection rejects a reused nonce.
  *
  * Finally every declared subpath export (`./webhooks`, `./events`, `./errors`)
  * is bundled the way a serverless build would bundle it and loaded in the same
@@ -46,6 +49,8 @@ const edgeGlobal = {
   TextEncoder,
   TextDecoder,
   crypto,
+  btoa,
+  atob,
   fetch: () => {
     throw new Error("fetch should not be called during edge import smoke test");
   },
@@ -167,10 +172,15 @@ console.log("[compat:edge] sandbox excludes Node built-ins (process/Buffer/requi
 // concatenated ESM dist files as a script while shimming `export` semantics.
 // This is imperfect for import semantics, but matches what bundlers do and
 // catches any import-time Node API use that would break in Edge.
+// Not part of the edge library surface: `cli.js` is a self-contained Node-only
+// bundle (build:cli) and `testing/` holds test utilities; concatenating either
+// would redeclare identifiers the library modules already define.
+const EDGE_EXCLUDED = new Set([join(ESM_DIR, "cli.js"), join(ESM_DIR, "testing")]);
 const files = [];
 (function walk(dir) {
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
+    if (EDGE_EXCLUDED.has(full)) continue;
     const s = statSync(full);
     if (s.isDirectory()) walk(full);
     else if (full.endsWith(".js")) files.push(full);
@@ -304,6 +314,8 @@ check("FaultType", "enum");
 check("generateKeypair", "function");
 check("isValidPublicKey", "function");
 check("isValidSecretKey", "function");
+check("canonicalizeRequest", "function");
+check("verifyRequestSignature", "function");
 
 // When TalosClient is present, instantiate one and confirm method shape.
 if (typeof sdk.TalosClient === "function") {
@@ -344,6 +356,129 @@ if (typeof sdk.planChaosScenario === "function") {
   );
   console.log("  + deterministic chaos fixtures OK (edge sandbox)");
 }
+
+// Verify a real talos-request-v1 signature inside the Node-free sandbox.
+async function checkEdgeRequestVerifier() {
+  if (
+    typeof sdk.canonicalizeRequest !== "function" ||
+    typeof sdk.verifyRequestSignature !== "function"
+  ) {
+    console.log("[compat:edge] verifier exports unavailable in fallback concatenation — skipping verifier runtime check");
+    return;
+  }
+
+  assert.equal(typeof btoa, "function", "edge smoke host must provide btoa");
+  assert.equal(typeof atob, "function", "edge smoke host must provide atob");
+
+  const keypair = Keypair.random();
+  const now = Date.now();
+
+  const request = {
+    method: "POST",
+    url: "https://example.test/v1/edge-verification?b=2&a=1",
+    headers: {
+      "content-type": "application/json",
+      "x-edge-smoke": "verifier",
+    },
+    body: JSON.stringify({ edge: true, amount: 42 }),
+    timestamp: new Date(now).toISOString(),
+    nonce: "edge-smoke-nonce-1789",
+  };
+
+  // Canonicalization runs in the restricted VM context.
+  const canonicalBytes = await sdk.canonicalizeRequest(request);
+
+  // The host signs the exact canonical bytes using a real Stellar keypair.
+  // Buffer is used only here, outside the edge sandbox.
+  const signature = {
+    algorithm: "ed25519",
+    keyId: keypair.publicKey(),
+    signature: new Uint8Array(keypair.sign(Buffer.from(canonicalBytes))),
+  };
+
+  assert.equal(
+    StrKey.isValidEd25519PublicKey(signature.keyId),
+    true,
+    "smoke verifier keyId must be a valid Stellar G... public key",
+  );
+
+  const claimedNonces = new Set();
+  const nonceStore = {
+    async claim(keyId, nonce, expiresAt) {
+      assert.equal(keyId, signature.keyId);
+      assert.equal(nonce, request.nonce);
+      assert.ok(Number.isFinite(expiresAt));
+      const key = `${keyId}:${nonce}`;
+      if (claimedNonces.has(key)) return false;
+      claimedNonces.add(key);
+      return true;
+    },
+  };
+
+  const options = {
+    nonceStore,
+    maxAgeMs: 60_000,
+    maxFutureSkewMs: 5_000,
+    now,
+  };
+
+  const verified = await sdk.verifyRequestSignature(
+    request,
+    signature,
+    options,
+  );
+
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(verified)),
+    { valid: true },
+    "valid Ed25519 request signature should verify inside edge sandbox",
+  );
+
+  console.log("  + Ed25519 request signature verified inside edge sandbox");
+
+  const replayed = await sdk.verifyRequestSignature(
+    request,
+    signature,
+    options,
+  );
+
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(replayed)),
+    { valid: false, reason: "REPLAYED_NONCE" },
+    "a previously claimed nonce must be rejected inside edge sandbox",
+  );
+
+  console.log("  + replayed request nonce rejected inside edge sandbox");
+
+  const tamperedRequest = {
+    ...request,
+    body: JSON.stringify({ edge: true, amount: 43 }),
+    nonce: "edge-smoke-tampered-nonce-1789",
+  };
+
+  const tampered = await sdk.verifyRequestSignature(
+    tamperedRequest,
+    signature,
+    {
+      ...options,
+      nonceStore: {
+        async claim() {
+          throw new Error("nonce store must not be reached for invalid signatures");
+        },
+      },
+    },
+  );
+
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(tampered)),
+    { valid: false, reason: "INVALID_SIGNATURE" },
+    "a tampered request body must fail signature verification",
+  );
+
+  console.log("  + tampered request rejected before nonce claim");
+}
+
+await checkEdgeRequestVerifier();
 
 // Malformed / boundary: constructing with missing baseUrl should be explicit, not silent Node crash.
 if (typeof sdk.TalosClient === "function") {
