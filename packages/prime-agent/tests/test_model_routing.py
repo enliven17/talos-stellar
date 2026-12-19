@@ -27,6 +27,7 @@ from talos_agent.routing import (
     RoutingPolicy,
     UsageRecord,
     UsageTracker,
+    UsageValidationError,
     _build_default_registry,
 )
 from talos_agent.routing.fallback import _summarise_exception
@@ -39,7 +40,6 @@ from talos_agent.routing.provider import (
     ProviderStatus,
     TaskType,
 )
-
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Test helpers
@@ -54,8 +54,8 @@ class _FakeProvider(LLMProvider):
         name: str = "fake",
         *,
         capabilities: ProviderCapabilities | None = None,
-        cost_per_1k_input: Decimal = Decimal("0"),
-        cost_per_1k_output: Decimal = Decimal("0"),
+        cost_per_1k_input: Decimal = Decimal(0),
+        cost_per_1k_output: Decimal = Decimal(0),
         avg_latency_ms: float = 500.0,
         privacy_level: str = "external",
         default_model: str = "fake-model",
@@ -306,7 +306,7 @@ class TestProviderRegistry:
         registry.register(p)
         # 1000 input + 500 output tokens
         cost = registry.get_cost_estimate("costly", 1000, 500)
-        expected = Decimal("0.01") * Decimal("1") + Decimal("0.03") * Decimal("0.5")
+        expected = Decimal("0.01") * Decimal(1) + Decimal("0.03") * Decimal("0.5")
         assert cost == expected
 
     def test_get_cost_estimate_for_unknown_provider(self):
@@ -636,7 +636,7 @@ class TestUsageTracker:
         assert record.completion_tokens == 50
         assert record.total_tokens == 150
         assert record.success is True
-        assert record.cost_usd > Decimal("0")
+        assert record.cost_usd > Decimal(0)
         assert record.timestamp > 0
 
     @pytest.mark.asyncio
@@ -647,7 +647,7 @@ class TestUsageTracker:
             prompt_tokens=100,
             completion_tokens=50,
         )
-        assert record.cost_usd == Decimal("0")
+        assert record.cost_usd == Decimal(0)
 
     @pytest.mark.asyncio
     async def test_snapshot_aggregates_correctly(self):
@@ -657,7 +657,7 @@ class TestUsageTracker:
         snapshot = self.tracker.snapshot()
         assert snapshot.total_prompt_tokens == 300
         assert snapshot.total_completion_tokens == 150
-        assert snapshot.total_cost_usd > Decimal("0")
+        assert snapshot.total_cost_usd > Decimal(0)
         assert snapshot.record_count == 2
 
         prov = snapshot.provider_totals["tracked-provider"]
@@ -671,7 +671,7 @@ class TestUsageTracker:
         snapshot = self.tracker.snapshot()
         assert snapshot.total_prompt_tokens == 0
         assert snapshot.total_completion_tokens == 0
-        assert snapshot.total_cost_usd == Decimal("0")
+        assert snapshot.total_cost_usd == Decimal(0)
         assert snapshot.record_count == 0
         assert snapshot.provider_totals == {}
 
@@ -681,7 +681,7 @@ class TestUsageTracker:
         assert usage == {}
 
     def test_check_budget_within_limits(self):
-        config = BudgetConfig(max_cost_usd=Decimal("100"))
+        config = BudgetConfig(max_cost_usd=Decimal(100))
         within = self.tracker.check_budget(config)
         assert within is True
 
@@ -733,6 +733,22 @@ class TestUsageTracker:
         await tracker.record("tracked-provider", "m", 10, 5)
         assert len(callback_records) == 1
         assert callback_records[0].provider_name == "tracked-provider"
+
+    @pytest.mark.asyncio
+    async def test_record_rejects_negative_token_counts(self):
+        with pytest.raises(UsageValidationError, match="prompt_tokens"):
+            await self.tracker.record("tracked-provider", "m", -1, 5)
+        with pytest.raises(UsageValidationError, match="completion_tokens"):
+            await self.tracker.record("tracked-provider", "m", 1, -5)
+        assert self.tracker.snapshot().record_count == 0
+
+    @pytest.mark.asyncio
+    async def test_record_rejects_non_integer_token_counts(self):
+        with pytest.raises(UsageValidationError, match="prompt_tokens"):
+            await self.tracker.record("tracked-provider", "m", 1.5, 5)  # type: ignore[arg-type]
+        with pytest.raises(UsageValidationError, match="completion_tokens"):
+            await self.tracker.record("tracked-provider", "m", 1, True)  # type: ignore[arg-type]
+        assert self.tracker.snapshot().record_count == 0
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
