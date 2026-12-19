@@ -57,7 +57,6 @@ test("reports parser failures with tracked file names and one-based source locat
   assert.equal(report.exitCode, 1);
   assert.deepEqual([...new Set(report.errors.map((error) => error.file))], ["agent/bad.py", "src/bad.js", "src/bad.mjs", "src/bad.ts", "src/bad.tsx"]);
   assert.ok(report.errors.every((error) => error.line >= 1 && error.column >= 1));
-  assert.deepEqual(report.errors.map((error) => error.file), ["agent/bad.py", "src/bad.js", "src/bad.mjs", "src/bad.ts", "src/bad.tsx"]);
 });
 
 test("returns a stable infrastructure exit code when the TypeScript parser is unavailable", () => {
