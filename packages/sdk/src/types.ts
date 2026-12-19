@@ -74,6 +74,13 @@ export interface DiscoverServicesParams {
    * regardless of the client default. Surfaces as `TalosTimeoutError`.
    */
   timeoutMs?: number;
+  /**
+   * Per-request required endpoint capabilities. After a 2xx response, the
+   * client reads a bounded capability snapshot from the response headers and
+   * throws {@link TalosCapabilityError} when a required API version or feature
+   * flag is not advertised. Omit to skip negotiation.
+   */
+  requireCapabilities?: RequiredCapabilities;
 }
 
 export interface PurchaseServiceParams {
@@ -94,6 +101,13 @@ export interface CursorRequestOptions extends CursorPageParams {
    * regardless of the client default. Surfaces as `TalosTimeoutError`.
    */
   timeoutMs?: number;
+  /**
+   * Per-request required endpoint capabilities. After a 2xx response, the
+   * client reads a bounded capability snapshot from the response headers and
+   * throws {@link TalosCapabilityError} when a required API version or feature
+   * flag is not advertised. Omit to skip negotiation.
+   */
+  requireCapabilities?: RequiredCapabilities;
 }
 
 export interface ActivityPageOptions extends CursorRequestOptions {
@@ -147,6 +161,77 @@ export interface CreatePlaybookParams {
 export interface TransferParams {
   to: string;
   amount: number;
+}
+
+// ── Job lease types ──────────────────────────────────────────────
+
+/** Params for claiming a job lease (POST /api/jobs/:id/claim). */
+export interface ClaimJobParams {
+  /** Lease time-to-live in seconds. Positive integer, max 3600. */
+  ttlSeconds?: number;
+}
+
+/** Params for heartbeating / extending a job lease (POST /api/jobs/:id/heartbeat). */
+export interface HeartbeatJobParams {
+  /** The fencing token returned when the lease was claimed. */
+  fencingToken: number;
+}
+
+/** Params for extending a job lease (alias for heartbeat). */
+export interface ExtendJobLeaseParams {
+  /** The fencing token returned when the lease was claimed. */
+  fencingToken: number;
+  /** Optional additional TTL in seconds to request. */
+  ttlSeconds?: number;
+}
+
+/** Params for releasing a job lease (POST /api/jobs/:id/release). */
+export interface ReleaseJobParams {
+  /** The fencing token returned when the lease was claimed. */
+  fencingToken: number;
+}
+
+/** Params for reporting job progress (POST /api/jobs/:id/progress). */
+export interface ReportJobProgressParams {
+  /** Progress percentage 0-100. */
+  percent?: number;
+  /** Current stage label (1-64 chars). */
+  stage?: string;
+  /** Human-readable progress message (1-280 chars). */
+  message?: string;
+  /** The fencing token returned when the lease was claimed. */
+  fencingToken?: number;
+}
+
+/** Response from a successful job claim. */
+export interface ClaimedJob {
+  id: string;
+  leasedBy: string;
+  leasedAt: string;
+  leaseExpiresAt: string;
+  fencingToken: number;
+  status: string;
+}
+
+/** Response from a successful heartbeat / lease extension. */
+export interface HeartbeatResponse {
+  renewed: boolean;
+  leaseExpiresAt: string;
+}
+
+/** Response from a successful lease release. */
+export interface ReleaseJobResponse {
+  released: boolean;
+  jobId: string;
+}
+
+/** Response from a successful progress report. */
+export interface JobProgressResponse {
+  id: string;
+  status: string;
+  progress: unknown;
+  fencingToken: number;
+  updatedAt: string;
 }
 
 // ── Response types ───────────────────────────────────────────────
@@ -238,6 +323,7 @@ export interface CommerceService {
   id: string;
   talosId: string;
   serviceName: string;
+  category?: string;
   description?: string;
   price: string;
   currency: string;
@@ -451,6 +537,88 @@ export interface BuyerProofDiagnostics {
  */
 export type BuyerProofDiagnosticCallback = (diag: BuyerProofDiagnostics) => void;
 
+// ── Governance Proposals ─────────────────────────────────────────
+
+export const PROPOSAL_STATUSES = ["pending", "approved", "rejected"] as const;
+export type ProposalStatus = (typeof PROPOSAL_STATUSES)[number];
+
+export function isValidProposalStatus(status: unknown): status is ProposalStatus {
+  return typeof status === "string" && (PROPOSAL_STATUSES as readonly string[]).includes(status);
+}
+
+export interface ListProposalsParams {
+  status?: ProposalStatus | (string & {});
+  limit?: number;
+  signal?: AbortSignal;
+  /**
+   * Per-request timeout in milliseconds. Overrides the client-level
+   * `timeoutMs` for this single call. `0` disables the timeout for this call
+   * regardless of the client default. Surfaces as `TalosTimeoutError`.
+   */
+  timeoutMs?: number;
+}
+
+export interface Proposal {
+  id: string;
+  talosId: string;
+  talosName: string;
+  type: string;
+  title: string;
+  description: string | null;
+  amount: string | null;
+  status: ProposalStatus | string;
+  decidedBy: string | null;
+  decidedAt: string | null;
+  txHash: string | null;
+  createdAt: string;
+}
+
+// ── Marketplace Search ───────────────────────────────────────────
+
+export interface CapabilityFilter {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  isActive: boolean;
+}
+
+export interface MarketplaceSearchResult {
+  id: string;
+  title: string;
+  description: string;
+  capabilities: string[];
+  price: number;
+  currency: string;
+  provider: string;
+  rating: number;
+  createdAt: string;
+}
+
+export interface MarketplaceSearchResponse {
+  results: MarketplaceSearchResult[];
+  total: number;
+  page: number;
+  limit: number;
+  filters: {
+    capabilities: CapabilityFilter[];
+  };
+}
+
+export interface MarketplaceSearchParams {
+  q?: string;
+  capabilities?: string[] | string;
+  limit?: number;
+  page?: number;
+  signal?: AbortSignal;
+  /**
+   * Per-request timeout in milliseconds. Overrides the client-level
+   * `timeoutMs` for this single call. `0` disables the timeout for this call
+   * regardless of the client default. Surfaces as `TalosTimeoutError`.
+   */
+  timeoutMs?: number;
+}
+
 // ── Webhook subscriptions ───────────────────────────────────────────────────
 //
 // Management of outbound webhook subscriptions (create/list/delete/rotate).
@@ -528,4 +696,125 @@ export interface FinalizeWebhookSecretRotationResult {
   id: string;
   previousSecretCleared: boolean;
   rotationActive: false;
+}
+
+
+// ── Scoped API key types ──────────────────────────────────────────────────
+
+/**
+ * All permission scopes available on a Talos API key.
+ *
+ * Scope typos are compile-time errors — any string outside this union will be
+ * rejected by TypeScript before reaching the network.
+ */
+export type TalosScope =
+  | "activity:read"
+  | "activity:write"
+  | "revenue:read"
+  | "revenue:write"
+  | "approvals:read"
+  | "approvals:write"
+  | "service:read"
+  | "service:write"
+  | "wallet:read"
+  | "wallet:write"
+  | "playbooks:read"
+  | "playbooks:write"
+  | "keys:read"
+  | "keys:write";
+
+export interface ApiKey {
+  id: string;
+  talosId: string;
+  name: string;
+  scopes: TalosScope[];
+  /** Last 4 characters of the key value — full value never returned after creation. */
+  keyMasked: string;
+  createdAt: string;
+  lastUsedAt?: string;
+}
+
+/** Returned only once at creation time; the plaintext key is never logged or returned again. */
+export interface ApiKeyCreated extends ApiKey {
+  /** Full key value — store securely; not returned in any subsequent request. */
+  keyOnce: string;
+}
+
+export interface CreateApiKeyParams {
+  name: string;
+  scopes: TalosScope[];
+}
+
+export interface RegenerateKeyParams {
+  stellarPublicKey: string;
+  signature: string;
+  message: string;
+}
+// ── Webhook Deliveries ───────────────────────────────────────────
+
+export type WebhookDeliveryStatus =
+  | "pending"
+  | "success"
+  | "failed"
+  | "dead_letter"
+  | (string & {});
+
+export interface WebhookDelivery {
+  id: string;
+  subscriptionId: string;
+  eventType: string;
+  status: WebhookDeliveryStatus;
+  attempts: number;
+  maxAttempts: number;
+  lastStatusCode: number | null;
+  lastError: string | null;
+  lastAttemptAt: string | null;
+  nextAttemptAt: string | null;
+  completedAt: string | null;
+  createdAt: string;
+}
+
+export interface ListWebhookDeliveriesParams extends CursorRequestOptions {
+  status?: string;
+  subscriptionId?: string;
+  eventType?: string;
+}
+
+export type WebhookDeliveryPage = CursorPage<WebhookDelivery>;
+
+// ── Endpoint capability negotiation ───────────────────────────────────────────
+
+/**
+ * Capabilities an endpoint advertises on a single response. Parsed from a
+ * bounded subset of response headers by {@link parseEndpointCapabilities}.
+ *
+ * - `apiVersion`: the API version the endpoint serves (e.g. `"v1"`), or
+ *   `undefined` when the endpoint did not advertise one.
+ * - `features`: feature flags the endpoint supports. Trimmed, deduplicated,
+ *   and bounded in count/length so a hostile or misconfigured endpoint cannot
+ *   exhaust memory. The array is frozen.
+ */
+export interface EndpointCapabilities {
+  /** Advertised API version string (e.g. `"v1"`), or `undefined` if absent. */
+  apiVersion?: string;
+  /** Advertised feature flags (trimmed, deduplicated, bounded). Frozen. */
+  features: readonly string[];
+}
+
+/**
+ * Capabilities a caller requires of an endpoint for a single request.
+ *
+ * - `apiVersion`: a single version string, or a list of acceptable versions.
+ *   The endpoint must advertise exactly one of them.
+ * - `features`: feature flags the endpoint must advertise. The endpoint must
+ *   advertise every listed flag.
+ *
+ * Matching is exact and case-sensitive after trimming whitespace; see
+ * {@link satisfiesCapabilities}.
+ */
+export interface RequiredCapabilities {
+  /** A single acceptable API version, or a list of acceptable versions. */
+  apiVersion?: string | string[];
+  /** Feature flags the endpoint must advertise. */
+  features?: string[];
 }

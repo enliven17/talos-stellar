@@ -43,6 +43,7 @@ function deadEvent(overrides: Partial<OutboxEvent> = {}): OutboxEvent {
     maxAttempts: 8,
     dedupeKey: "dedupe-DO-NOT-LEAK",
     lastError: "consumer failed: Bearer tak_live_secret123",
+    originalEventId: null,
     createdAt: new Date("2026-09-01T00:00:00.000Z"),
     updatedAt: new Date("2026-09-01T00:05:00.000Z"),
     dispatchedAt: null,
@@ -105,6 +106,7 @@ describe("GET /api/admin/outbox/dead-letter — listing", () => {
         attempts: 8,
         maxAttempts: 8,
         lastError: "consumer failed: [redacted]",
+        originalEventId: null,
         createdAt: "2026-09-01T00:00:00.000Z",
         deadLetteredAt: "2026-09-01T00:05:00.000Z",
       },
@@ -184,12 +186,16 @@ describe("dead-letter view ↔ existing admin routes (regression)", () => {
     const listed = await (await deadLetterRoute(authed(PATH))).json();
     const id = listed.deadLetters[0].id;
 
-    mocks.outbox.requeue.mockResolvedValue(deadEvent({ id, status: "pending", attempts: 0, lastError: null }));
+    mocks.outbox.requeue.mockResolvedValue(
+      deadEvent({ id, status: "pending", attempts: 0, lastError: null, originalEventId: "evt_dead" }),
+    );
     const retried = await retryRoute(authed(`/api/admin/outbox/${id}/retry`, "POST"), {
       params: Promise.resolve({ id }),
     });
     expect(retried.status).toBe(200);
     expect(mocks.outbox.requeue).toHaveBeenCalledWith("evt_dead");
+    const retriedBody = await retried.json();
+    expect(retriedBody.originalEventId).toBe("evt_dead");
 
     // After a requeue the event is no longer dead_letter, so the view drops it.
     mocks.outbox.listEvents.mockResolvedValueOnce({ events: [], nextCursor: null });

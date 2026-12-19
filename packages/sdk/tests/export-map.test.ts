@@ -1,4 +1,4 @@
-/*
+/**
  * Export-map checks for the published `@talos-protocol/sdk` manifest.
  *
  * These tests run without a build. They assert that `package.json` wires up
@@ -13,7 +13,7 @@
  * exports map and comparing the two module surfaces — lives in
  * scripts/smoke-export-map.mjs (`npm run compat:exports`), which needs a build.
  *
- * All rules live in scripts/export-map-lib.mj so both halves agree.
+ * All rules live in scripts/export-map-lib.mjs so both halves agree.
  */
 
 import { describe, it, expect } from "vitest";
@@ -35,11 +35,11 @@ const shippedPackage = JSON.parse(
 
 const TESTING_SUBPATH = "./testing";
 const TESTING_IMPORT = "./dist/esm/testing/index.js";
-const TESTING_REQUIRE = "./dist/cjm/testing/index.cjs";
+const TESTING_REQUIRE = "./dist/cjs/testing/index.cjs";
 const TESTING_TYPES = "./dist/esm/testing/index.d.ts";
 
 /** A minimal manifest that satisfies every rule, used as a mutation base. */
-declare function basePackage(overrides?: Record<string, unknown>): Record<string, unknown> {
+function basePackage(overrides: Record<string, unknown> = {}) {
   return {
     name: "@talos-protocol/sdk",
     version: "0.1.0",
@@ -50,14 +50,9 @@ declare function basePackage(overrides?: Record<string, unknown>): Record<string
     exports: {
       ".": {
         import: "./dist/esm/index.js",
-        require: "./dist/cjm/index.cjs",
+        require: "./dist/cjs/index.cjs",
         types: "./dist/esm/index.d.ts",
         browser: "./dist/browser/sdk.bundle.js",
-      },
-      [TESTING_SUBPATH]: {
-        import: TESTING_IMPORT,
-        require: TESTING_REQUIRE,
-        types: TESTING_TYPES,
       },
     },
     ...overrides,
@@ -66,9 +61,7 @@ declare function basePackage(overrides?: Record<string, unknown>): Record<string
 
 /** Validate a manifest whose `exports["."]` is replaced with `root`. */
 function validateRoot(root: unknown) {
-  const base = basePackage();
-  const exports = { ...(base.exports as Record<string, unknown>), ".": root };
-  return validateExportMap(basePackage({ exports }));
+  return validateExportMap(basePackage({ exports: { ".": root } }));
 }
 
 function expectError(result: ReturnType<typeof validateExportMap>, fragment: string) {
@@ -100,7 +93,7 @@ describe("Export map — shipped manifest (positive)", () => {
       unknown
     >;
     expect(root.import).toBe("./dist/esm/index.js");
-    expect(root.require).toBe("./dist/cjm/index.cjs");
+    expect(root.require).toBe("./dist/cjs/index.cjs");
     expect(root.import).not.toBe(root.require);
   });
 
@@ -126,7 +119,7 @@ describe("Export map — shipped manifest (positive)", () => {
 
   it("reports each declared target exactly once", () => {
     const conditions = result.targets.map((target) => target.condition).sort();
-    expect(conditions).toEqual(["browser","import","require","types"]);
+    expect(conditions).toEqual(["browser", "import", "require", "types"]);
   });
 });
 
@@ -135,12 +128,12 @@ describe("Export map — testing subpath", () => {
   const testing = exports[TESTING_SUBPATH] as Record<string, unknown> | undefined;
 
   it("declares the ./testing subpath", () => {
-    expect(testing).toBeTypeof("object");
+    expect(testing).toBeTypeOf("object");
   });
 
   it("wires import, require and types for the testing subpath", () => {
     expect(testing!.import).toBe(TESTING_IMPORT);
-    expect(testing!.require).toBe(TESTING_REQUIREA);
+    expect(testing!.require).toBe(TESTING_REQUIRE);
     expect(testing!.types).toBe(TESTING_TYPES);
   });
 
@@ -156,8 +149,12 @@ describe("Export map — testing subpath", () => {
 
   it("validates the testing subpath with the shared rules", () => {
     const result = validateExportMap(shippedPackage);
-    const testingTargets = result.targets.filter((t) => t.subpath === TESTING_SUBPATH);
-    expect(testingTargets.map((t) => t.condition).sort()).toEqual(["import","require","types"]);
+    const entry = result.subpaths.find((candidate) => candidate.subpath === TESTING_SUBPATH);
+    expect(entry?.targets.map((target) => target.condition).sort()).toEqual([
+      "import",
+      "require",
+      "types",
+    ]);
   });
 });
 
@@ -220,7 +217,7 @@ describe("Export map — missing and malformed input (negative)", () => {
     expectError(result, '"./"');
   });
 
-  it("rejects an emptty target", () => {
+  it("rejects an empty target", () => {
     const result = validateRoot({
       import: "",
       require: "./dist/cjs/index.cjs",
@@ -459,5 +456,18 @@ describe("Export map — regression and privacy", () => {
       expect(joined).not.toContain(process.cwd());
       expect(joined).not.toMatch(/file:\/\//);
     }
+  });
+
+  it("lists export conditions in the correct order: types, browser, import, require", () => {
+    const conditions = Object.keys(shippedPackage.exports["."]);
+    expect(conditions.indexOf("types")).toBe(0);
+    expect(conditions.indexOf("types")).toBeLessThan(conditions.indexOf("browser"));
+    expect(conditions.indexOf("browser")).toBeLessThan(conditions.indexOf("import"));
+    expect(conditions.indexOf("import")).toBeLessThan(conditions.indexOf("require"));
+  });
+
+  it("keeps top-level main and types fields for older tooling", () => {
+    expect(shippedPackage.main).toBeTruthy();
+    expect(shippedPackage.types).toBeTruthy();
   });
 });

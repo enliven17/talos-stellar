@@ -8,7 +8,13 @@
  */
 import { z } from "zod/v4";
 
-import { LIFECYCLE_ACTIONS, LifecycleError, type LifecycleAction } from "./lifecycle";
+import {
+  LIFECYCLE_ACTIONS,
+  LIFECYCLE_REASON_MAX_LENGTH,
+  LifecycleError,
+  checkLifecycleReason,
+  type LifecycleAction,
+} from "./lifecycle";
 
 const STELLAR_ADDRESS = z
   .string()
@@ -21,7 +27,30 @@ const IDEMPOTENCY_KEY = z
   .max(128)
   .regex(/^[A-Za-z0-9_.:-]+$/, "idempotencyKey must be URL-safe");
 
-const REASON = z.string().min(1).max(500);
+/**
+ * Zod schema for a lifecycle reason (see `checkLifecycleReason`): non-blank,
+ * no control characters, at most `maxLength` code points. Validates only; the
+ * value is never trimmed or truncated.
+ */
+export function lifecycleReasonSchema(maxLength: number = LIFECYCLE_REASON_MAX_LENGTH) {
+  return z.string().superRefine((value, ctx) => {
+    const result = checkLifecycleReason(value, maxLength);
+    if (!result.ok) ctx.addIssue({ code: "custom", message: result.message });
+  });
+}
+
+const REASON = lifecycleReasonSchema(LIFECYCLE_REASON_MAX_LENGTH);
+
+const EXPECTED_STATE = z.enum([
+  "proposed",
+  "provisioning",
+  "active",
+  "paused",
+  "retiring",
+  "retired",
+  "recovery_pending",
+  "failed",
+]);
 
 /**
  * Capability grants an agent may hold. These are governance-level grants; the
@@ -93,6 +122,7 @@ export const createAgentPayloadSchema = z
     budgets: budgetsSchema,
     services: z.array(serviceSchema).max(10).default([]),
     idempotencyKey: IDEMPOTENCY_KEY.optional(),
+    expectedState: EXPECTED_STATE.optional(),
   })
   .strict();
 
@@ -105,6 +135,7 @@ export const activateAgentPayloadSchema = z
     // confirmation dialog and it is never defaulted server-side.
     confirmed: z.literal(true),
     idempotencyKey: IDEMPOTENCY_KEY.optional(),
+    expectedState: EXPECTED_STATE.optional(),
   })
   .strict();
 
@@ -116,6 +147,7 @@ export const pauseAgentPayloadSchema = z
     /** Cancel queued-but-unstarted jobs. In-flight leases always drain. */
     cancelPendingJobs: z.boolean().default(true),
     idempotencyKey: IDEMPOTENCY_KEY.optional(),
+    expectedState: EXPECTED_STATE.optional(),
   })
   .strict();
 
@@ -131,6 +163,7 @@ export const retireAgentPayloadSchema = z
     /** Where residual treasury balance is swept on retirement. */
     residualBeneficiary: STELLAR_ADDRESS.optional(),
     idempotencyKey: IDEMPOTENCY_KEY.optional(),
+    expectedState: EXPECTED_STATE.optional(),
   })
   .strict();
 
@@ -148,6 +181,7 @@ export const recoverAgentPayloadSchema = z
     forceCompensate: z.boolean().default(false),
     confirmed: z.literal(true),
     idempotencyKey: IDEMPOTENCY_KEY.optional(),
+    expectedState: EXPECTED_STATE.optional(),
   })
   .strict();
 
@@ -256,11 +290,8 @@ export function assertPrerequisites(parsed: LifecyclePayload, ctx: PrerequisiteC
       break;
 
     case "retire": {
-      if (parsed.payload.drainJobs && ctx.inFlightJobs > 0) {
-        fail("Agent still has in-flight jobs; drain them or retire with drainJobs=false", {
-          inFlightJobs: ctx.inFlightJobs,
-        });
-      }
+      // The durable retirement workflow marks the agent draining first, then
+      // waits for these jobs before stopping the runtime.
       if (parsed.payload.residualBeneficiary && !ctx.hasWallet) {
         fail("Cannot sweep residual balance: agent has no wallet");
       }

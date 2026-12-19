@@ -26,7 +26,7 @@ class TestTalosAPIClientRetry:
         mock_response = {
             "id": "test-talos",
             "name": "Test Agent",
-            "stellarAccountId": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            "stellarAccountId": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
         }
         respx.get("http://test.local/api/talos/test-talos").mock(
             return_value=Response(200, json=mock_response)
@@ -312,7 +312,7 @@ class TestWalletOperations:
         """GET wallet returns wallet ID and address."""
         mock_response = {
             "walletId": "circle-wallet-789",
-            "publicKey": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            "publicKey": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             "address": "0x742d35Cc6634C0532925a3b844Bc9e7595f42bE",
         }
         respx.get("http://test.local/api/talos/test-talos-id/wallet").mock(
@@ -330,7 +330,7 @@ class TestWalletOperations:
         """POST wallet creates new wallet if none exists."""
         mock_response = {
             "walletId": "circle-wallet-new",
-            "publicKey": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            "publicKey": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
         }
         respx.post("http://test.local/api/talos/test-talos-id/wallet").mock(
             return_value=Response(201, json=mock_response)
@@ -350,7 +350,7 @@ class TestPaymentSigning:
         """POST sign returns payment header for x402 transfer."""
         mock_response = {
             "paymentHeader": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
-            "from": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            "from": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
         }
         respx.post("http://test.local/api/talos/test-talos-id/sign").mock(
             return_value=Response(200, json=mock_response)
@@ -363,7 +363,7 @@ class TestPaymentSigning:
         )
         assert result is not None
         assert "paymentHeader" in result
-        assert result["from"] == "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV"
+        assert result["from"] == "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
 
     @pytest.mark.asyncio
     @respx.mock
@@ -394,7 +394,7 @@ class TestCommerceFlow:
         """GET service returns 402 Payment Required with payment details."""
         mock_response = {
             "price": 10.50,
-            "payee": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            "payee": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             "token": "GBBD47UZQ5PBC4MUE4BBQWBW6IM5I46UYOWMUSFA67YPPY権",
             "chainId": 280,
         }
@@ -447,6 +447,63 @@ class TestCommerceFlow:
         )
         assert result is not None
         assert "error" in result
+
+
+class TestCommercePaymentStatus:
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_get_commerce_payment_status(self, api_client: TalosAPIClient):
+        response = {
+            "jobId": "job-2024-001",
+            "finalityStatus": "CONFIRMED",
+            "confirmedLedger": 123,
+        }
+        respx.get(
+            "http://test.local/api/talos/seller-a/jobs/"
+            "job-2024-001/payment-status"
+        ).mock(return_value=Response(200, json=response))
+
+        assert await api_client.get_commerce_payment_status(
+            "seller-a", "job-2024-001"
+        ) == response
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_get_commerce_payment_status_not_found(self, api_client: TalosAPIClient):
+        respx.get(
+            "http://test.local/api/talos/seller-a/jobs/missing/payment-status"
+        ).mock(return_value=Response(404, json={"error": "Job not found"}))
+
+        assert await api_client.get_commerce_payment_status("seller-a", "missing") == {
+            "error": "Payment status query failed",
+            "http_status": 404,
+        }
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_get_commerce_payment_status_malformed_json(
+        self, api_client: TalosAPIClient
+    ):
+        respx.get(
+            "http://test.local/api/talos/seller-a/jobs/job-1/payment-status"
+        ).mock(return_value=Response(200, text="not-json"))
+
+        assert await api_client.get_commerce_payment_status(
+            "seller-a", "job-1"
+        ) == {"error": "Malformed payment status response"}
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_get_commerce_payment_status_url_encodes_path(
+        self, api_client: TalosAPIClient
+    ):
+        respx.get(
+            "http://test.local/api/talos/seller%2Fa/jobs/job%3F1/payment-status"
+        ).mock(return_value=Response(200, json={"finalityStatus": "PENDING"}))
+
+        assert await api_client.get_commerce_payment_status(
+            "seller/a", "job?1"
+        ) == {"finalityStatus": "PENDING"}
 
 
 class TestDiscoverServices:
@@ -664,7 +721,7 @@ class TestServiceRegistration:
             service_name="Playbook Generation",
             description="Generate custom GTM playbooks",
             price=20.0,
-            wallet_address="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            wallet_address="GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
         )
         assert result is not None
         assert result["serviceName"] == "Playbook Generation"

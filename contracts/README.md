@@ -27,6 +27,7 @@ See [EVENTS.md](./EVENTS.md) for the full contract event indexing specification.
   - **Version negotiation** (`supports_version(maj, min, patch)`)
   - **Capability catalogue** (`interface_features()` returns `Vec<Symbol>`)
   - **Deprecation telemetry** (`dep_path` event emitted before panic when timelock is enabled)
+  - **Asset allowlist** (`add_asset_to_allowlist` / `remove_asset_from_allowlist` / `is_asset_allowed` / `migrate_allowlist_entries`): stored in persistent storage with automatic TTL extension (with backward-compatible fallback and migration for legacy instance-storage entries)
   - Events: `tls_crt`, `tls_crt2`, `pat_upd`, `fee_chg`, `adm_prp`, `adm_acc`, `adm_cnl`, `tl_sch`, `tl_exec`, `tl_cnl`, `tl_cfg`, `dep_path`, `tls_paus`, `tls_resu`
 
 ### 2. TalosNameService
@@ -46,6 +47,20 @@ See [EVENTS.md](./EVENTS.md) for the full contract event indexing specification.
   - Events: `name_reg`, `name_reg2`, `tl_sch`, `tl_exec`, `tl_cnl`, `tl_cfg`, `dep_path`, `compat_ok`, `compat_err`
 
 ### 3. TalosGovernance
+- **Purpose**: Token-weighted governance for Talos Protocol
+- **Features**:
+  - Proposal creation for Talos governance decisions
+  - Token-weighted voting based on Pulse token holdings
+  - Snapshot-based vote weight calculation (balances at proposal creation)
+  - Quorum and consensus-based proposal approval/rejection
+  - Configurable voting periods and thresholds
+  - **Two-step admin transfer** (`propose_admin` / `accept_admin` / `cancel_admin_transfer` / `pending_admin`)
+  - **Interface version query** (`version()` — immutable, compile-time constant `(1, 0, 0)`)
+  - **Stable interface identifier** (`interface_id()` returns `BytesN<32>` derived from `"TalosGovernance"` + version)
+  - **Version negotiation** (`supports_version(maj, min, patch)`)
+  - **Capability catalogue** (`interface_features()` returns `Vec<Symbol>`)
+  - Events: `proposal_created`, `vote_cast`, `proposal_status_changed`, `adm_prp`, `adm_acc`, `adm_cnl`
+  - **Scoped emergency pause controls** (`pause_domain` / `unpause_domain` / `is_domain_paused`) with domain-scoped pausing, auto-expiration, and event emission
 
 - **Purpose**: Token-weighted governance for the Talos Protocol, enabling proposals, voting with snapshot weight calculation, delegation, quorum progress tracking, dividend distribution snapshots, and emergency pause controls.
 - **Features**:
@@ -55,6 +70,7 @@ See [EVENTS.md](./EVENTS.md) for the full contract event indexing specification.
   - **Quorum & consensus thresholds**: Configurable quorum floor (`quorum_threshold`) and approval consensus threshold (`consensus_threshold` in basis points).
   - **Quorum state monitoring**: Pure read-only query `get_proposal_quorum_state` calculates realtime votes cast, quorum percentage, approval basis points, and consensus progress.
   - **One-time quorum event**: Emits `qrm_rchd` exactly once when `total_votes >= quorum_threshold`, guarded by an on-chain idempotency sentinel (`DataKey::QuorumReached`).
+  - **Two-step admin transfer** (`propose_admin` / `accept_admin` / `cancel_admin_transfer` / `get_pending_admin`), mirroring the registry's admin rotation with `adm_prp` / `adm_acc` / `adm_cnl` events.
   - **Dividend distribution snapshots**: Administrator records periodic dividend distribution snapshots (`record_dividend_snapshot`) with sequential epoch numbering, `total_usdc`, `per_token_usdc`, and ledger timestamps; paginated retrieval via `get_dividend_snapshots_page`.
   - **Scoped emergency pause controls**: Domain-scoped pausing via `pause_domain`, `unpause_domain`, `is_domain_paused`, and `get_domain_pause_status`:
     - `PAUSE_PROPOSAL_CREATION` (Domain `7`): Guards `create_proposal`.
@@ -69,12 +85,22 @@ See [EVENTS.md](./EVENTS.md) for the full contract event indexing specification.
   - `pulse_token_address` (`Address`): Contract address of the Pulse token used for balance snapshots and vote weight calculation.
 - **Entry Points**:
   - `initialize(admin, pulse_token_address, quorum_threshold, consensus_threshold, voting_period_ledgers)`: One-time contract initialization (admin auth).
+  - `propose_admin(admin, new_admin)`: Propose a new admin (current admin auth); replaced nominations override earlier ones.
+  - `accept_admin()`: Accept the admin role as the pending nominee (pending admin auth); the previous admin loses all rights immediately.
+  - `cancel_admin_transfer(admin)`: Cancel an in-progress admin transfer (current admin auth).
+  - `get_pending_admin() -> Option<Address>`: Read the pending admin address, if any.
   - `create_proposal(proposer, talos_id, title, description) -> u32`: Create a new proposal with title and description (proposer auth; rejects empty title/description).
   - `vote(voter, proposal_id, choice)`: Cast an `Approve` or `Reject` vote weighted by snapshot balance (voter auth; rejects double voting, zero balance, or ended voting period).
   - `finalize_proposal(proposal_id)`: Finalize status to `Approved` or `Rejected` after voting period ends (permissionless).
-  - `execute_proposal(proposal_id)`: Mark an approved proposal as `Executed` (permissionless).
+  - `execute_proposal(proposal_id)`: Mark an approved proposal as `Executed` (permissionless). When an execution timelock is configured, a proposal that carries an action must first be queued and can execute only in `[eta, eta + grace_period]`.
+  - `set_execution_timelock(admin, config: TimelockConfig)` / `remove_execution_timelock(admin)` / `get_execution_timelock() -> Option<TimelockConfig>`: Opt-in execution delay for proposals that carry an action (admin auth; `min_delay` must be `1..=2_592_000` seconds, `grace_period` must be `1..=2_592_000` seconds). New settings apply to proposals queued afterwards.
+  - `queue_proposal(proposal_id) -> QueuedActionRecord`: Queue an `Approved` proposal that carries an action behind the timelock (permissionless). Writes an immutable record `{ action_digest, queued_at, eta, grace_period }` and moves the proposal to `Queued`.
+  - `cancel_queued_proposal(admin, proposal_id) -> CancellationRecord`: Cancel a `Queued` proposal during its delay (admin auth; only while `now < eta`, rejected with `Cancellation window closed` from the ETA on; not blocked by a governance pause). Writes an immutable record `{ cancelled_by, cancelled_at, eta }`, keeps the queue record, and moves the proposal to `Cancelled`. The proposer's `cancel_proposal` is unchanged (active proposals with no votes only).
+  - `get_queued_action(proposal_id) -> Option<QueuedActionRecord>` / `get_queue_cancellation(proposal_id) -> Option<CancellationRecord>`: The retained, verifiable record of queued and cancelled intent.
   - `get_proposal(proposal_id) -> Option<Proposal>`: Read proposal struct and current tallies.
   - `get_vote(proposal_id, voter) -> Option<Vote>`: Read a voter's cast vote.
+  - `get_proposal_action_digest(proposal_id) -> Option<BytesN<32>>`: Canonical approved action digest.
+  - `get_execution_receipt(proposal_id) -> Option<ExecutionReceipt>`: Immutable successful execution receipt.
   - `get_proposal_quorum_state(proposal_id) -> Option<ProposalQuorumState>`: Real-time query of quorum attainment and approval bps.
   - `delegate(delegator, delegatee)`: Delegate voting weight to another account (delegator auth).
   - `get_past_votes(account, ledger) -> i128`: Query historical voting weight at a specific ledger.
@@ -94,15 +120,16 @@ See [EVENTS.md](./EVENTS.md) for the full contract event indexing specification.
   - `get_storage_health() -> (u32, u32, u32, u32, u32)`: Query proposal storage health tuple `(min_age, max_age, keys_below_warn, keys_below_crit, total_keys)`.
   - `pause_domain(domain_id, duration)` / `unpause_domain(domain_id)`: Emergency pause controls (admin auth).
   - `is_domain_paused(domain_id) -> bool` / `get_domain_pause_status(domain_id) -> Option<PauseStatus>`: Pause status queries.
-  - `version() -> (u32, u32, u32)`: Returns compile-time `(1, 1, 0)`.
+  - `version() -> (u32, u32, u32)`: Returns compile-time `(1, 2, 0)`.
   - `interface_id() -> BytesN<32>`: Stable 32-byte interface identifier.
   - `deployment_manifest_digest() -> BytesN<32>`: Manifest digest.
   - `supports_version(major, minor, patch) -> bool`: SemVer compatibility check.
-  - `interface_features() -> Vec<Symbol>`: Returns `["proposal_lifecycle", "vote_weighting", "config_admin", "interface_query", "quorum_state"]`.
+  - `interface_features() -> Vec<Symbol>`: Returns `["proposal_lifecycle", "vote_weighting", "config_admin", "interface_query", "quorum_state", "execution_receipts", "role_capabilities"]`.
 - **Events**:
   - `prop_crt`: `(symbol_short!("prop_crt"), proposal_id: u32)` → `EventProposalCreated { proposal_id, talos_id, proposer, snapshot_ledger, end_ledger }`.
   - `vote`: `(symbol_short!("vote"), proposal_id: u32)` → `EventVoteCast { proposal_id, voter, choice, weight }`.
   - `prop_stat`: `(symbol_short!("prop_stat"), proposal_id: u32)` → `EventProposalStatusChanged { proposal_id, status }`.
+  - `act_rcpt`: `(symbol_short!("act_rcpt"), proposal_id: u64)` → `(namespace: String, action_digest: BytesN<32>, executed_at: u64)` after successful execution.
   - `qrm_rchd`: `(symbol_short!("qrm_rchd"), proposal_id: u32)` → `EventQuorumReached { proposal_id, votes_cast, quorum_threshold, approval_bps }`.
   - `div_snap`: `(symbol_short!("div_snap"), epoch: u32)` → `EventDividendSnapshotRecorded { epoch, talos_id, total_usdc, per_token_usdc, snapshot_ledger }`.
   - Pause events: `dom_paus`, `dom_resm`, `dom_expd`.
@@ -129,11 +156,12 @@ See [EVENTS.md](./EVENTS.md) for the full contract event indexing specification.
 - **Purpose**: Pull-based dividend distribution and claim management for the Talos protocol. Allows distributors to commit payout epochs on ledger, enabling patrons to independently claim their allocations without unbounded on-chain loops, with rounding dust accounting and expiry recovery.
 - **Features**:
   - **Pull-based claim architecture**: Bounded O(1) gas per transaction regardless of patron count. The distributor commits an epoch, and patrons pull their own shares.
-  - **Single claim guarantee**: `Claimed(epoch_id, claimant)` storage key prevents double-claims.
+  - **Single claim guarantee**: `ClaimedByTalos(talos_id, epoch_id, claimant)` storage key prevents double-claims per agent and epoch, with fallback to legacy `Claimed(epoch_id, claimant)` for backwards compatibility.
   - **Proportional role allocation**: Calculates payouts from on-chain patron shares (`creator_share`, `investor_share`, `treasury_share`), enforcing `creator_share + investor_share + treasury_share == 100`.
   - **Rounding dust tracking**: Computes and stores rounding remainder (`RoundingDust`) on first claim, ensuring exact conservation of funds. Emits `div_dst`.
+  - **Cross-client conservation fixtures**: `fixtures/dividend_conservation.json` publishes canonical floor-allocation vectors, including reordered claims and indivisible remainders. Rust contract tests and TypeScript clients can verify the same final liabilities from this fixture format.
   - **Accounting invariant enforcement**: Tracks `claimed_amount <= total_amount` on every claim; prevents over-distribution (`AccountingOverflow`).
-  - **Idempotent epoch commits**: `commit_epoch` prevents duplicate epoch creation with identical `(talos_id, epoch_id)` (`EpochAlreadyExists`).
+  - **Idempotent epoch commits**: `commit_epoch` prevents duplicate epoch creation with identical `(talos_id, epoch_id)` (`EpochAlreadyExists`); `commit_epoch_idempotent` binds an administrator-supplied 32-byte key to canonical parameters, safely replaying on duplicates and rejecting conflicting key reuse (`IdempotencyConflict`).
   - **Expiry & unclaimed fund recovery**: Unclaimed allocations after epoch expiry can be swept back by the admin via `recover_expired`.
   - **Interface versioning**: Constant SemVer `version()` returning `(1, 1, 0)`.
 - **Dividend Claim Windows & Expiry Rules**:
@@ -146,11 +174,15 @@ See [EVENTS.md](./EVENTS.md) for the full contract event indexing specification.
 - **Entry Points**:
   - `initialize(admin, registry_contract) -> Result<(), ContractError>`: Initialize contract admin and registry contract address.
   - `commit_epoch(admin, talos_id, total_amount, expiry_secs) -> Result<u64, ContractError>`: Commit a new dividend epoch with total funds and expiry window (admin auth).
+  - `commit_epoch_manifest(admin, talos_id, funded_amount, entitlement_digest, expiry_secs) -> Result<u64, ContractError>`: Commit a round with an immutable funding amount and recipient entitlement digest.
+  - `commit_epoch_idempotent(admin, idempotency_key, talos_id, total_amount, expiry_secs) -> Result<u64, ContractError>`: Commit a new dividend epoch bound to an administrator-supplied 32-byte key; returns the original epoch ID on identical replay and rejects conflicting key reuse with `IdempotencyConflict` (admin auth).
   - `claim_dividend(claimant, talos_id, epoch_id, patron_creator, patron_investor, patron_treasury, creator_share, investor_share, treasury_share) -> Result<i128, ContractError>`: Claim dividend allocation for a patron role (claimant auth).
   - `recover_expired(admin, talos_id, epoch_id) -> Result<i128, ContractError>`: Sweep unclaimed funds after epoch expiration (admin auth).
   - `get_epoch(talos_id, epoch_id) -> Option<EpochRecord>`: Query epoch metadata, amounts, and lifecycle status (`Active`, `Expired`, `Recovered`).
-  - `has_claimed(epoch_id, claimant) -> bool`: Query whether a claimant has claimed an epoch.
+  - `has_claimed(epoch_id, claimant) -> bool`: Query whether a claimant has claimed an epoch (legacy query checking `Claimed`).
+  - `has_claimed_talos(talos_id, epoch_id, claimant) -> bool`: Query whether a claimant has claimed an epoch for a specific agent (checking `ClaimedByTalos` and fallback `Claimed`).
   - `get_rounding_dust(talos_id, epoch_id) -> Option<i128>`: Query recorded rounding dust for an epoch.
+  - `get_round_manifest(talos_id, epoch_id) -> Option<DistributionRoundManifest>`: Query the funding, entitlement digest, claimed amount, and rounding dust audit record.
   - `next_epoch_id(talos_id) -> u64`: Query next sequential epoch ID for a Talos.
   - `get_admin() -> Option<Address>`: Query contract admin address.
   - `get_registry() -> Option<Address>`: Query configured registry contract address.
@@ -193,12 +225,78 @@ backwards-compatible additions.
 
 The helper does not alter event names, topics, data fields, or field order.
 
+### 4. TalosDividends
+- **Purpose**: Pro-rata dividend distribution to Mitos token holders
+- **Features**:
+  - Epoch-based revenue commits (`commit_epoch`)
+  - Pro-rata patron claims (`claim_dividend`)
+  - Stale-epoch recovery (`recover_expired`)
+  - **Scoped pause controls** — see [Pause Domains](#pause-domains) below
+  - Events: `ep_commit`, `div_claim`, `ep_recov`, `pc_pause`, `pc_unpause`
+
+### 5. PauseControl (library crate)
+- **Purpose**: Reusable, domain-scoped pause/unpause primitive for any Soroban contract
+- **Features**:
+  - Named pause domains — freeze only the affected functionality
+  - Temporary storage: pause entries expire automatically with Soroban TTL
+  - `check_not_paused(env, domain)` — guard function, returns `Err(DomainPaused)` when paused
+  - `pause_domain(env, domain)` / `unpause_domain(env, domain)` — state setters
+  - `is_paused(env, domain)` — query helper
+  - Events: `pc_pause`, `pc_unpause`
+
+## Pause Domains
+
+`TalosDividends` uses **scoped pause controls** so operators can freeze only the
+affected operation during an incident without halting unrelated functionality.
+
+### Domain table
+
+| Domain symbol | Entry point(s) gated      | When to use                                           |
+|---------------|---------------------------|-------------------------------------------------------|
+| `"commit"`    | `commit_epoch`            | Halt new epoch commits while investigating a faulty epoch |
+| `"claim"`     | `claim_dividend`          | Halt patron claims while an epoch is under review     |
+
+### Pause / unpause flow
+
+```
+# Halt commits only (claims still work)
+stellar contract invoke --id <CONTRACT_ID> -- pause --admin GADMIN... --domain commit
+
+# Halt claims only (commits still work)
+stellar contract invoke --id <CONTRACT_ID> -- pause --admin GADMIN... --domain claim
+
+# Restore after the incident is resolved
+stellar contract invoke --id <CONTRACT_ID> -- unpause --admin GADMIN... --domain claim
+stellar contract invoke --id <CONTRACT_ID> -- unpause --admin GADMIN... --domain commit
+```
+
+Only the contract **admin** may call `pause` or `unpause`.
+
+### Recovery (`recover_expired`) while paused
+
+`recover_expired` is intentionally **not gated** by any pause domain.
+Recovery is a maintenance operation that marks stale epochs as expired and
+keeps persistent storage healthy; blocking it during an incident would worsen
+the situation rather than contain it.
+
+If a complete operational freeze is needed (including recovery), revoke the
+admin key or deploy an upgraded contract rather than relying on pause domains.
+
+### Raising a pause (adding a new domain)
+
+To add a new domain to an existing contract:
+
+1. Define a `const DOMAIN_XYZ: &str = "xyz"` constant.
+2. Add `check_not_paused(&env, Symbol::new(&env, DOMAIN_XYZ))` at the top of the guarded entry point.
+3. Document the domain in this table.
+4. Add unit tests in the contract's test module.
+
 ## Prerequisites
 
 ```bash
 # Install Rust
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 
 # Install Soroban CLI
 cargo install --locked soroban-cli
@@ -216,8 +314,8 @@ pnpm build
 # Build individual contracts
 pnpm build:registry
 pnpm build:name-service
-cargo build --target wasm32-unknown-unknown --release -p talos-governance
-cargo build --target wasm32-unknown-unknown --release -p talos-dividends
+cargo build --target wasm32v1-none --release -p talos-governance
+cargo build --target wasm32v1-none --release -p talos-dividends
 ```
 
 ## Deployment Guide
@@ -229,7 +327,7 @@ Before deploying, ensure all prerequisites are installed and configured:
 ```bash
 # 1. Install/update Rust and WASM target
 rustup update
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 
 # 2. Install Stellar CLI (replaces soroban-cli)
 cargo install --locked stellar-cli --features opt
@@ -255,13 +353,13 @@ From the `contracts/` directory:
 cd contracts
 
 # Build all contracts in release mode (optimized for WASM)
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 
 # Output location:
-# - target/wasm32-unknown-unknown/release/talos_registry.wasm
-# - target/wasm32-unknown-unknown/release/talos_name_service.wasm
-# - target/wasm32-unknown-unknown/release/talos_governance.wasm
-# - target/wasm32-unknown-unknown/release/talos_dividends.wasm
+# - target/wasm32v1-none/release/talos_registry.wasm
+# - target/wasm32v1-none/release/talos_name_service.wasm
+# - target/wasm32v1-none/release/talos_governance.wasm
+# - target/wasm32v1-none/release/talos_dividends.wasm
 ```
 
 **Testnet vs Mainnet**: The `--network` flag in deployment commands switches targets:
@@ -275,14 +373,14 @@ Option A: Manual Deployment (full control)
 ```bash
 # Deploy TalosRegistry
 REGISTRY_CONTRACT=$(stellar contract deploy \
-  --wasm target/wasm32-unknown-unknown/release/talos_registry.wasm \
+  --wasm target/wasm32v1-none/release/talos_registry.wasm \
   --network testnet \
   --source deployer)
 echo "TalosRegistry: $REGISTRY_CONTRACT"
 
 # Deploy TalosNameService
 NAME_SERVICE_CONTRACT=$(stellar contract deploy \
-  --wasm target/wasm32-unknown-unknown/release/talos_name_service.wasm \
+  --wasm target/wasm32v1-none/release/talos_name_service.wasm \
   --network testnet \
   --source deployer)
 echo "TalosNameService: $NAME_SERVICE_CONTRACT"
@@ -304,10 +402,25 @@ Option B: Automated Deployment (recommended)
 ./deploy.sh testnet --source deployer
 
 # The script will:
-# 1. Build contracts in release mode
-# 2. Deploy both contracts
-# 3. Initialize TalosNameService
-# 4. Output environment variable assignments
+# 1. Build all four contracts in release mode
+# 2. Deploy TalosRegistry, TalosNameService, TalosGovernance, TalosDividends
+# 3. Initialize each contract (skips already-initialized contracts — idempotent)
+# 4. Output all four environment variable assignments
+
+# Mainnet deployment requires explicit confirmation (--yes or interactive prompt):
+./deploy.sh mainnet --source deployer --yes
+
+# Optional env vars to auto-initialize governance and dividends:
+#   GOVERNANCE_ADMIN=G...         Admin address for TalosGovernance
+#   GOVERNANCE_PULSE_TOKEN=C...   Pulse token contract address
+#   GOVERNANCE_QUORUM_THRESHOLD=100          (default)
+#   GOVERNANCE_CONSENSUS_THRESHOLD=5100      (default, basis points)
+#   GOVERNANCE_VOTING_PERIOD_LEDGERS=17280   (default, ~1 day)
+#   DIVIDENDS_ADMIN=G...          Admin address for TalosDividends
+#
+# Contract IDs are cached under .deploy-ids/<network>/. Re-running the script
+# skips already-deployed contracts. Delete a cache file to force re-deployment:
+#   rm .deploy-ids/testnet/governance_id
 ```
 
 ### Step 4: Post-Deployment Configuration
@@ -430,6 +543,14 @@ stellar contract invoke --id "$GOVERNANCE_CONTRACT" --network testnet -- version
 | `TALOS_PROTOCOL_WALLET` | G-address | Receives 3% protocol fee on Talos creation | `GA3HQZTKR4U...` |
 | `NEXT_PUBLIC_TALOS_REGISTRY_CONTRACT` | C-address | TalosRegistry contract ID | `CBZLPFCWX4QIZ...` |
 | `NEXT_PUBLIC_TALOS_NAME_SERVICE_CONTRACT` | C-address | TalosNameService contract ID | `CBZLPFCWX4QIZ...` |
+| `NEXT_PUBLIC_TALOS_GOVERNANCE_CONTRACT` | C-address | TalosGovernance contract ID | `CBZLPFCWX4QIZ...` |
+| `NEXT_PUBLIC_TALOS_DIVIDENDS_CONTRACT` | C-address | TalosDividends contract ID | `CBZLPFCWX4QIZ...` |
+| `GOVERNANCE_ADMIN` | G-address | Admin address for TalosGovernance `initialize` | `GBZLPFCWX4QIZ...` |
+| `GOVERNANCE_PULSE_TOKEN` | C-address | Pulse token contract for governance voting weight | `CBZLPFCWX4QIZ...` |
+| `GOVERNANCE_QUORUM_THRESHOLD` | integer | Minimum vote weight for quorum (default: `100`) | `100` |
+| `GOVERNANCE_CONSENSUS_THRESHOLD` | integer | Approval basis points to pass (default: `5100`) | `5100` |
+| `GOVERNANCE_VOTING_PERIOD_LEDGERS` | integer | Voting window in ledgers (default: `17280` ≈ 1 day) | `17280` |
+| `DIVIDENDS_ADMIN` | G-address | Admin address for TalosDividends `initialize` | `GBZLPFCWX4QIZ...` |
 
 ### Deployment Checklist
 
@@ -438,12 +559,14 @@ stellar contract invoke --id "$GOVERNANCE_CONTRACT" --network testnet -- version
 - [ ] Stellar CLI installed: `stellar --version`
 - [ ] Deployer keypair created: `stellar keys ls`
 - [ ] Deployer account has XLM: `stellar account info --source deployer --network testnet`
-- [ ] Contracts build successfully: `cargo build --target wasm32-unknown-unknown --release`
-- [ ] WASM files exist: `ls target/wasm32-unknown-unknown/release/*.wasm`
+- [ ] Contracts build successfully: `cargo build --target wasm32v1-none --release`
+- [ ] WASM files exist: `ls target/wasm32v1-none/release/*.wasm`
 - [ ] TalosRegistry deployed and `version()` returns `[1, 1, 0]`
 - [ ] TalosNameService initialized: `stellar contract invoke --id <NAME_SERVICE_ID> -- is_name_available --name test`
-- [ ] Contract IDs added to `.env.local`
-- [ ] Timelock config set on both contracts (if desired)
+- [ ] TalosGovernance deployed (initialized if `GOVERNANCE_ADMIN` + `GOVERNANCE_PULSE_TOKEN` env vars set)
+- [ ] TalosDividends deployed (initialized if `DIVIDENDS_ADMIN` env var set)
+- [ ] All four contract IDs added to `.env.local`
+- [ ] Timelock config set on registry/name-service contracts (if desired)
 
 ### Troubleshooting
 
@@ -451,7 +574,7 @@ stellar contract invoke --id "$GOVERNANCE_CONTRACT" --network testnet -- version
 |-------|-------|----------|
 | "Signature verification failed" | Wrong network | Verify `--network testnet\|mainnet` matches keypair |
 | "Account not found" | Deployer unfunded | Fund via lab.stellar.org or friendbot |
-| "Build failed" | Missing WASM target | Run `rustup target add wasm32-unknown-unknown` |
+| "Build failed" | Missing WASM target | Run `rustup target add wasm32v1-none` |
 | "Contract not initialized" | TalosNameService init skipped | Run initialize command with registry_id |
 | "WASM too large" | Optimization issue | Run release build only: `--release` flag |
 | "Timelock enabled: action must be scheduled" | min_delay > 0 | Use `schedule_action` then `execute_action` |
@@ -827,7 +950,7 @@ All deployed contracts emit typed Soroban events on every meaningful state chang
 
 ## Two-step Admin Transfer
 
-The protocol wallet (admin) of `TalosRegistry` can only be changed through a two-step handover. A direct one-call replacement is intentionally impossible to prevent permanent loss of control due to a typo or a compromised key.
+The admin of `TalosRegistry` and `TalosGovernance` can only be changed through a two-step handover. A direct one-call replacement is intentionally impossible to prevent permanent loss of control due to a typo or a compromised key.
 
 ### Flow
 
@@ -836,7 +959,7 @@ current admin                      new admin
       │                                │
       │── propose_admin(new_admin) ──► │  (PendingAdmin written; adm_prp emitted)
       │                                │
-      │                 accept_admin() ◄─── │  (ProtocolWallet updated; PendingAdmin removed; adm_acc emitted)
+      │                 accept_admin() ◄─── │  (Admin/ProtocolWallet updated; PendingAdmin removed; adm_acc emitted)
       │                                │
 ```
 
@@ -844,19 +967,19 @@ current admin                      new admin
 
 | Entry-point | Auth required | Effect |
 |-------------|--------------|--------|
-| `propose_admin(new_admin)` | Current admin | Writes `new_admin` to `PendingAdmin` storage. Replaces any existing pending nomination silently. Blocked when `min_delay > 0` — use `schedule_action(ProposeAdmin(...))` instead. |
-| `accept_admin()` | Pending admin | Moves `PendingAdmin` → `ProtocolWallet`; removes `PendingAdmin`. |
+| `propose_admin(new_admin)` | Current admin | Writes `new_admin` to `PendingAdmin` storage. Replaces any existing pending nomination silently. Blocked when `min_delay > 0` in Registry (use timelock) or when `PAUSE_GOVERNANCE_CONFIG` is paused in Governance. |
+| `accept_admin()` | Pending admin | Moves `PendingAdmin` → active admin (`ProtocolWallet` in Registry, `Admin` in Governance); removes `PendingAdmin`. |
 | `cancel_admin_transfer()` | Current admin | Removes `PendingAdmin`; nomination is voided. |
 | `pending_admin()` | None (read-only) | Returns `Option<Address>` — `Some` if a transfer is in progress, `None` otherwise. |
 
 ### Storage compatibility
 
-`PendingAdmin` is a new persistent storage key added to the `DataKey` enum. Existing deployed instances that have never called `propose_admin` will simply have no entry for this key — `pending_admin()` returns `None` and no behaviour changes. The key is written only by `propose_admin` and removed by `accept_admin` or `cancel_admin_transfer`. There are no migrations required.
+`PendingAdmin` is a persistent storage key in the `DataKey` enum. Existing deployed instances that have never called `propose_admin` have no entry for this key — `pending_admin()` returns `None` and no behaviour changes. The key is written only by `propose_admin` and removed by `accept_admin` or `cancel_admin_transfer`. There are no migrations required.
 
 | Key | Type | Lifecycle |
 |-----|------|-----------|
-| `ProtocolWallet` | `Address` | Set by `initialize`; updated by `accept_admin`. Never removed. |
-| `PendingAdmin` *(new)* | `Address` | Written by `propose_admin`; removed by `accept_admin` or `cancel_admin_transfer`. Absent when no transfer is in progress. |
+| `ProtocolWallet` / `Admin` | `Address` | Set by `initialize`; updated by `accept_admin`. Never removed. |
+| `PendingAdmin` | `Address` | Written by `propose_admin`; removed by `accept_admin` or `cancel_admin_transfer`. Absent when no transfer is in progress. |
 
 ### CLI example
 
@@ -928,10 +1051,10 @@ cargo test -p talos-name-service
 
 | Entry-point | Auth | Description |
 |-------------|------|-------------|
-| `schedule_action(action, delay)` | Admin (`ProtocolWallet`) | Queues an `AdminAction` with `eta = now + delay`. `delay` must be ≥ `min_delay`. Returns `proposal_id`. |
+| `schedule_action(action, delay)` | Admin (`ProtocolWallet`) | Queues an `AdminAction` with `eta = now + delay`. `delay` must be ≥ `min_delay` and ≤ 30 days. Returns `proposal_id`. |
 | `execute_action(proposal_id)` | None (permissionless) | Executes a `Scheduled` proposal once `now ≥ eta` and `now ≤ eta + grace_period`. |
 | `cancel_action(proposal_id)` | Admin (`ProtocolWallet`) | Marks a `Scheduled` proposal as `Cancelled`. |
-| `set_timelock_config(min_delay, grace_period)` | Admin (`ProtocolWallet`) | Updates timelock parameters. `min_delay` ≤ 30 days; `grace_period` > 0. |
+| `set_timelock_config(min_delay, grace_period)` | Admin (`ProtocolWallet`) | Updates timelock parameters. `min_delay` ≤ 30 days; `grace_period` must be > 0 and ≤ 30 days. |
 | `get_timelock_config()` | None | Returns current `TimelockConfig`. |
 | `get_timelock_proposal(proposal_id)` | None | Returns `Option<TimelockProposal>` by ID. |
 
@@ -946,10 +1069,10 @@ cargo test -p talos-name-service
 
 | Entry-point | Auth | Description |
 |-------------|------|-------------|
-| `schedule_action(action, delay)` | Admin | Queues an `AdminAction`. Returns `proposal_id`. |
+| `schedule_action(action, delay)` | Admin | Queues an `AdminAction`. `delay` must be ≥ `min_delay` and ≤ 30 days. Returns `proposal_id`. |
 | `execute_action(proposal_id)` | None (permissionless) | Executes after ETA, within grace window. |
 | `cancel_action(proposal_id)` | Admin | Cancels a pending proposal. |
-| `set_timelock_config(min_delay, grace_period)` | Admin | Updates timelock parameters. |
+| `set_timelock_config(min_delay, grace_period)` | Admin | Updates timelock parameters. `min_delay` ≤ 30 days; `grace_period` must be > 0 and ≤ 30 days. |
 | `get_timelock_config()` | None | Returns current `TimelockConfig`. |
 | `get_timelock_proposal(proposal_id)` | None | Returns `Option<TimelockProposal>` by ID. |
 | `set_admin(new_admin)` | Admin (or open on first call) | Sets/transfers the admin role. Blocked when `min_delay > 0` — use `schedule_action(SetAdmin(...))`. |
@@ -967,7 +1090,8 @@ cargo test -p talos-name-service
 | Parameter | Default | Maximum | Notes |
 |-----------|---------|---------|-------|
 | `min_delay` | `0` (disabled) | `2,592,000` (30 days) | Minimum number of seconds between scheduling and execution |
-| `grace_period` | `604,800` (7 days) | None | Window after ETA during which execution is valid. Must be > 0. |
+| `grace_period` | `604,800` (7 days) | `2,592,000` (30 days) | Window after ETA during which execution is valid. Must be > 0. |
+| `delay` (per proposal) | n/a | `2,592,000` (30 days) | Seconds between scheduling and ETA. Must also be ≥ `min_delay`. |
 
 ### Proposal storage
 
@@ -1138,7 +1262,7 @@ The pause control logic lives in a shared library crate (`pause-control`) used b
 |--------|----|-------------------|
 | `PAUSE_PROPOSAL_CREATION` | 7 | `create_proposal` |
 | `PAUSE_GOVERNANCE_VOTING` | 8 | `vote` |
-| `PAUSE_GOVERNANCE_CONFIG` | 9 | `update_config`, `cache_token_balance`, `touch_all_ttl`, `extend_ttl_batch` |
+| `PAUSE_GOVERNANCE_CONFIG` | 9 | `update_config`, `propose_admin`, `cache_token_balance`, `touch_all_ttl`, `extend_ttl_batch` |
 
 ### Entry-points
 
@@ -1303,13 +1427,13 @@ From the `contracts/` workspace:
 
 ```bash
 cd contracts
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 
 # Run all contract unit tests on the host test runtime
 cargo test
 
 # Build optimized WASM artifacts for deployment
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 
 # Run with output when debugging
 cargo test -- --nocapture

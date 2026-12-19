@@ -83,6 +83,19 @@ You can inspect command-line options and subcommands with:
 talos-agent --help
 ```
 
+Preview the upcoming nominal scheduler executions without starting the agent:
+
+```bash
+talos-agent scheduler-preview --count 20
+talos-agent scheduler-preview --count 20 --json
+```
+
+The preview uses the configured recurring intervals and a UTC clock. It does
+not initialize the browser, API client, database, or payment/publishing
+integrations. Persisted retry deadlines, retry backoff, and runtime conditions
+are not included, so the output is a cadence preview rather than a guarantee
+that a task will execute.
+
 ## Configuration Reference
 
 The agent is configured via environment variables and/or `~/.talos-agent/config.json`. Every setting defined in `src/talos_agent/config.py` and `.env.example` is listed below:
@@ -116,6 +129,7 @@ The agent is configured via environment variables and/or `~/.talos-agent/config.
 | `channel_configs` | `CHANNEL_CONFIGS` | `{}` | No | Per-channel credentials map |
 | `telegram_bot_token` | `TELEGRAM_BOT_TOKEN` | *(empty)* | No | Telegram bot token from BotFather. |
 | `telegram_chat_id` | `TELEGRAM_CHAT_ID` | *(empty)* | No | Telegram target chat ID or @channel username. |
+| `telegram_parse_mode` | `TALOS_TELEGRAM_PARSE_MODE` | `none` | No | Telegram message parse mode: none, HTML, or MarkdownV2. |
 | `telegram_rate_limit_enabled` | `TALOS_TELEGRAM_RATE_LIMIT_ENABLED` | `false` | No | Enable Telegram send queue and rate limiting. |
 | `telegram_min_interval_seconds` | `TALOS_TELEGRAM_MIN_INTERVAL_SECONDS` | `1.0` | No | Minimum interval in seconds between Telegram sends. |
 | `telegram_max_per_minute` | `TALOS_TELEGRAM_MAX_PER_MINUTE` | `20` | No | Maximum Telegram messages sent per minute. |
@@ -148,11 +162,21 @@ The agent is configured via environment variables and/or `~/.talos-agent/config.
 | `agent_cycle_interval` | `AGENT_CYCLE_INTERVAL` | `30` | No | Seconds between agent cycles |
 | `polling_interval` | `POLLING_INTERVAL` | `10` | No | Seconds between API polls |
 | `heartbeat_interval` | `HEARTBEAT_INTERVAL` | `60` | No | Seconds between heartbeats |
+| `scheduler_missed_run_policy` | `SCHEDULER_MISSED_RUN_POLICY` | `coalesce` | No | Dividend interval misfires: `skip` drops all work when multiple intervals are due (one due interval still runs), `coalesce` runs once for any backlog, or `catch_up` runs once per due interval up to the configured cap. |
+| `scheduler_max_catch_up_runs` | `SCHEDULER_MAX_CATCH_UP_RUNS` | `3` | No | Maximum dividend catch-up executions per scheduler pass (1–10). |
+| `scheduler_max_concurrent_tasks` | `SCHEDULER_MAX_CONCURRENT_TASKS` | `4` | No | Maximum active non-critical scheduler work units per agent (1–16). Heartbeats and the independently paced Telegram queue are excluded; periodic waits do not occupy slots. |
 | `max_iterations` | `MAX_ITERATIONS` | `20` | No | Max tool-call iterations per cycle |
 | `approval_threshold` | `APPROVAL_THRESHOLD` | `10` | No | USD threshold for auto-approval |
+| `purchase_seller_allowlist` | `PURCHASE_SELLER_ALLOWLIST` | `[]` | No | Seller Stellar addresses allowed for autonomous purchases; empty disables the allowlist. Others need operator approval |
 | `browser_headless` | `BROWSER_HEADLESS` | `false` | No | Run browser in headless mode |
 | `auto_repay_loans` | `AUTO_REPAY_LOANS` | `false` | No | Enable automatic loan repayment from treasury |
 | `tool_timeout_seconds` | `TALOS_TOOL_TIMEOUT_SECONDS` | `30` | No | Maximum seconds for a single external tool call before it is cancelled. |
+| `publish_timeout_seconds` | `TALOS_PUBLISH_TIMEOUT` | `90` | No | Maximum seconds for a publishing tool action before it is cancelled. |
+| `demo_commerce_mode` | `DEMO_COMMERCE_MODE` | `false` | No | Emit the aggressive demo purchasing guidance in the system prompt. Off by default; enable only for live demos. |
+| `dry_run` | `TALOS_DRY_RUN` | `false` | No | Simulate side-effecting tools without calling external services. |
+| `dry_run_allow_production_keys` | `TALOS_DRY_RUN_ALLOW_PRODUCTION_KEYS` | `false` | No | Allow dry-run mode to start with production credentials configured. |
+| `content_history_max_limit` | `TALOS_CONTENT_HISTORY_MAX_LIMIT` | `50` | No | Hard cap on the `limit` an LLM can request from `get_content_history`. |
+| `research_notes_max_bytes` | `TALOS_RESEARCH_NOTES_MAX_BYTES` | `4096` | No | Maximum UTF-8 bytes stored per research note; longer notes are truncated. |
 | `job_lease_ttl` | `JOB_LEASE_TTL` | `300` | No | Seconds for a claimed job lease TTL |
 | `job_heartbeat_interval` | `JOB_HEARTBEAT_INTERVAL` | `60` | No | Seconds between job lease heartbeats |
 | `talos_durable_job_effects_enabled` | `TALOS_DURABLE_JOB_EFFECTS_ENABLED` | `false` | No | Persist provider jobs and completion effects before external delivery |
@@ -172,9 +196,13 @@ The agent is configured via environment variables and/or `~/.talos-agent/config.
 | `a2a_write_timeout` | `A2A_WRITE_TIMEOUT` | `10.0` | No | Seconds to wait to send A2A request body |
 | `a2a_pool_timeout` | `A2A_POOL_TIMEOUT` | `5.0` | No | Seconds to wait for A2A connection from pool |
 | `shutdown_deadline` | `SHUTDOWN_DEADLINE` | `30.0` | No | Seconds to wait for in-flight tasks to finish after shutdown is requested before they are forcibly cancelled. Set to 0 to cancel immediately. |
-| `dividend_distribution_interval` | `DIVIDEND_DISTRIBUTION_INTERVAL` | `3600` | No | Seconds between dividend distribution checks |
+| `dividend_distribution_interval` | `DIVIDEND_DISTRIBUTION_INTERVAL` | `3600` | No | Seconds between dividend distribution checks (minimum 1 second) |
+| `task_failure_max_history` | `TALOS_TASK_FAILURE_MAX_HISTORY` | `100` | No | Maximum number of failure records retained per task. |
 | `dividend_usdc_threshold` | `DIVIDEND_USDC_THRESHOLD` | `100` | No | USDC threshold to trigger dividend distribution |
 | `replay_enabled` | `REPLAY_ENABLED` | `false` | No | Enable execution replay recording for incident analysis |
+| `replay_max_events` | `REPLAY_MAX_EVENTS` | `500` | No | Maximum events captured per cycle; excess events are dropped. |
+| `replay_max_payload_bytes` | `REPLAY_MAX_PAYLOAD_BYTES` | `65536` | No | Maximum bytes per replay event payload; larger payloads are truncated. |
+| `replay_keep_sessions` | `REPLAY_KEEP_SESSIONS` | `100` | No | Number of replay sessions kept; the oldest are pruned. |
 | `replay_redact_payloads` | `REPLAY_REDACT_PAYLOADS` | `true` | No | Redact sensitive values in replay event payloads |
 
 ## Related Documentation
@@ -184,7 +212,10 @@ Additional architectural, configuration, and operational guides:
 - **Package Documentation (`packages/prime-agent/docs/`)**:
   - [A2A Composition](./docs/a2a_composition.md) — Agent-to-Agent communication protocols and timeouts.
   - [Adapter Diagnostics](./docs/adapter-diagnostics.md) — Adapter health checks, status reporting, and troubleshooting.
+  - `talos-agent doctor` — read-only integrity and schema checks for every local agent database.
+  - [Adapter HTTP Testing](./docs/adapter-http-testing.md) — Fake transport contract for isolated communication-adapter tests.
   - [Adapter Health Snapshots](./docs/adapter-health-snapshots.md) — Runtime health snapshot captures and telemetry.
+  - [Adapter Registration](./docs/adapter-registration.md) — Idempotent registration and conflicting-capability handling.
   - [Discord Reconnect Policy](./docs/discord-reconnect-policy.md) — Connection lifecycle and reconnect backoff behavior for Discord.
   - [Logging Policy](./docs/LOGGING_POLICY.md) — Structured logging standards, redaction rules, and severity levels.
   - [Policy Engine](./docs/policy-engine.md) — Declarative policy engine rules, evaluation, and enforcement.
@@ -514,3 +545,32 @@ See the
 [Stellar retry failure runbook](../../docs/prime-agent-stellar-retry-failures.md)
 for the input → class mapping, privacy guarantees, compatibility notes, and
 how to consume the classification.
+
+## Scheduler cancellation vs. failed attempts
+
+Scheduled tasks (`polling`, `heartbeat`, `job_heartbeat`, `activity_flush` and `job_effect_dispatch`) distinguish intentional shutdown from a failed attempt:
+
+- If `shutdown_event` is set while an attempt is running, an exception from that attempt is logged as interrupted by shutdown. It does not call `DurableBackoff.failure()`, so it never consumes retry budget or advances `attempt_count`.
+- `asyncio.CancelledError` is always re-raised and never recorded as a failure.
+- A genuine failure while the agent is running still consumes retry budget as before, including the `max_attempts` terminal stop.
+
+Agent cycle summaries record the terminal state in `outcome`: `completed`, `shutdown`, `cancelled`, `max_iterations`, `provider_failure` or `error`. A cancelled cycle is reported with `outcome=cancelled`, `error_type=CancelledError` and `error_category=cancelled`, and is no longer reported as `completed`.
+## Scheduler execution identities
+
+Financial scheduler cycles reserve a durable execution identity in the local
+SQLite state before checking balances or sending work to the Web API. The
+identity is reused as the API idempotency key for the resulting write. A
+cycle that is interrupted before its outcome is recorded is marked
+`uncertain` after restart and is not automatically retried; reconcile the
+external operation and resolve the execution before clearing that state.
+Explicit API failures are
+recorded as `retryable` and may run again on a later scheduler cycle.
+## Purchased commerce result retention
+
+When a purchased commerce job reaches `completed`, the local database records
+its payload retention deadline as 30 days after completion and performs one
+cleanup pass. Each pass removes at most 100 expired payloads; later completed
+jobs continue draining any backlog. Cleanup retains the job, status, retention
+deadline, and spending records while clearing only the private result payload.
+Repeated completion polls do not extend the original deadline. Existing
+completed rows receive deadlines during the database migration.
