@@ -14,7 +14,7 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { parsePriceRange, parseUsdcUnits, USDC_DECIMALS } from "@/lib/parse-price";
+import { formatUsdcUnits, parsePriceRange, parseUsdcUnits, USDC_DECIMALS } from "@/lib/parse-price";
 
 // ---------------------------------------------------------------------------
 // 1. Both absent
@@ -301,5 +301,24 @@ describe("exact USDC units (7 decimal places) and field-level errors", () => {
   it("accepts equal exact USDC amounts with different trailing zeroes", () => {
     const result = parsePriceRange("1.5", "1.5000000");
     expect(result).toEqual({ ok: true, minPrice: 1.5, maxPrice: 1.5 });
+  });
+});
+
+describe("formatUsdcUnits", () => {
+  it("keeps at least two decimals for whole-cent amounts", () => {
+    expect(formatUsdcUnits(BigInt(0))).toBe("0.00");
+    expect(formatUsdcUnits(BigInt(2_500_000_000))).toBe("250.00");
+  });
+
+  it("shows up to seven decimals without trailing zeroes", () => {
+    expect(formatUsdcUnits(BigInt(10_050_000))).toBe("1.005");
+    expect(formatUsdcUnits(BigInt(3))).toBe("0.0000003");
+    expect(formatUsdcUnits(BigInt(12_345_678_901))).toBe("1234.5678901");
+  });
+
+  it("round-trips values parsed by parseUsdcUnits", () => {
+    for (const raw of ["0.01", "1.005", "0.0000001", "99999999.9999999"]) {
+      expect(parseUsdcUnits(formatUsdcUnits(parseUsdcUnits(raw)!))).toBe(parseUsdcUnits(raw));
+    }
   });
 });

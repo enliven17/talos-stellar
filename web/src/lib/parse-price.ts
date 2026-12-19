@@ -56,6 +56,20 @@ export function parseUsdcUnits(raw: string): bigint | null {
 }
 
 /**
+ * Format exact USDC base units (stroops) as a decimal string with at least
+ * two and at most `USDC_DECIMALS` (7) fractional digits.
+ */
+export function formatUsdcUnits(units: bigint): string {
+  const intPart = units / USDC_SCALE;
+  const fracPart = (units % USDC_SCALE)
+    .toString()
+    .padStart(USDC_DECIMALS, "0")
+    .replace(/0+$/, "")
+    .padEnd(2, "0");
+  return `${intPart}.${fracPart}`;
+}
+
+/**
  * Parse and cross-validate `minPrice` and `maxPrice` query string values
  * in exact USDC units (7 decimal places / stroops).
  *
