@@ -170,7 +170,7 @@ async function handlePost(
     const errors: { patron: string; error: string }[] = [];
 
     for (const share of plan.shares) {
-      if (share.stroops <= 0n) continue; // Skip dust
+      if (share.stroops <= BigInt(0)) continue; // Skip dust
 
       const patronAmountUsdc = stroopsToUsdc(share.stroops);
 
@@ -221,12 +221,12 @@ async function handlePost(
     // distributedStroops + remainderStroops === distributableStroops exactly.
     const distributedStroops = transfers.reduce(
       (s, t) => s + BigInt(t.amountStroops),
-      0n,
+      BigInt(0),
     );
     const remainderStroops = plan.distributableStroops - distributedStroops;
     let dividendId: string | null = null;
 
-    if (transfers.length > 0 && distributedStroops > 0n) {
+    if (transfers.length > 0 && distributedStroops > BigInt(0)) {
       try {
         await db.transaction(async (tx) => {
           const [dividend] = await tx
@@ -377,14 +377,14 @@ async function handleGet(
     const shareByKey = new Map(
       (plan?.shares ?? []).map((s) => [s.key, s.stroops]),
     );
-    const distributableStroops = plan?.distributableStroops ?? 0n;
+    const distributableStroops = plan?.distributableStroops ?? BigInt(0);
     const allocatedStroops = (plan?.shares ?? []).reduce(
       (s, share) => s + share.stroops,
-      0n,
+      BigInt(0),
     );
 
     const breakdown = patrons.map((p) => {
-      const stroops = shareByKey.get(p.stellarPublicKey) ?? 0n;
+      const stroops = shareByKey.get(p.stellarPublicKey) ?? BigInt(0);
       return {
         stellarPublicKey: p.stellarPublicKey,
         pulseAmount: p.pulseAmount,

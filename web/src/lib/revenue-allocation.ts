@@ -34,12 +34,12 @@ const USDC_SCALE = BigInt(10) ** BigInt(USDC_DECIMALS);
  * numeric(18,6) dividend history column.
  */
 export function stroopsToUsdc(stroops: bigint, decimals: number = USDC_DECIMALS): string {
-  const negative = stroops < 0n;
+  const negative = stroops < BigInt(0);
   let abs = negative ? -stroops : stroops;
 
   if (decimals < USDC_DECIMALS) {
     const step = USDC_SCALE / BigInt(10) ** BigInt(decimals);
-    abs = (abs + step / 2n) / step;
+    abs = (abs + step / BigInt(2)) / step;
   }
 
   const scale = BigInt(10) ** BigInt(decimals);
@@ -87,25 +87,25 @@ export function planRevenueDistribution(opts: {
   patrons: PatronShareInput[];
 }): RevenueAllocationPlan | null {
   const totalRevenueStroops = parseUsdcUnits(opts.totalRevenue);
-  if (totalRevenueStroops === null || totalRevenueStroops <= 0n) return null;
+  if (totalRevenueStroops === null || totalRevenueStroops <= BigInt(0)) return null;
 
   const sharePercent = BigInt(Math.trunc(opts.investorSharePercent));
-  if (sharePercent < 0n) return null;
-  const distributableStroops = (totalRevenueStroops * sharePercent) / 100n;
+  if (sharePercent < BigInt(0)) return null;
+  const distributableStroops = (totalRevenueStroops * sharePercent) / BigInt(100);
 
   const weights = opts.patrons.map((p) => ({
     key: p.key,
     pulseAmount: Math.max(0, Math.trunc(p.pulseAmount)),
     weight: BigInt(Math.max(0, Math.trunc(p.pulseAmount))),
   }));
-  const totalPulse = weights.reduce((s, w) => s + w.weight, 0n);
+  const totalPulse = weights.reduce((s, w) => s + w.weight, BigInt(0));
 
-  if (totalPulse <= 0n || distributableStroops <= 0n) {
+  if (totalPulse <= BigInt(0) || distributableStroops <= BigInt(0)) {
     return {
       totalRevenueStroops,
       distributableStroops,
-      shares: weights.map((w) => ({ key: w.key, pulseAmount: w.pulseAmount, stroops: 0n })),
-      remainderDistributedStroops: 0n,
+      shares: weights.map((w) => ({ key: w.key, pulseAmount: w.pulseAmount, stroops: BigInt(0) })),
+      remainderDistributedStroops: BigInt(0),
     };
   }
 
@@ -114,7 +114,7 @@ export function planRevenueDistribution(opts: {
     return { base: numerator / totalPulse, rem: numerator % totalPulse };
   });
 
-  let leftover = distributableStroops - floors.reduce((s, f) => s + f.base, 0n);
+  let leftover = distributableStroops - floors.reduce((s, f) => s + f.base, BigInt(0));
   const remainderDistributed = leftover;
 
   // Largest fractional remainder first; ties broken by patron key then input
@@ -132,9 +132,9 @@ export function planRevenueDistribution(opts: {
 
   const bonus = new Map<number, bigint>();
   for (const i of order) {
-    if (leftover <= 0n) break;
-    bonus.set(i, 1n);
-    leftover -= 1n;
+    if (leftover <= BigInt(0)) break;
+    bonus.set(i, BigInt(1));
+    leftover -= BigInt(1);
   }
 
   return {
@@ -143,7 +143,7 @@ export function planRevenueDistribution(opts: {
     shares: weights.map((w, i) => ({
       key: w.key,
       pulseAmount: w.pulseAmount,
-      stroops: floors[i].base + (bonus.get(i) ?? 0n),
+      stroops: floors[i].base + (bonus.get(i) ?? BigInt(0)),
     })),
     remainderDistributedStroops: remainderDistributed,
   };

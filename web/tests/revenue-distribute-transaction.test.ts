@@ -526,19 +526,19 @@ describe("Exact stroop allocation (issue #1705)", () => {
 
     const transferredStroops = body.transfers.reduce(
       (s: bigint, t: { amountStroops: string }) => s + BigInt(t.amountStroops),
-      0n,
+      BigInt(0),
     );
     const remainderStroops = BigInt(body.remainderStroops);
     // transferred total + reported remainder === distributable amount
     expect(transferredStroops + remainderStroops).toBe(
       BigInt(body.distributableStroops),
     );
-    expect(remainderStroops).toBe(0n);
+    expect(remainderStroops).toBe(BigInt(0));
 
     // Every transfer is an exact 7-decimal stroop amount.
     for (const t of body.transfers) {
       expect(t.amountUsdc).toMatch(/^\d+\.\d{7}$/);
-      expect(BigInt(t.amountStroops)).toBeGreaterThan(0n);
+      expect(BigInt(t.amountStroops)).toBeGreaterThan(BigInt(0));
     }
 
     // Deterministic remainder: "GA" receives the extra stroop.
@@ -603,7 +603,7 @@ describe("Exact stroop allocation (issue #1705)", () => {
     const previewTotal = body.breakdown.reduce(
       (s: bigint, b: { estimatedStroops: string }) =>
         s + BigInt(b.estimatedStroops),
-      0n,
+      BigInt(0),
     );
     expect(previewTotal).toBe(BigInt(body.distributableStroops));
   });

@@ -14,20 +14,20 @@ import {
 } from "@/lib/revenue-allocation";
 
 const sumStroops = (shares: { stroops: bigint }[]) =>
-  shares.reduce((s, share) => s + share.stroops, 0n);
+  shares.reduce((s, share) => s + share.stroops, BigInt(0));
 
 describe("stroopsToUsdc", () => {
   it("formats stroops with 7 decimal places by default", () => {
-    expect(stroopsToUsdc(0n)).toBe("0.0000000");
-    expect(stroopsToUsdc(1n)).toBe("0.0000001");
-    expect(stroopsToUsdc(10_000_000n)).toBe("1.0000000");
-    expect(stroopsToUsdc(12_345_678n)).toBe("1.2345678");
+    expect(stroopsToUsdc(BigInt(0))).toBe("0.0000000");
+    expect(stroopsToUsdc(BigInt(1))).toBe("0.0000001");
+    expect(stroopsToUsdc(BigInt(10000000))).toBe("1.0000000");
+    expect(stroopsToUsdc(BigInt(12345678))).toBe("1.2345678");
   });
 
   it("rounds half-up when rendering fewer decimals (numeric(18,6) column)", () => {
-    expect(stroopsToUsdc(15n, 6)).toBe("0.000002"); // 1.5 micro-USDC -> 2
-    expect(stroopsToUsdc(14n, 6)).toBe("0.000001");
-    expect(stroopsToUsdc(123_456_789n, 6)).toBe("12.345679");
+    expect(stroopsToUsdc(BigInt(15), 6)).toBe("0.000002"); // 1.5 micro-USDC -> 2
+    expect(stroopsToUsdc(BigInt(14), 6)).toBe("0.000001");
+    expect(stroopsToUsdc(BigInt(123456789), 6)).toBe("12.345679");
   });
 });
 
@@ -61,17 +61,17 @@ describe("planRevenueDistribution", () => {
     });
 
     expect(plan).not.toBeNull();
-    expect(plan!.distributableStroops).toBe(34_000_000n);
+    expect(plan!.distributableStroops).toBe(BigInt(34000000));
     expect(sumStroops(plan!.shares)).toBe(plan!.distributableStroops);
-    expect(plan!.remainderDistributedStroops).toBe(1n);
+    expect(plan!.remainderDistributedStroops).toBe(BigInt(1));
 
     const byKey = Object.fromEntries(
       plan!.shares.map((s) => [s.key, s.stroops]),
     );
     expect(byKey).toEqual({
-      GA: 11_333_334n,
-      GB: 11_333_333n,
-      GC: 11_333_333n,
+      GA: BigInt(11333334),
+      GB: BigInt(11333333),
+      GC: BigInt(11333333),
     });
   });
 
@@ -89,13 +89,13 @@ describe("planRevenueDistribution", () => {
       ],
     })!;
 
-    expect(plan.distributableStroops).toBe(7n);
-    expect(plan.remainderDistributedStroops).toBe(2n);
+    expect(plan.distributableStroops).toBe(BigInt(7));
+    expect(plan.remainderDistributedStroops).toBe(BigInt(2));
     const byKey = Object.fromEntries(
       plan.shares.map((s) => [s.key, s.stroops]),
     );
-    expect(byKey).toEqual({ GA: 3n, GB: 2n, GC: 2n });
-    expect(sumStroops(plan.shares)).toBe(7n);
+    expect(byKey).toEqual({ GA: BigInt(3), GB: BigInt(2), GC: BigInt(2) });
+    expect(sumStroops(plan.shares)).toBe(BigInt(7));
   });
 
   it("is deterministic regardless of patron input order", () => {
@@ -189,12 +189,12 @@ describe("planRevenueDistribution", () => {
         { key: "GB", pulseAmount: 75 },
       ],
     })!;
-    expect(plan.distributableStroops).toBe(20_000_000n);
+    expect(plan.distributableStroops).toBe(BigInt(20000000));
     const byKey = Object.fromEntries(
       plan.shares.map((s) => [s.key, s.stroops]),
     );
-    expect(byKey.GA).toBe(5_000_000n);
-    expect(byKey.GB).toBe(15_000_000n);
+    expect(byKey.GA).toBe(BigInt(5000000));
+    expect(byKey.GB).toBe(BigInt(15000000));
   });
 
   it("returns an all-zero plan when the investor share is zero", () => {
@@ -203,8 +203,8 @@ describe("planRevenueDistribution", () => {
       investorSharePercent: 0,
       patrons: [{ key: "GA", pulseAmount: 100 }],
     })!;
-    expect(plan.distributableStroops).toBe(0n);
-    expect(plan.shares[0].stroops).toBe(0n);
+    expect(plan.distributableStroops).toBe(BigInt(0));
+    expect(plan.shares[0].stroops).toBe(BigInt(0));
   });
 
   it("returns zero shares when total pulse is zero", () => {
@@ -213,7 +213,7 @@ describe("planRevenueDistribution", () => {
       investorSharePercent: 25,
       patrons: [{ key: "GA", pulseAmount: 0 }],
     })!;
-    expect(plan.shares[0].stroops).toBe(0n);
-    expect(sumStroops(plan.shares)).toBe(0n);
+    expect(plan.shares[0].stroops).toBe(BigInt(0));
+    expect(sumStroops(plan.shares)).toBe(BigInt(0));
   });
 });
