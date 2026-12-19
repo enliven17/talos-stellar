@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from rich.console import Console
 
+from talos_agent.security.ssrf import is_public_url
 from talos_agent.tools.registry import tool
 
 if TYPE_CHECKING:
@@ -185,6 +186,8 @@ async def search_web(query: str) -> dict:
 @tool("browse_page", "Visit a URL and extract information based on instructions")
 @_browser_safe
 async def browse_page(url: str, instruction: str) -> dict:
+    if not await is_public_url(url):
+        return {"error": f"URL not allowed: {url!r} does not resolve to a public address"}
     await _browser.goto(url)
     data = await _browser.extract(instruction)
     return {"url": url, "data": data}
