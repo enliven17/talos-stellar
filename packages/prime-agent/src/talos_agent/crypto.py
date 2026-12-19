@@ -101,7 +101,8 @@ def _decode_raw_blob(blob_text: str) -> bytes:
     if not blob_text.startswith(PREFIX):
         raise ValueError("Not an encrypted blob")
 
-    encoded = blob_text[len(PREFIX) :]
+    ending = "\r\n" if blob_text.endswith("\r\n") else "\n"
+    encoded = blob_text[len(PREFIX) :].removesuffix(ending)
     try:
         raw = base64.b64decode(encoded, validate=True)
     except (binascii.Error, ValueError) as exc:
@@ -155,19 +156,26 @@ def _parse_v2_raw(raw: bytes) -> ParsedEnvelope:
     )
 
 
-def _decrypt_parsed(parsed: ParsedEnvelope, password: str) -> bytes:
+def _decrypt_parsed(
+    parsed: ParsedEnvelope, password: str
+) -> tuple[ParsedEnvelope, bytes]:
     key = _derive_key(password, parsed.salt, parsed.iterations)
     aad = parsed.header if parsed.version == ENVELOPE_VERSION_V2 else None
-    return AESGCM(key).decrypt(parsed.nonce, parsed.ciphertext + parsed.tag, aad)
+    return parsed, AESGCM(key).decrypt(
+        parsed.nonce, parsed.ciphertext + parsed.tag, aad
+    )
 
 
-def parse_encrypted_blob(blob_text: str) -> ParsedEnvelope:
-    """Parse a v2, v1, or legacy unversioned ``ENC::`` envelope without decrypting.
+def parse_encrypted_blob(blob_text: str, password: str | None = None) -> ParsedEnvelope:
+    """Inspect a header or authenticate the format with a password.
 
-    Mirrors ``parseEncryptedBlob`` in ``web/src/lib/backup-crypto.ts``.
-    Blobs that do not match a valid v2 or v1 header are parsed as
-    ``ENVELOPE_VERSION_LEGACY`` (pre-v2 unversioned web backups).
+    Without a password the format is a guess because a legacy salt can
+    resemble a v1 or v2 header. A supplied password must authenticate.
     """
+    if password is not None:
+        parsed, _ = _open_envelope(blob_text, password)
+        return parsed
+
     raw = _decode_raw_blob(blob_text)
     version = raw[0]
 
@@ -267,6 +275,11 @@ def decrypt_with_password(blob_text: str, password: str) -> bytes:
         * ``"auth failed: ..."`` — GCM tag mismatch (wrong password, tampered
           v2 header/AAD, tampered ciphertext/tag, or corrupted legacy blob).
     """
+    _, plaintext = _open_envelope(blob_text, password)
+    return plaintext
+
+
+def _open_envelope(blob_text: str, password: str) -> tuple[ParsedEnvelope, bytes]:
     if not blob_text.startswith(PREFIX):
         raise ValueError("Not an encrypted blob")
     if not password:

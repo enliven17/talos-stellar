@@ -102,7 +102,8 @@ function decodeRawBlob(blobText: string): Buffer {
   if (!blobText.startsWith(ENC_PREFIX)) {
     throw new BackupCryptoError("Not an encrypted blob (missing ENC:: prefix)", "BAD_PREFIX");
   }
-  const encoded = blobText.slice(ENC_PREFIX.length);
+  // Text editors may append a single line ending to the file.
+  const encoded = blobText.slice(ENC_PREFIX.length).replace(/\r?\n$/, "");
   if (encoded.length === 0) {
     throw new BackupCryptoError("Invalid encrypted blob (truncated)", "TRUNCATED");
   }
@@ -165,14 +166,15 @@ function parseV2Raw(raw: Buffer): EncryptedBlob {
   };
 }
 
-function decryptParsed(parsed: EncryptedBlob, password: string): Buffer {
+function decryptParsed(parsed: EncryptedBlob, password: string) {
   const key = pbkdf2Sync(password, parsed.salt, parsed.iterations, PBKDF2_KEY_LEN, "sha256");
   const decipher = createDecipheriv(CIPHER_ALGO, key, parsed.nonce);
   if (parsed.version === ENVELOPE_VERSION_V2) {
     decipher.setAAD(parsed.header);
   }
   decipher.setAuthTag(parsed.tag);
-  return Buffer.concat([decipher.update(parsed.ciphertext), decipher.final()]);
+  const plaintext = Buffer.concat([decipher.update(parsed.ciphertext), decipher.final()]);
+  return { parsed, plaintext };
 }
 
 /**
@@ -251,6 +253,10 @@ export function encryptWithPassword(
  * invalid v2 KDF parameters, tampered v2 header/AAD, or GCM auth-tag failure.
  */
 export function decryptWithPassword(blobText: string, password: string): Buffer {
+  return openEnvelope(blobText, password).plaintext;
+}
+
+function openEnvelope(blobText: string, password: string) {
   if (!blobText.startsWith(ENC_PREFIX)) {
     throw new BackupCryptoError("Not an encrypted blob (missing ENC:: prefix)", "BAD_PREFIX");
   }
@@ -305,12 +311,13 @@ export function decryptWithPassword(blobText: string, password: string): Buffer 
 }
 
 /**
- * Parse a v2, v1, or legacy unversioned wire-format blob without decrypting.
- * Used by `backup-doctor` and tests to inspect header metadata and sizes
- * without exposing plaintext. Blobs that do not match a valid v2 or v1 header
- * are parsed as `ENVELOPE_VERSION_LEGACY` (`version = 0`).
+ * Without a password, the header is only a guess. A legacy salt can look
+ * like a v1 or v2 header. Supply the password to return the metadata of
+ * the format that successfully decrypts, or throw on failure.
  */
-export function parseEncryptedBlob(blobText: string): EncryptedBlob {
+export function parseEncryptedBlob(blobText: string, password?: string): EncryptedBlob {
+  if (password !== undefined) return openEnvelope(blobText, password).parsed;
+
   const raw = decodeRawBlob(blobText);
   const version = raw.readUInt8(0);
 

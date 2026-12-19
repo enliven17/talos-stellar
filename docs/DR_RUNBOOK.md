@@ -68,6 +68,12 @@ derived key. In v2, the full 34-byte serialized header (`version || kdfId || ite
 salt || nonce`) is authenticated as AES-GCM associated data (AAD), so tampering with any
 header field fails authentication.
 
+Both readers accept a single trailing LF or CRLF. When inspecting an old file,
+a random web salt can resemble a v1 or v2 header. Treat passwordless parsing as
+a guess. Use `parseEncryptedBlob(blob, password)` or
+`parse_encrypted_blob(blob, password)` to identify the format by decrypting
+the artifact. These calls return only metadata and fail on an incorrect password.
+
 This format is **wire-compatible** between `web/src/lib/backup-crypto.ts`
 and `packages/prime-agent/src/talos_agent/crypto.py`, locked down by shared
 cross-language vectors in `web/tests/fixtures/backup-restore/crypto-test-vectors.json`.

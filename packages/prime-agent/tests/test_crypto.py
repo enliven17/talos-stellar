@@ -82,25 +82,50 @@ def test_shared_cross_language_vectors_decrypt_and_parse(vector: dict):
     with pytest.raises(ValueError, match=wrong_pw_pattern):
         decrypt_with_password(vector["blob"], vector["password"] + "-wrong")
 
-    # Non-colliding envelopes parse unambiguously without the password.
-    if vector["version"] in (ENVELOPE_VERSION_V1, ENVELOPE_VERSION_V2):
-        parsed = parse_encrypted_blob(vector["blob"])
-        assert parsed.version == vector["version"]
-        assert parsed.kdf_id == vector["kdfId"]
-        assert parsed.iterations == vector["iterations"]
-        assert parsed.salt.hex() == vector["saltHex"]
-        assert parsed.nonce.hex() == vector["nonceHex"]
-        expected_header_len = (
-            V2_HEADER_SIZE if vector["version"] == ENVELOPE_VERSION_V2 else V1_HEADER_SIZE
+    parsed = parse_encrypted_blob(vector["blob"], vector["password"])
+    assert parsed.version == vector["version"]
+    assert parsed.kdf_id == vector["kdfId"]
+    assert parsed.iterations == vector["iterations"]
+    assert parsed.salt.hex() == vector["saltHex"]
+    assert parsed.nonce.hex() == vector["nonceHex"]
+    header_sizes = {
+        ENVELOPE_VERSION_LEGACY: LEGACY_HEADER_SIZE,
+        ENVELOPE_VERSION_V1: V1_HEADER_SIZE,
+        ENVELOPE_VERSION_V2: V2_HEADER_SIZE,
+    }
+    assert len(parsed.header) == header_sizes[parsed.version]
+
+    # Without authentication the two colliding salts look like versioned headers.
+    guesses = {
+        "legacy-unversioned-web-salt-0x01": ENVELOPE_VERSION_V1,
+        "legacy-unversioned-web-salt-0x02-valid-v2-prefix": ENVELOPE_VERSION_V2,
+    }
+    assert parse_encrypted_blob(vector["blob"]).version == guesses.get(
+        vector["name"], vector["version"]
+    )
+
+
+def test_legacy_file_line_endings_and_authenticated_inspection():
+    vector = next(
+        v
+        for v in _load_shared_vectors()
+        if v["name"] == "legacy-unversioned-web-salt-0x01"
+    )
+    blob, password = vector["blob"], vector["password"]
+    for ending in ("\n", "\r\n"):
+        assert (
+            decrypt_with_password(blob + ending, password)
+            == vector["plaintext"].encode()
         )
-        assert len(parsed.header) == expected_header_len
-    elif vector["name"] in ("legacy-unversioned-web", "legacy-unversioned-web-salt-0x02"):
-        parsed = parse_encrypted_blob(vector["blob"])
-        assert parsed.version == ENVELOPE_VERSION_LEGACY
-        assert parsed.iterations == DEFAULT_PBKDF2_ITERATIONS
-        assert parsed.salt.hex() == vector["saltHex"]
-        assert parsed.nonce.hex() == vector["nonceHex"]
-        assert len(parsed.header) == LEGACY_HEADER_SIZE
+        assert (
+            parse_encrypted_blob(blob + ending, password).version
+            == ENVELOPE_VERSION_LEGACY
+        )
+    with pytest.raises(ValueError):
+        parse_encrypted_blob(blob, password + "-wrong")
+    for invalid in (blob + "\n\n", blob[:10] + "\n" + blob[10:], blob + " "):
+        with pytest.raises(ValueError):
+            parse_encrypted_blob(invalid)
 
 
 def test_legacy_unversioned_empty_plaintext_at_44_bytes_with_colliding_salt():
@@ -282,22 +307,34 @@ def test_rejects_malformed_truncated_and_invalid_inputs():
         parse_encrypted_blob("ENC::not_valid_base64!!!")
 
     # Truncated below legacy minimum (43 bytes).
-    short_blob = PREFIX + base64.b64encode(b"\x00" * (LEGACY_MIN_ENCRYPTED_SIZE - 1)).decode()
+    short_blob = (
+        PREFIX + base64.b64encode(b"\x00" * (LEGACY_MIN_ENCRYPTED_SIZE - 1)).decode()
+    )
     with pytest.raises(ValueError, match="Invalid encrypted blob"):
         parse_encrypted_blob(short_blob)
 
     # Truncated v2 blob (49 bytes: valid legacy length, below v2 minimum 50 bytes)
     # fails decryption with Invalid encrypted blob once legacy fallback also fails auth.
-    short_v2 = PREFIX + base64.b64encode(
-        struct.pack("!BBI", ENVELOPE_VERSION_V2, KDF_PBKDF2_SHA256, DEFAULT_PBKDF2_ITERATIONS)
-        + b"\x00" * (V2_MIN_ENCRYPTED_SIZE - 7)
-    ).decode()
+    short_v2 = (
+        PREFIX
+        + base64.b64encode(
+            struct.pack(
+                "!BBI",
+                ENVELOPE_VERSION_V2,
+                KDF_PBKDF2_SHA256,
+                DEFAULT_PBKDF2_ITERATIONS,
+            )
+            + b"\x00" * (V2_MIN_ENCRYPTED_SIZE - 7)
+        ).decode()
+    )
     with pytest.raises(ValueError, match="Invalid encrypted blob"):
         decrypt_with_password(short_v2, "pass")
 
     # Unsupported envelope versions on encrypt (including 0 legacy unversioned).
     for bad_version in (0, 3, 9):
-        with pytest.raises(ValueError, match=f"Unsupported envelope version: {bad_version}"):
+        with pytest.raises(
+            ValueError, match=f"Unsupported envelope version: {bad_version}"
+        ):
             encrypt_with_password("data", "pass", version=bad_version)
 
 
@@ -311,11 +348,16 @@ def test_kdf_parameter_bounds_enforced_on_encrypt_and_decrypt():
         encrypt_with_password("data", "pass", kdf_id=99)
 
     # Out-of-range iterations embedded in wire blob (DoS / downgrade protection).
-    for bad_iters in (0, 1, MIN_PBKDF2_ITERATIONS - 1, MAX_PBKDF2_ITERATIONS + 1, 0xFFFFFFFF):
-        raw = (
-            struct.pack("!BBI", ENVELOPE_VERSION_V2, KDF_PBKDF2_SHA256, bad_iters)
-            + b"\x00" * (V2_MIN_ENCRYPTED_SIZE - 6)
-        )
+    for bad_iters in (
+        0,
+        1,
+        MIN_PBKDF2_ITERATIONS - 1,
+        MAX_PBKDF2_ITERATIONS + 1,
+        0xFFFFFFFF,
+    ):
+        raw = struct.pack(
+            "!BBI", ENVELOPE_VERSION_V2, KDF_PBKDF2_SHA256, bad_iters
+        ) + b"\x00" * (V2_MIN_ENCRYPTED_SIZE - 6)
         blob = PREFIX + base64.b64encode(raw).decode("ascii")
         with pytest.raises(ValueError, match="Unsupported KDF iterations"):
             decrypt_with_password(blob, "pass")

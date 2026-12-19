@@ -206,24 +206,34 @@ describe("backup-crypto wire format", () => {
         BackupCryptoError,
       );
 
-      if (vec.version === ENVELOPE_VERSION_V1 || vec.version === ENVELOPE_VERSION_V2) {
-        const parsed = parseEncryptedBlob(vec.blob);
-        expect(parsed.version).toBe(vec.version);
-        expect(parsed.kdfId).toBe(vec.kdfId);
-        expect(parsed.iterations).toBe(vec.iterations);
-        expect(parsed.salt.toString("hex")).toBe(vec.saltHex);
-        expect(parsed.nonce.toString("hex")).toBe(vec.nonceHex);
-      } else if (
-        vec.name === "legacy-unversioned-web" ||
-        vec.name === "legacy-unversioned-web-salt-0x02"
-      ) {
-        const parsed = parseEncryptedBlob(vec.blob);
-        expect(parsed.version).toBe(ENVELOPE_VERSION_LEGACY);
-        expect(parsed.iterations).toBe(DEFAULT_PBKDF2_ITERATIONS);
-        expect(parsed.salt.toString("hex")).toBe(vec.saltHex);
-        expect(parsed.nonce.toString("hex")).toBe(vec.nonceHex);
-        expect(parsed.header.length).toBe(LEGACY_HEADER_LEN);
-      }
+      const parsed = parseEncryptedBlob(vec.blob, vec.password);
+      expect(parsed.version).toBe(vec.version);
+      expect(parsed.kdfId).toBe(vec.kdfId);
+      expect(parsed.iterations).toBe(vec.iterations);
+      expect(parsed.salt.toString("hex")).toBe(vec.saltHex);
+      expect(parsed.nonce.toString("hex")).toBe(vec.nonceHex);
+      expect(parsed.header.length).toBe([LEGACY_HEADER_LEN, V1_HEADER_LEN, V2_HEADER_LEN][vec.version]);
+
+      // Without authentication the two colliding salts look like versioned headers.
+      const guesses: Record<string, number> = {
+        "legacy-unversioned-web-salt-0x01": ENVELOPE_VERSION_V1,
+        "legacy-unversioned-web-salt-0x02-valid-v2-prefix": ENVELOPE_VERSION_V2,
+      };
+      expect(parseEncryptedBlob(vec.blob).version).toBe(guesses[vec.name] ?? vec.version);
+    }
+  });
+
+  it("accepts one file line ending and authenticates legacy metadata", () => {
+    const { blob, password, plaintext } = SHARED_VECTORS.find(
+      (v) => v.name === "legacy-unversioned-web-salt-0x01",
+    )!;
+    for (const ending of ["\n", "\r\n"]) {
+      expect(decryptWithPassword(blob + ending, password).toString("utf8")).toBe(plaintext);
+      expect(parseEncryptedBlob(blob + ending, password).version).toBe(ENVELOPE_VERSION_LEGACY);
+    }
+    expect(() => parseEncryptedBlob(blob, password + "-wrong")).toThrow(BackupCryptoError);
+    for (const invalid of [blob + "\n\n", blob.slice(0, 10) + "\n" + blob.slice(10), blob + " "]) {
+      expect(() => parseEncryptedBlob(invalid)).toThrow(BackupCryptoError);
     }
   });
 
