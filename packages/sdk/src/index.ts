@@ -1,9 +1,14 @@
+
 // ── Client ────────────────────────────────────────────────────────
 
 export {
   TalosClient,
+  DEFAULT_BASE_URL,
+  resolveBaseUrl,
   resolveRetryPolicy,
   resolveRetryOptions,
+  ETAG_CACHE_VERSION,
+  BoundedETagStore,
 } from "./client.js";
 export type {
   TalosClientOptions,
@@ -11,11 +16,40 @@ export type {
   RetryOptions,
   ResolvedRetryPolicy,
   ResolvedRetryOptions,
+  RetryDecisionReason,
+  RetryDecisionEvent,
+  RedactedRetryMetadata,
   TalosErrorEvent,
   TalosResponseEvent,
   ReadOptions,
   WriteOptions,
+  ETagCacheEntry,
+  ETagStore,
+  ETagCacheOptions,
+  DedupeInFlightGetsOptions,
 } from "./client.js";
+
+// ── HTTP Transcript (support cases & deterministic replay) ─────────
+
+export {
+  TranscriptRecorder,
+  TranscriptReplayer,
+  createTranscriptRecorder,
+  createTranscriptReplayer,
+  sanitizeTranscriptPath,
+  sanitizeTranscriptHeaders,
+  sanitizeTranscriptResponseBody,
+  parseTranscript,
+} from "./transcript.js";
+export type {
+  HttpTranscript,
+  TranscriptEntry,
+  TranscriptRequest,
+  TranscriptResponse,
+  TranscriptTiming,
+  TranscriptRecorderOptions,
+  TranscriptReplayOptions,
+} from "./transcript.js";
 
 // ── Pagination ─────────────────────────────────────────────────────
 
@@ -31,11 +65,12 @@ export type { AsyncPaginationIteratorOptions } from "./pagination.js";
 export {
   generateIdempotencyKey,
   validateIdempotencyKey,
+  validateIdempotencyKeyConflict,
+  readIdempotencyKeyHeader,
   IdempotencyConflictError,
   isUuidV4,
   isPayloadConflict,
   IDEMPOTENCY_KEY_MAX_BYTES,
-  // Client-side idempotency helpers
   InMemoryIdempotencyStore,
   createIdempotencyStore,
   withIdempotency,
@@ -49,10 +84,7 @@ export type {
 } from "./idempotency.js";
 
 // ── Errors (typed hierarchy) ──────────────────────────────────────
-//
-// Re-export the existing `TalosAPIError` alias so legacy imports keep
-// working, then publish the full hierarchy for callers that want to catch
-// specific failure modes.
+
 export { TalosAPIError } from "./errors.js";
 export type { TalosAPIErrorOptions, TalosErrorCode } from "./errors.js";
 export {
@@ -67,6 +99,8 @@ export {
   TalosServerRetryableError,
   TalosTransportError,
   TalosTimeoutError,
+  TalosDeadlineExceededError,
+  TalosCapabilityError,
   errorFromResponse,
   classifyTransportError,
   sanitizeBody,
@@ -75,11 +109,29 @@ export {
   parseRateLimit,
   parseRetryAfter,
   parseX402Challenge,
+  parseEndpointCapabilities,
+  describeCapabilityMismatch,
+  satisfiesCapabilities,
   redactEventPath,
   diagnoseBuyerProof,
   MAX_BODY_BYTES,
 } from "./errors.js";
 export type { RateLimitInfo, HeaderSource } from "./errors.js";
+
+// ── Stable error-code taxonomy (versioned) ────────────────────────────────────
+export {
+  ERROR_TAXONOMY_VERSION,
+  classifyError,
+  codeToCategory,
+  toErrorContract,
+  buildCauseChain,
+} from "./error-taxonomy.js";
+export type {
+  TalosErrorCategory,
+  ErrorClassification,
+  ErrorContract,
+  RedactedCauseFrame,
+} from "./error-taxonomy.js";
 
 // ── Domain types ──────────────────────────────────────────────────
 
@@ -117,11 +169,17 @@ export {
   TalosEventStream,
   TalosStreamError,
   InMemorySeenStore,
+  InMemoryCheckpointStore,
   TALOS_EVENT_SCHEMA_VERSION,
   SCHEMA_VERSION_REQUEST_HEADER,
   SCHEMA_VERSION_RESPONSE_HEADER,
   SchemaVersionMismatchError,
+  TalosCursorValidationError,
+  validateTalosEventCursor,
   negotiateSchemaVersion,
+  validateEventPayloadVersion,
+  UnsupportedEventPayloadVersionError,
+  MAX_SUPPORTED_EVENT_PAYLOAD_VERSION,
   SSE_MAX_FIELD_BYTES,
   SSE_MAX_DATA_LINES,
 } from "./events.js";
@@ -131,9 +189,15 @@ export type {
   TalosEventHandler,
   TalosStreamErrorHandler,
   TalosStreamCloseHandler,
+  TalosStreamState,
+  TalosStreamStateHandler,
   TalosEventStreamOptions,
+  TalosCursorValidationReason,
   SeenStore,
   SchemaVersionNegotiationResult,
+  CheckpointStore,
+  EventStreamCheckpoint,
+  HistoryGapInfo,
 } from "./events.js";
 
 // ── Job Tracker ───────────────────────────────────────────────────
@@ -153,6 +217,8 @@ export type {
   TrackJobEvent,
   JobTerminalStatus,
   JobTerminalOutcome,
+  JobTrackerState,
+  JobTrackerStateChange,
   TrackJobOptions,
 } from "./job-tracker.js";
 
@@ -227,6 +293,21 @@ export type {
   ChaosFixtureBundle,
 } from "./chaos-fixtures.js";
 
+// ── Synthetic event-stream fault fixtures ─────────────────────────────────────
+
+export {
+  EVENT_STREAM_FAULT_FIXTURES,
+  getEventStreamFaultFixture,
+  encodeSyntheticSSEFrame,
+  createSyntheticEventStreamTransport,
+} from "./event-stream-fixtures.js";
+export type {
+  EventStreamFaultKind,
+  SyntheticSSEFrame,
+  EventStreamFaultFixture,
+  SyntheticEventStreamTransport,
+} from "./event-stream-fixtures.js";
+
 // ── Contract readers ──────────────────────────────────────────────────────
 
 export {
@@ -274,9 +355,7 @@ export type {
 } from "./compat.js";
 
 // ── Persistent SeenStore (SQLite-backed) ────────────────────────────────────
-//
-// Node-only (requires node:sqlite ≥22 or better-sqlite3).  Browser consumers
-// should continue using InMemorySeenStore.
+
 export {
   SqliteSeenStore,
   SqliteSeenStoreError,
@@ -289,7 +368,8 @@ export type {
   SqliteSeenStoreErrorCode,
 } from "./seen-store-sqlite.js";
 
-// Request signing
+// ── Request signing ──────────────────────────────────────────────────────────
+
 export {
   REQUEST_SIGNATURE_VERSION,
   SigningController,
@@ -298,9 +378,16 @@ export {
   canonicalizeRequest,
   detectSignerCapability,
   encodeSignature,
+  verifyRequestSignature,
+  WalletMessageSigner,
+  signRequestWithWallet,
 } from "./signing.js";
 export type {
   CanonicalRequest,
+  RequestNonceStore,
+  RequestVerificationFailure,
+  RequestVerificationResult,
+  VerifyRequestSignatureOptions,
   RequestSigner,
   SignatureResult,
   SignOptions,
@@ -311,9 +398,13 @@ export type {
   SigningPayload,
   SignerCapabilities,
   StellarKeypairSignerOptions,
+  WalletMessageSignerOptions,
+  WalletSignMessageFn,
+  WalletSignMessageResult,
 } from "./signing.js";
 
 // ── Generated types provenance ────────────────────────────────────────────────
+
 export {
   GENERATED_TYPES_PROVENANCE,
   GENERATED_TYPES_TOOL,
@@ -324,6 +415,7 @@ export {
 export type { GeneratedTypesProvenance } from "./provenance.js";
 
 // ── Drift detection ──────────────────────────────────────────────────────────
+
 export { DriftDetector, DriftError } from "./drift.js";
 export type {
   DriftMode,
