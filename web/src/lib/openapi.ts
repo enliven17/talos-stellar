@@ -539,6 +539,20 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
           message: { type: "string", description: "Must include the TALOS ID to prevent replay attacks" },
         },
       },
+      DeleteAgentRequest: {
+        type: "object",
+        required: ["reason", "stellarPublicKey", "signature", "message"],
+        properties: {
+          reason: { type: "string", minLength: 1, maxLength: 1000, description: "Human-readable reason for the privacy deletion" },
+          stellarPublicKey: { type: "string", description: "Creator or wallet public key" },
+          signature: { type: "string", description: "Base64-encoded ED25519 signature of `message`" },
+          message: {
+            type: "string",
+            description: "Action-specific owner-proof message in the form `talos:delete-agent:<id>:<isoTimestamp>`. The message binds the signature to the delete-agent action, the specific TALOS, and a freshness timestamp. Proofs older than 5 minutes or signed for a different action (e.g. retire-agent, regenerate-key) are rejected.",
+            example: "talos:delete-agent:talos_abc123:2024-01-15T10:30:00.000Z",
+          },
+        },
+      },
       SignPaymentRequest: {
         type: "object",
         required: ["payee", "amount"],
@@ -1502,6 +1516,48 @@ A Stellar keypair for the agent wallet is provisioned and funded on testnet via 
           },
           "400": { $ref: "#/components/responses/ValidationError" },
           "403": { $ref: "#/components/responses/ForbiddenError" },
+          "404": { $ref: "#/components/responses/NotFoundError" },
+          "500": { $ref: "#/components/responses/InternalError" },
+        },
+      },
+    },
+
+    // ─── DELETE (PRIVACY DELETION) ────────────────────────────────────
+    "/api/talos/{id}/delete": {
+      post: {
+        tags: ["TALOS"],
+        summary: "Privacy-delete an agent",
+        description: "Soft-deletes the TALOS and cascades to related records while preserving historical links. Requires an ED25519 signature over an action-specific, timestamped owner-proof message: `talos:delete-agent:<id>:<isoTimestamp>`. Proofs older than 5 minutes or signed for a different action are rejected, preventing cross-action signature replay.",
+        operationId: "deleteAgent",
+        parameters: [{ $ref: "#/components/parameters/talosId" }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: { $ref: "#/components/schemas/DeleteAgentRequest" },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "Agent soft-deleted",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    agentName: { type: "string", nullable: true },
+                    deletedAt: { type: "string", format: "date-time" },
+                    deletedReason: { type: "string", nullable: true },
+                    message: { type: "string", example: "Agent soft-deleted. Historical records preserved." },
+                  },
+                },
+              },
+            },
+          },
+          "400": { description: "Invalid owner-proof message, wrong action, expired proof, or agent already deleted" },
+          "403": { description: "Invalid signature or unauthorized wallet" },
           "404": { $ref: "#/components/responses/NotFoundError" },
           "500": { $ref: "#/components/responses/InternalError" },
         },
