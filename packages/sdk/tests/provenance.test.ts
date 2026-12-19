@@ -7,11 +7,16 @@ import {
   GENERATED_TYPES_PACKAGE,
 } from "../src/provenance.js";
 import { GENERATED_TYPES_PROVENANCE as indexProvenance } from "../src/index.js";
-import { readFileSync } from "node:fs";
-import { resolve, dirname } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { relative, resolve, dirname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const packageRoot = resolve(__dirname, "..");
+const repoRoot = resolve(packageRoot, "../..");
+const packageJson = JSON.parse(
+  readFileSync(resolve(packageRoot, "package.json"), "utf-8"),
+);
 
 describe("Generated types provenance", () => {
   it("GENERATED_TYPES_PROVENANCE has correct shape (all fields non-empty strings)", () => {
@@ -53,15 +58,52 @@ describe("Generated types provenance", () => {
     expect(GENERATED_TYPES_TOOL).toBe("openapi-typescript");
     expect(GENERATED_TYPES_TOOL_VERSION).toBe("^7.4.3");
     expect(GENERATED_TYPES_SOURCE).toBe(
-      "web/tests/fixtures/openapi.snapshot.json"
+      "web/tests/fixtures/openapi.snapshot.json",
     );
     expect(GENERATED_TYPES_PACKAGE).toBe("@talos-protocol/sdk");
   });
 
-  it("generated-types.ts file header contains @provenance", () => {
+  it("generated-types.ts provenance header matches the runtime metadata", () => {
     const filePath = resolve(__dirname, "../src/generated-types.ts");
     const content = readFileSync(filePath, "utf-8");
-    expect(content).toContain("@provenance");
+    expect(content).toContain(`@provenance tool=${GENERATED_TYPES_TOOL}`);
+    expect(content).toContain(`toolVersion=${GENERATED_TYPES_TOOL_VERSION}`);
+    expect(content).toContain(`source=${GENERATED_TYPES_SOURCE}`);
+    expect(content).toContain(`package=${GENERATED_TYPES_PACKAGE}`);
+  });
+
+  it("provenance agrees with package metadata and the generation command", () => {
+    expect(GENERATED_TYPES_PACKAGE).toBe(packageJson.name);
+    expect(GENERATED_TYPES_TOOL_VERSION).toBe(
+      packageJson.devDependencies?.[GENERATED_TYPES_TOOL],
+    );
+
+    const generationCommand = packageJson.scripts?.["generate:types"] as
+      | string
+      | undefined;
+    expect(generationCommand).toBeDefined();
+
+    const sourceArgument = generationCommand?.match(
+      /openapi-typescript\s+["']([^"']+)["']/,
+    )?.[1];
+    expect(sourceArgument).toBeDefined();
+    expect(resolve(packageRoot, sourceArgument!)).toBe(
+      resolve(repoRoot, GENERATED_TYPES_SOURCE),
+    );
+  });
+
+  it("recorded source stays within the repo and exists as a tracked snapshot", () => {
+    const sourcePath = resolve(repoRoot, GENERATED_TYPES_SOURCE);
+    const pathFromRepo = relative(repoRoot, sourcePath);
+
+    expect(pathFromRepo).not.toBe("");
+    expect(pathFromRepo.startsWith(`..${sep}`)).toBe(false);
+    expect(pathFromRepo).not.toBe("..");
+    expect(GENERATED_TYPES_SOURCE).not.toMatch(/^([A-Za-z]:)?[\\/]/);
+    expect(existsSync(sourcePath)).toBe(true);
+
+    const snapshot = JSON.parse(readFileSync(sourcePath, "utf-8"));
+    expect(snapshot.openapi).toMatch(/^3\.\d+\.\d+$/);
   });
 
   it("GENERATED_TYPES_PROVENANCE object matches the individual constants", () => {
