@@ -456,7 +456,8 @@ export interface paths {
          *     **Validation:**
          *     - Transaction must exist on Stellar Horizon
          *     - Transaction must be successful on-chain
-         *     - txHash must not have been used before (409 Conflict if duplicate)
+         *     - Payment operation must match the exact expected integer USDC stroop amount (`pulsePrice × amount`, 7 decimal places, zero float tolerance), `USDC` asset code, configured network `USDC` issuer, and authorized destination
+         *     - txHash must not have been used before (idempotent replay returns cached 200; concurrent in-flight returns 409 Conflict)
          */
         post: operations["buyToken"];
         delete?: never;

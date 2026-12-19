@@ -401,4 +401,326 @@ describe("POST /api/talos/[id]/buy-token — Verification Tests", () => {
     expect(body.totalCost).toBe(totalCost);
     expect(mockInsert).toHaveBeenCalled();
   });
+
+  describe("exact USDC stroop & asset-identity verification (#1706)", () => {
+    const TESTNET_USDC_ISSUER = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+    const MAINNET_USDC_ISSUER = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+
+    function buildPaymentEnvelope(opts: {
+      buyerKeypair: ReturnType<typeof Keypair.random>;
+      asset: Asset;
+      amount: string;
+      destination?: string;
+      opSource?: string;
+    }) {
+      const sourceAccount = new Account(opts.buyerKeypair.publicKey(), "123456789012345");
+      const tx = new TransactionBuilder(sourceAccount, {
+        fee: "100",
+        networkPassphrase: Networks.TESTNET,
+      })
+        .addOperation(
+          Operation.payment({
+            destination: opts.destination ?? operatorTreasury,
+            asset: opts.asset,
+            amount: opts.amount,
+            ...(opts.opSource ? { source: opts.opSource } : {}),
+          }),
+        )
+        .setTimeout(60)
+        .build();
+      tx.sign(opts.buyerKeypair);
+      return tx.toXDR();
+    }
+
+    it("verifies exact 7-decimal stroops without 6-decimal rounding (accepts 0.9999999, rejects rounded 1.0000000)", async () => {
+      // 3 tokens × 0.3333333 USDC = 9_999_999 stroops (0.9999999 USDC).
+      // Prior code rounded totalCost to 6 decimals (1.0 USDC = 10_000_000 stroops).
+      mockFindFirstTalos.mockResolvedValue({
+        id: "agent-id",
+        pulsePrice: "0.3333333",
+        stellarAssetCode: null,
+        minPatronPulse: 100,
+        agentWalletAddress: null,
+        tokenSymbol: "MITOS",
+      });
+      mockFindFirstTokenPurchase.mockResolvedValue(null);
+      mockFindFirstPatrons.mockResolvedValue(null);
+      mockGetAccountInfo.mockResolvedValue({ exists: true, xlmBalance: "100", usdcBalance: "100" });
+
+      const buyerKeypair = Keypair.random();
+      const usdcAsset = new Asset("USDC", TESTNET_USDC_ISSUER);
+
+      // 1. Old 6-decimal rounded payment (1.0000000 USDC) must now be rejected
+      mockTransactionCall.mockResolvedValueOnce({
+        successful: true,
+        source_account: buyerKeypair.publicKey(),
+        envelope_xdr: buildPaymentEnvelope({
+          buyerKeypair,
+          asset: usdcAsset,
+          amount: "1.0000000",
+        }),
+      });
+
+      const roundedRes = await POST(
+        new Request("http://localhost/api/talos/agent-id/buy-token", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            buyerPublicKey: buyerKeypair.publicKey(),
+            amount: 3,
+            txHash: "rounded-6dec-tx",
+          }),
+        }),
+        { params: Promise.resolve({ id: "agent-id" }) },
+      );
+      expect(roundedRes.status).toBe(400);
+
+      // 2. Exact stroop payment (0.9999999 USDC = 9_999_999 stroops) succeeds
+      mockTransactionCall.mockResolvedValueOnce({
+        successful: true,
+        source_account: buyerKeypair.publicKey(),
+        envelope_xdr: buildPaymentEnvelope({
+          buyerKeypair,
+          asset: usdcAsset,
+          amount: "0.9999999",
+        }),
+      });
+
+      const exactRes = await POST(
+        new Request("http://localhost/api/talos/agent-id/buy-token", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            buyerPublicKey: buyerKeypair.publicKey(),
+            amount: 3,
+            txHash: "exact-7dec-tx",
+          }),
+        }),
+        { params: Promise.resolve({ id: "agent-id" }) },
+      );
+      const exactBody = await exactRes.json();
+      expect(exactRes.status).toBe(200);
+      expect(exactBody.success).toBe(true);
+      expect(exactBody.totalCost).toBe(0.9999999);
+    });
+
+    it.each([
+      ["1-stroop underpayment", "4.9999999"],
+      ["9-stroop underpayment (within old 1e-6 float tolerance)", "4.9999991"],
+      ["1-stroop overpayment", "5.0000001"],
+    ])("rejects %s (%s USDC when 5.0000000 USDC expected)", async (_label, observedAmount) => {
+      mockFindFirstTalos.mockResolvedValue({
+        id: "agent-id",
+        pulsePrice: "0.5",
+        stellarAssetCode: null,
+      });
+      mockFindFirstTokenPurchase.mockResolvedValue(null);
+
+      const buyerKeypair = Keypair.random();
+      mockTransactionCall.mockResolvedValue({
+        successful: true,
+        source_account: buyerKeypair.publicKey(),
+        envelope_xdr: buildPaymentEnvelope({
+          buyerKeypair,
+          asset: new Asset("USDC", TESTNET_USDC_ISSUER),
+          amount: observedAmount,
+        }),
+      });
+
+      const res = await POST(
+        new Request("http://localhost/api/talos/agent-id/buy-token", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            buyerPublicKey: buyerKeypair.publicKey(),
+            amount: 10,
+            txHash: `mismatch-${observedAmount}`,
+          }),
+        }),
+        { params: Promise.resolve({ id: "agent-id" }) },
+      );
+      const body = await res.json();
+
+      expect(res.status).toBe(400);
+      expect(body.error).toContain("No matching USDC payment");
+      expect(mockTransaction).not.toHaveBeenCalled();
+    });
+
+    it("closes micro-price underpayment exploit (1 stroop paid when 10 stroops expected)", async () => {
+      // With pulsePrice = 0.0000010 (10 stroops) and amount = 1, paying 0.0000001 (1 stroop)
+      // previously passed Math.abs(1e-7 - 1e-6) <= 1e-6 (90% discount).
+      mockFindFirstTalos.mockResolvedValue({
+        id: "agent-id",
+        pulsePrice: "0.0000010",
+        stellarAssetCode: null,
+      });
+      mockFindFirstTokenPurchase.mockResolvedValue(null);
+
+      const buyerKeypair = Keypair.random();
+      mockTransactionCall.mockResolvedValue({
+        successful: true,
+        source_account: buyerKeypair.publicKey(),
+        envelope_xdr: buildPaymentEnvelope({
+          buyerKeypair,
+          asset: new Asset("USDC", TESTNET_USDC_ISSUER),
+          amount: "0.0000001",
+        }),
+      });
+
+      const res = await POST(
+        new Request("http://localhost/api/talos/agent-id/buy-token", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            buyerPublicKey: buyerKeypair.publicKey(),
+            amount: 1,
+            txHash: "dust-exploit-tx",
+          }),
+        }),
+        { params: Promise.resolve({ id: "agent-id" }) },
+      );
+      expect(res.status).toBe(400);
+    });
+
+    it("rejects native XLM, wrong asset code, and spoofed/cross-network USDC issuer even with exact amount", async () => {
+      mockFindFirstTalos.mockResolvedValue({
+        id: "agent-id",
+        pulsePrice: "1.0",
+        stellarAssetCode: null,
+      });
+      mockFindFirstTokenPurchase.mockResolvedValue(null);
+
+      const buyerKeypair = Keypair.random();
+      const spoofedIssuer = Keypair.random().publicKey();
+      const badAssets: Array<[string, Asset]> = [
+        ["native XLM", Asset.native()],
+        ["wrong asset code from configured issuer", new Asset("EURC", TESTNET_USDC_ISSUER)],
+        ["spoofed USDC issuer", new Asset("USDC", spoofedIssuer)],
+        ["cross-network mainnet USDC issuer on testnet", new Asset("USDC", MAINNET_USDC_ISSUER)],
+      ];
+
+      for (const [label, badAsset] of badAssets) {
+        mockTransactionCall.mockResolvedValueOnce({
+          successful: true,
+          source_account: buyerKeypair.publicKey(),
+          envelope_xdr: buildPaymentEnvelope({
+            buyerKeypair,
+            asset: badAsset,
+            amount: "5.0000000",
+          }),
+        });
+
+        const res = await POST(
+          new Request("http://localhost/api/talos/agent-id/buy-token", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              buyerPublicKey: buyerKeypair.publicKey(),
+              amount: 5,
+              txHash: `bad-asset-${label}`,
+            }),
+          }),
+          { params: Promise.resolve({ id: "agent-id" }) },
+        );
+        expect(res.status, label).toBe(400);
+      }
+    });
+
+    it("accepts payment to talos.agentWalletAddress and rejects payment operation sourced from a third party", async () => {
+      const dedicatedAgentWallet = Keypair.random().publicKey();
+      mockFindFirstTalos.mockResolvedValue({
+        id: "agent-id",
+        pulsePrice: "0.25",
+        stellarAssetCode: null,
+        minPatronPulse: 100,
+        agentWalletAddress: dedicatedAgentWallet,
+        tokenSymbol: "MITOS",
+      });
+      mockFindFirstTokenPurchase.mockResolvedValue(null);
+      mockFindFirstPatrons.mockResolvedValue(null);
+      mockGetAccountInfo.mockResolvedValue({ exists: true, xlmBalance: "100", usdcBalance: "100" });
+
+      const buyerKeypair = Keypair.random();
+      const thirdPartyKeypair = Keypair.random();
+      const usdcAsset = new Asset("USDC", TESTNET_USDC_ISSUER);
+
+      // Operation-level source mismatch must be rejected
+      mockTransactionCall.mockResolvedValueOnce({
+        successful: true,
+        source_account: buyerKeypair.publicKey(),
+        envelope_xdr: buildPaymentEnvelope({
+          buyerKeypair,
+          asset: usdcAsset,
+          amount: "1.0000000",
+          destination: dedicatedAgentWallet,
+          opSource: thirdPartyKeypair.publicKey(),
+        }),
+      });
+
+      const badOpSourceRes = await POST(
+        new Request("http://localhost/api/talos/agent-id/buy-token", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            buyerPublicKey: buyerKeypair.publicKey(),
+            amount: 4,
+            txHash: "third-party-op-source-tx",
+          }),
+        }),
+        { params: Promise.resolve({ id: "agent-id" }) },
+      );
+      expect(badOpSourceRes.status).toBe(400);
+
+      // Valid payment to dedicated agentWalletAddress succeeds
+      mockTransactionCall.mockResolvedValueOnce({
+        successful: true,
+        source_account: buyerKeypair.publicKey(),
+        envelope_xdr: buildPaymentEnvelope({
+          buyerKeypair,
+          asset: usdcAsset,
+          amount: "1.0000000",
+          destination: dedicatedAgentWallet,
+        }),
+      });
+
+      const okRes = await POST(
+        new Request("http://localhost/api/talos/agent-id/buy-token", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            buyerPublicKey: buyerKeypair.publicKey(),
+            amount: 4,
+            txHash: "agent-wallet-dest-tx",
+          }),
+        }),
+        { params: Promise.resolve({ id: "agent-id" }) },
+      );
+      expect(okRes.status).toBe(200);
+    });
+
+    it("rejects non-finite amounts and sub-stroop fractional costs before calling Horizon", async () => {
+      mockFindFirstTalos.mockResolvedValue({
+        id: "agent-id",
+        pulsePrice: "0.0000001", // 1 stroop per token
+        stellarAssetCode: null,
+      });
+      mockFindFirstTokenPurchase.mockResolvedValue(null);
+
+      // 0.5 tokens × 1 stroop = 0.5 stroops (unrepresentable without rounding)
+      const subStroopRes = await POST(
+        new Request("http://localhost/api/talos/agent-id/buy-token", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            buyerPublicKey: Keypair.random().publicKey(),
+            amount: 0.5,
+            txHash: "sub-stroop-tx",
+          }),
+        }),
+        { params: Promise.resolve({ id: "agent-id" }) },
+      );
+      expect(subStroopRes.status).toBe(400);
+      expect(mockTransactionCall).not.toHaveBeenCalled();
+    });
+  });
 });
