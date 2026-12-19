@@ -2366,6 +2366,22 @@
           "distributableAmount": {
             "type": "number"
           },
+          "distributableUsdc": {
+            "type": "string",
+            "description": "Exact distributable amount in USDC (7 decimal places / stroops)"
+          },
+          "distributableStroops": {
+            "type": "string",
+            "description": "Distributable amount in integer stroops (1 USDC = 10,000,000 stroops)"
+          },
+          "remainderUsdc": {
+            "type": "string",
+            "description": "Distributable stroops not allocated to any patron (always \"0.0000000\" in preview)"
+          },
+          "remainderStroops": {
+            "type": "string",
+            "description": "Distributable stroops not allocated to any patron"
+          },
           "investorSharePercent": {
             "type": "number"
           },
@@ -2387,7 +2403,12 @@
                   "type": "string"
                 },
                 "estimatedUsdc": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "Exact patron share in USDC (7 decimal places / stroops); matches the executed distribution"
+                },
+                "estimatedStroops": {
+                  "type": "string",
+                  "description": "Exact patron share in integer stroops"
                 }
               }
             }
@@ -4061,7 +4082,7 @@
           "Revenue"
         ],
         "summary": "Distribute revenue to Patrons",
-        "description": "Distributes `investorShare`% of accumulated treasury USDC proportionally to all active Patrons by their Pulse holdings. Only creator or operator can trigger.",
+        "description": "Distributes `investorShare`% of accumulated treasury USDC proportionally to all active Patrons by their Pulse holdings. Shares are computed in exact stroops; the sub-stroop rounding remainder is assigned deterministically (largest fractional remainder first, ties by patron key). Only creator or operator can trigger.",
         "operationId": "distributeRevenue",
         "parameters": [
           {
@@ -4103,6 +4124,19 @@
                     "distributableAmount": {
                       "type": "number"
                     },
+                    "distributableUsdc": {
+                      "type": "string"
+                    },
+                    "distributableStroops": {
+                      "type": "string"
+                    },
+                    "remainderUsdc": {
+                      "type": "string",
+                      "description": "Distributable stroops not covered by successful transfers; transferred + remainder === distributable"
+                    },
+                    "remainderStroops": {
+                      "type": "string"
+                    },
                     "investorSharePercent": {
                       "type": "number"
                     },
@@ -4116,6 +4150,12 @@
                           },
                           "amount": {
                             "type": "number"
+                          },
+                          "amountUsdc": {
+                            "type": "string"
+                          },
+                          "amountStroops": {
+                            "type": "string"
                           },
                           "txHash": {
                             "type": "string"
