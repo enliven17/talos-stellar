@@ -703,3 +703,71 @@ class TestPlanPurchaseTool:
         assert any("DRY-RUN" in a for a in plan["assumptions"])
         assert any("sign_payment" in a or "wallet" in a.lower() or "DRY-RUN" in a
                    for a in plan["assumptions"])
+
+
+# ---------------------------------------------------------------------------
+# Exact USDC unit normalization, filtering, and boundary cases
+# ---------------------------------------------------------------------------
+
+
+class TestExactUsdcUnits:
+    def test_normalizer_sets_exact_usdc_units(self):
+        from talos_agent.tools.commerce import price_to_usdc_units
+
+        p = ProviderNormalizer().normalize(_make_raw_service(price="1.05"))
+        assert p.price_usdc_units == price_to_usdc_units("1.05")
+        assert p.price_usdc == 1.05
+        assert p.price_valid is True
+
+    def test_normalizer_rejects_over_precise_price_matching_commerce(self):
+        from talos_agent.payments import USDC_DECIMALS
+
+        over_precise = "1." + ("0" * USDC_DECIMALS) + "1"
+        p = ProviderNormalizer().normalize(_make_raw_service(price=over_precise))
+        assert p.price_usdc_units == 0
+        assert p.price_usdc == 0.0
+        assert p.price_valid is False
+        CandidateMarker().mark_stale(p)
+        assert p.is_stale is True
+
+    def test_budget_remaining_avoids_float_subtraction_drift(self):
+        # In IEEE 754 float: 10.0 - 9.9 == 0.09999999999999964 < 0.1
+        p = _make_provider(price="0.1")
+        marker = CandidateMarker(gtm_budget=10.0, spent_this_period=9.9, approval_threshold=10.0)
+        marker.mark_policy_ineligible(p)
+        assert p.is_policy_ineligible is False
+
+        emitter = PlanEmitter(gtm_budget=10.0, spent_this_period=9.9, approval_threshold=10.0)
+        plan = emitter.build([p])
+        assert plan.budget_headroom_usdc == 0.1
+        assert plan.confidence == 1.0
+
+    @pytest.mark.asyncio
+    async def test_plan_purchase_max_price_usdc_exact_unit_boundary(self):
+        services = [
+            _make_raw_service(talosId="t-exact", talosName="ExactBot", price="1.05"),
+            _make_raw_service(talosId="t-over", talosName="OverBot", price="1.050001"),
+        ]
+        api = _mock_api_with_services(services)
+        db = _mock_db()
+        settings = _mock_settings()
+        with patch("talos_agent.tools.planning._api", api), \
+             patch("talos_agent.tools.planning._db", db), \
+             patch("talos_agent.tools.planning._settings", settings):
+            plan = await plan_purchase(max_price_usdc=1.05)
+
+        eligible_ids = [p["talos_id"] for p in plan["eligible_providers"]]
+        assert eligible_ids == ["t-exact"]
+        assert plan["eligible_providers"][0]["price_usdc"] == 1.05
+        assert plan["estimated_cost_usdc"] == 1.05
+
+    @pytest.mark.asyncio
+    async def test_plan_purchase_invalid_max_price_usdc_raises(self):
+        api = _mock_api_with_services(SAMPLE_SERVICES)
+        db = _mock_db()
+        settings = _mock_settings()
+        with patch("talos_agent.tools.planning._api", api), \
+             patch("talos_agent.tools.planning._db", db), \
+             patch("talos_agent.tools.planning._settings", settings):
+            with pytest.raises(ValueError, match="Invalid max_price_usdc"):
+                await plan_purchase(max_price_usdc=float("inf"))
