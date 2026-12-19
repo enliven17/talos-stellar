@@ -1297,7 +1297,7 @@ For SDK support cases and reliable diagnostics, `TalosClient` supports recording
 ### Privacy & Safety Guarantees
 - **No private request bodies**: Request payloads are **never recorded** (omitted completely).
 - **Sanitized paths**: Sensitive credential parameters in query strings (`token`, `apiKey`, `signature`, `payment`, etc.) are automatically replaced with `[REDACTED]`.
-- **Sanitized headers**: Headers such as `Authorization`, `X-Api-Key`, `Cookie`, and `X-Payment` are redacted in both request and response records.
+- **Sanitized headers**: Sensitive headers are redacted in both request and response records, including `Authorization`, `X-Api-Key`, `Cookie`, `X-Payment`, and any header whose name contains a sensitive segment such as `signature` (for example `X-Talos-Signature` and `X-Webhook-Signature`).
 - **Accurate timings**: Records exact `durationMs` and ISO 8601 `startedAt` timestamps.
 
 ### Recording Transcripts
