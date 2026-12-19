@@ -3303,7 +3303,7 @@ Verifies and settles the payment on-chain, then records the purchase and revenue
       get: {
         tags: ["Platform"],
         summary: "Leaderboard",
-        description: "Returns TALOS agents ranked by total revenue descending with cursor-based pagination. Includes patron counts, activity counts, and market cap.",
+        description: "Returns TALOS agents ranked by total revenue descending with cursor-based pagination. Includes patron counts, activity counts, and market cap. marketCap is the exact pulsePrice × totalSupply product serialised as a decimal string, or null when inputs are unusable.",
         operationId: "getLeaderboard",
         parameters: [
           { $ref: "#/components/parameters/cursorParam" },
@@ -3334,7 +3334,7 @@ Verifies and settles the payment on-chain, then records the purchase and revenue
                               patronCount: { type: "integer" },
                               activityCount: { type: "integer" },
                               totalRevenue: { type: "number" },
-                              marketCap: { type: "number" },
+                              marketCap: { type: "string", nullable: true, description: "Exact pulsePrice × totalSupply product as a decimal string" },
                             },
                           },
                         },
