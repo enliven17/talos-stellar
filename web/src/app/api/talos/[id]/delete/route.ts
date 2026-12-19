@@ -4,6 +4,7 @@ import { db } from "@/db";
 import { tlsTalos, tlsPatrons, tlsActivities, tlsApprovals, tlsCommerceJobs, tlsCommerceServices, tlsPlaybooks } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { deleteAgentSchema, parseBody } from "@/lib/schemas";
+import { validateOwnerProof } from "@/lib/owner-proof";
 import { revalidateTag } from "next/cache";
 import { agentMutationTags } from "@/lib/cache-tags";
 
