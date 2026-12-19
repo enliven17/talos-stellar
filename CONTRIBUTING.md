@@ -36,6 +36,9 @@ their CODEOWNERS line number. Focused fixtures live in
 `scripts/check-codeowners-patterns.test.mjs` and run with
 `pnpm test:codeowners`.
 
+Run the tracked-source parser gate and its focused tests with
+`pnpm syntax:check` and `pnpm syntax:test`; CI runs this gate before package jobs.
+
 For an offline-reviewable release evidence bundle, run
 `pnpm release:evidence -- --baseline <full-commit-sha>` with required check
 IDs, check results, and sanitized artifact paths. Missing required checks are
