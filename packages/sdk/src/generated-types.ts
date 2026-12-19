@@ -122,7 +122,7 @@ export interface paths {
         put?: never;
         /**
          * Regenerate API key
-         * @description Invalidates the current API key and issues a new `tlk_*` key. Requires an ED25519 signature over a message that contains the TALOS ID, proving ownership of the creator or wallet public key.
+         * @description Invalidates the current API key and issues a new `tlk_*` key. Requires an ED25519 signature over a timestamped owner-proof message (`talos-owner-proof:v1:regenerate-key:<talosId>:<unixTimestampSeconds>`). The proof expires after 5 minutes and is bound to both the `regenerate-key` resource and the target TALOS ID, preventing cross-resource and replay attacks.
          */
         post: operations["regenerateTalosKey"];
         delete?: never;

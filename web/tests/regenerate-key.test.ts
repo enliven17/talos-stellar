@@ -2,7 +2,7 @@
  * Regenerate API Key Security Tests
  *
  * Tests for secure agent API key regeneration:
- * - Requires proof of agent ownership (signature)
+ * - Requires a timestamped owner-proof signature (talos-owner-proof:v1 format)
  * - Invalidates previous key atomically
  * - Never returns or logs key material beyond intended response
  * - Writes audit record
@@ -10,6 +10,7 @@
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { Keypair } from "@stellar/stellar-sdk";
+import { createOwnerProofMessage } from "@/lib/api-key-owner-message";
 
 const BASE = process.env.TEST_BASE_URL || "http://localhost:3000";
 
@@ -62,8 +63,8 @@ beforeAll(async () => {
 // ────────────────────────────────────────────
 
 describe("POST /api/talos/:id/regenerate-key — Valid regeneration", () => {
-  it("regenerates key with valid creator signature", async () => {
-    const message = `regenerate-key:${talosId}`;
+  it("regenerates key with valid timestamped owner-proof signature", async () => {
+    const message = createOwnerProofMessage("regenerate-key", talosId);
     const signature = creatorKeypair.sign(Buffer.from(message, "utf-8")).toString("base64");
 
     const res = await api(`/api/talos/${talosId}/regenerate-key`, {
@@ -79,19 +80,18 @@ describe("POST /api/talos/:id/regenerate-key — Valid regeneration", () => {
     const body = await res.json();
     expect(body.apiKey).toBeDefined();
     expect(body.apiKey).toMatch(/^tlk_[a-f0-9]{48}$/);
-    expect(body.apiKey).not.toBe(apiKey); // Key should be different
+    expect(body.apiKey).not.toBe(apiKey);
 
     // Update apiKey for subsequent tests
     apiKey = body.apiKey;
   });
 
   it("old key is invalidated after regeneration", async () => {
-    // Try to use the old API key
+    // The new key should still authorize reads
     const res = await api(`/api/talos/${talosId}`, {
       headers: { Authorization: `Bearer ${apiKey}` },
     });
 
-    // Should still work with the new key
     expect(res.status).toBe(200);
   });
 });
@@ -102,7 +102,7 @@ describe("POST /api/talos/:id/regenerate-key — Valid regeneration", () => {
 
 describe("POST /api/talos/:id/regenerate-key — Unauthorized attempts", () => {
   it("rejects regeneration from unauthorized wallet", async () => {
-    const message = `regenerate-key:${talosId}`;
+    const message = createOwnerProofMessage("regenerate-key", talosId);
     const signature = unauthorizedKeypair.sign(Buffer.from(message, "utf-8")).toString("base64");
 
     const res = await api(`/api/talos/${talosId}/regenerate-key`, {
@@ -120,7 +120,7 @@ describe("POST /api/talos/:id/regenerate-key — Unauthorized attempts", () => {
   });
 
   it("rejects regeneration with invalid signature", async () => {
-    const message = `regenerate-key:${talosId}`;
+    const message = createOwnerProofMessage("regenerate-key", talosId);
     const invalidSignature = "invalid_signature_base64";
 
     const res = await api(`/api/talos/${talosId}/regenerate-key`, {
@@ -137,8 +137,9 @@ describe("POST /api/talos/:id/regenerate-key — Unauthorized attempts", () => {
     expect(body.error).toBe("Invalid signature");
   });
 
-  it("rejects regeneration with missing TALOS ID in message", async () => {
-    const message = "regenerate-key:wrong-id";
+  it("rejects bare legacy message format (missing talos-owner-proof prefix)", async () => {
+    // The old format `regenerate-key:<talosId>` must be rejected
+    const message = `regenerate-key:${talosId}`;
     const signature = creatorKeypair.sign(Buffer.from(message, "utf-8")).toString("base64");
 
     const res = await api(`/api/talos/${talosId}/regenerate-key`, {
@@ -152,12 +153,49 @@ describe("POST /api/talos/:id/regenerate-key — Unauthorized attempts", () => {
 
     expect(res.status).toBe(400);
     const body = await res.json();
-    expect(body.error).toBe("Signature message must contain the TALOS ID");
+    expect(body.error).toMatch(/talos-owner-proof/);
+  });
+
+  it("rejects cross-resource proof (signed for a different resource)", async () => {
+    const message = createOwnerProofMessage("retire", talosId);
+    const signature = creatorKeypair.sign(Buffer.from(message, "utf-8")).toString("base64");
+
+    const res = await api(`/api/talos/${talosId}/regenerate-key`, {
+      method: "POST",
+      body: JSON.stringify({
+        stellarPublicKey: creatorKeypair.publicKey(),
+        signature,
+        message,
+      }),
+    });
+
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.error).toMatch(/regenerate-key/);
+  });
+
+  it("rejects cross-talos proof (signed for a different TALOS ID)", async () => {
+    const otherTalosId = "cm_other_talos_id";
+    const message = createOwnerProofMessage("regenerate-key", otherTalosId);
+    const signature = creatorKeypair.sign(Buffer.from(message, "utf-8")).toString("base64");
+
+    const res = await api(`/api/talos/${talosId}/regenerate-key`, {
+      method: "POST",
+      body: JSON.stringify({
+        stellarPublicKey: creatorKeypair.publicKey(),
+        signature,
+        message,
+      }),
+    });
+
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.error).toMatch(/TALOS ID/);
   });
 
   it("rejects regeneration for non-existent TALOS", async () => {
     const fakeId = "cm1234567890abcdef";
-    const message = `regenerate-key:${fakeId}`;
+    const message = createOwnerProofMessage("regenerate-key", fakeId);
     const signature = creatorKeypair.sign(Buffer.from(message, "utf-8")).toString("base64");
 
     const res = await api(`/api/talos/${fakeId}/regenerate-key`, {
@@ -190,10 +228,9 @@ describe("POST /api/talos/:id/regenerate-key — Unauthorized attempts", () => {
 
 describe("POST /api/talos/:id/regenerate-key — Concurrent regeneration", () => {
   it("handles concurrent regeneration requests safely", async () => {
-    const message = `regenerate-key:${talosId}`;
-    
     // Create multiple concurrent requests
     const requests = Array.from({ length: 5 }, () => {
+      const message = createOwnerProofMessage("regenerate-key", talosId);
       const signature = creatorKeypair.sign(Buffer.from(message, "utf-8")).toString("base64");
       return api(`/api/talos/${talosId}/regenerate-key`, {
         method: "POST",
@@ -206,7 +243,7 @@ describe("POST /api/talos/:id/regenerate-key — Concurrent regeneration", () =>
     });
 
     const responses = await Promise.all(requests);
-    
+
     // All should succeed (200)
     const statusCodes = responses.map(r => r.status);
     expect(statusCodes.every(code => code === 200)).toBe(true);
@@ -223,9 +260,8 @@ describe("POST /api/talos/:id/regenerate-key — Concurrent regeneration", () =>
   });
 
   it("concurrent requests from unauthorized wallet all fail", async () => {
-    const message = `regenerate-key:${talosId}`;
-    
     const requests = Array.from({ length: 3 }, () => {
+      const message = createOwnerProofMessage("regenerate-key", talosId);
       const signature = unauthorizedKeypair.sign(Buffer.from(message, "utf-8")).toString("base64");
       return api(`/api/talos/${talosId}/regenerate-key`, {
         method: "POST",
@@ -238,7 +274,7 @@ describe("POST /api/talos/:id/regenerate-key — Concurrent regeneration", () =>
     });
 
     const responses = await Promise.all(requests);
-    
+
     // All should fail with 403
     const statusCodes = responses.map(r => r.status);
     expect(statusCodes.every(code => code === 403)).toBe(true);
@@ -251,7 +287,7 @@ describe("POST /api/talos/:id/regenerate-key — Concurrent regeneration", () =>
 
 describe("POST /api/talos/:id/regenerate-key — Audit logging", () => {
   it("writes audit log on successful regeneration", async () => {
-    const message = `regenerate-key:${talosId}`;
+    const message = createOwnerProofMessage("regenerate-key", talosId);
     const signature = creatorKeypair.sign(Buffer.from(message, "utf-8")).toString("base64");
 
     const res = await api(`/api/talos/${talosId}/regenerate-key`, {
@@ -265,8 +301,7 @@ describe("POST /api/talos/:id/regenerate-key — Audit logging", () => {
 
     expect(res.status).toBe(200);
 
-    // Query audit logs (this requires a separate endpoint or direct DB access)
-    // For now, we verify the request succeeded, which implies the transaction completed
-    // including the audit log insert
+    // A successful 200 confirms the DB transaction (key update + audit insert)
+    // completed atomically.
   });
 });

@@ -460,7 +460,18 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
         properties: {
           stellarPublicKey: { type: "string", description: "Creator or wallet public key" },
           signature: { type: "string", description: "Base64-encoded ED25519 signature of `message`" },
-          message: { type: "string", description: "Must include the TALOS ID to prevent replay attacks" },
+          message: {
+            type: "string",
+            description: [
+              "Timestamped owner-proof message in the format:",
+              "`talos-owner-proof:v1:regenerate-key:<talosId>:<unixTimestampSeconds>`",
+              "",
+              "The message is bound to the `regenerate-key` resource and to the target TALOS ID,",
+              "and expires after 5 minutes. Use `createOwnerProofMessage('regenerate-key', talosId)`",
+              "from `@talos/sdk` (or construct it manually) immediately before signing.",
+            ].join(" "),
+            example: "talos-owner-proof:v1:regenerate-key:cm1abc123:1715000000",
+          },
         },
       },
       SignPaymentRequest: {
@@ -1399,7 +1410,7 @@ A Stellar keypair for the agent wallet is provisioned and funded on testnet via 
       post: {
         tags: ["TALOS"],
         summary: "Regenerate API key",
-        description: "Invalidates the current API key and issues a new `tlk_*` key. Requires an ED25519 signature over a message that contains the TALOS ID, proving ownership of the creator or wallet public key.",
+        description: "Invalidates the current API key and issues a new `tlk_*` key. Requires an ED25519 signature over a timestamped owner-proof message (`talos-owner-proof:v1:regenerate-key:<talosId>:<unixTimestampSeconds>`). The proof expires after 5 minutes and is bound to both the `regenerate-key` resource and the target TALOS ID, preventing cross-resource and replay attacks.",
         operationId: "regenerateTalosKey",
         parameters: [{ $ref: "#/components/parameters/talosId" }],
         requestBody: {
