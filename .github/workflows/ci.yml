@@ -11,6 +11,23 @@ permissions:
   contents: read
 
 jobs:
+
+  compatibility-manifest:
+    name: "check · compatibility manifest"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - name: Verify compatibility manifest
+        run: node scripts/check-compatibility-manifest.mjs
+
+      - name: Test compatibility manifest checker
+        run: node --test scripts/check-compatibility-manifest.test.mjs
   # ─────────────────────────────────────────────────────────────────
   # Job 1: Detect which packages were affected by changed files.
   # Outputs a JSON matrix consumed by the downstream job.
@@ -25,10 +42,28 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Validate operational metrics definitions
+        run: node scripts/operational-metrics.test.mjs
+
+      - name: Test testnet bootstrap script
+        run: node --test scripts/testnet-bootstrap.test.mjs
+
+      # ── Guard: tracked paths must be checkable on case-insensitive
+      #    filesystems (Windows, default macOS) before a checkout is used.
+      - name: Test tracked-path collision check
+        run: node --test scripts/check-tracked-path-collisions.test.mjs
+
+      - name: Check tracked paths for case collisions
+        run: node scripts/check-tracked-path-collisions.mjs
+
       # ── Guard: run the detector's own test suite before it gates CI.
       #    A broken detector must never silently skip package checks.
       - name: Self-test detection script
         run: bash scripts/ci-detect-changes.test.sh
+
+      # ── Test mock Stellar service fault injection
+      - name: Test mock Stellar fault injection
+        run: node scripts/mock-stellar-fault-injection.test.mjs
 
       # ── Shared env for the detect step. These are workflow-controlled
       #    values, not user input; the script additionally validates them
@@ -69,6 +104,38 @@ jobs:
           # before use and redacts input values from its diagnostics.
           MATRIX=$(bash scripts/ci-detect-changes.sh "$BASE_SHA" "$HEAD_SHA")
           echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+  dependency-license-report:
+    name: Dependency license report
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 20
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate dependency license report
+        run: pnpm licenses:report
+
+      - name: Upload dependency license report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-license-report
+          path: dist/licenses
+          if-no-files-found: error
+          retention-days: 30
 
   # ─────────────────────────────────────────────────────────────────
   # Job 2: Run checks for each affected package.
@@ -97,9 +164,9 @@ jobs:
 
       - name: Setup Node.js
         if: matrix.package == 'web' || matrix.package == 'sdk'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
           package-manager: pnpm
@@ -116,7 +183,7 @@ jobs:
 
       - name: Setup uv
         if: matrix.package == 'prime-agent'
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           cache-dependency-glob: packages/prime-agent/uv.lock
@@ -130,10 +197,10 @@ jobs:
         if: matrix.package == 'contracts'
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32v1-none
 
       # ── Contract artifact cache (#635) ─────────────────────────────────
-      # Caches contracts/target/wasm32-unknown-unknown/release (the wasm
+      # Caches contracts/target/wasm32v1-none/release (the wasm
       # build output) keyed by OS + rustc fingerprint + strong content
       # hash of the contract build inputs from scripts/ci-contract-cache.sh
       # key-hash. Any input change → new key → miss → rebuild; restore-keys
@@ -160,7 +227,7 @@ jobs:
         uses: actions/cache/restore@v4
         continue-on-error: true
         with:
-          path: contracts/target/wasm32-unknown-unknown/release
+          path: contracts/target/wasm32v1-none/release
           key: ${{ runner.os }}-contracts-wasm-${{ steps.cache-key.outputs.toolchain }}-${{ steps.cache-key.outputs.hash }}
           restore-keys: |
             ${{ runner.os }}-contracts-wasm-${{ steps.cache-key.outputs.toolchain }}-
@@ -171,7 +238,7 @@ jobs:
 
       - name: "[contracts] Validate restored artifacts"
         if: matrix.package == 'contracts'
-        run: bash scripts/ci-contract-cache.sh validate contracts/target/wasm32-unknown-unknown/release
+        run: bash scripts/ci-contract-cache.sh validate contracts/target/wasm32v1-none/release
 
       # ── Per-package checks ──────────────────────────────────────
 
@@ -186,10 +253,25 @@ jobs:
         working-directory: web
         run: pnpm lint
 
+      - name: "[web] Accessibility checks"
+        if: matrix.package == 'web'
+        working-directory: web
+        run: pnpm test:a11y
+
       - name: "[web] Unit tests"
         if: matrix.package == 'web'
         working-directory: web
         run: pnpm test:unit
+
+      - name: "[web] Payment route coverage"
+        if: matrix.package == 'web' && !cancelled()
+        working-directory: web
+        run: pnpm test:payment-coverage
+
+      - name: "[web] Check generated schemas"
+        if: matrix.package == 'web'
+        working-directory: web
+        run: pnpm schemas:check
 
       # ── SDK: build/typecheck, tests ─────────────────────────────
       - name: "[sdk] Build & typecheck"
@@ -202,16 +284,28 @@ jobs:
         working-directory: packages/sdk
         run: pnpm run test
 
+      - name: "[sdk] Verify published entry points"
+        if: matrix.package == 'sdk'
+        run: |
+          node --test scripts/check-package-artifacts.test.mjs
+          node scripts/check-package-artifacts.mjs --package packages/sdk
+
       # ── Prime Agent: ruff, pytest ───────────────────────────────
       - name: "[prime-agent] Lint"
         if: matrix.package == 'prime-agent'
         working-directory: packages/prime-agent
-        run: uv run ruff check src tests
+        run: uv run ruff check src tests scripts
 
       - name: "[prime-agent] Test"
         if: matrix.package == 'prime-agent'
         working-directory: packages/prime-agent
-        run: uv run pytest tests/ -v
+        run: uv run pytest tests/ -v --cov --cov-report=json --cov-report=term
+
+      # Per-module floors for critical agent modules (issue #638).
+      - name: "[prime-agent] Coverage gate"
+        if: matrix.package == 'prime-agent'
+        working-directory: packages/prime-agent
+        run: uv run python scripts/check-coverage.py coverage.json
 
       # ── Contracts: cargo test, WASM build ───────────────────────
       - name: "[contracts] Test"
@@ -222,16 +316,16 @@ jobs:
       - name: "[contracts] WASM build"
         if: matrix.package == 'contracts'
         working-directory: contracts
-        run: cargo build --target wasm32-unknown-unknown --release
+        run: cargo build --target wasm32v1-none --release
 
       - name: "[contracts] Verify artifacts"
         if: matrix.package == 'contracts'
-        run: bash scripts/ci-contract-cache.sh verify contracts/target/wasm32-unknown-unknown/release
+        run: bash scripts/ci-contract-cache.sh verify contracts/target/wasm32v1-none/release
 
       - name: "[contracts] Save artifact cache"
         if: matrix.package == 'contracts' && steps.cache-restore.outcome == 'success' && steps.cache-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         continue-on-error: true
         with:
-          path: contracts/target/wasm32-unknown-unknown/release
+          path: contracts/target/wasm32v1-none/release
           key: ${{ steps.cache-restore.outputs.cache-primary-key }}

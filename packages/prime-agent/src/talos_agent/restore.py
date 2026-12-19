@@ -46,9 +46,10 @@ All thresholds are configurable with sensible defaults.  See
 Observability
 --------------
 Every action is emitted through ``structlog`` (structured JSON) at ``INFO``
-level via ``talos_agent.observability.log``.  A single summary record
-``restore_reconciliation_complete`` is emitted at the end with counts of
-every action taken.
+level via ``talos_agent.observability.log``.  After reconciliation a privacy-safe
+``restore_checksum`` digest is computed and a
+``restore_reconciliation_complete`` summary (counts + checksum) is emitted.
+The latest reconciliation telemetry is cached for ``TelemetryCollector``.
 
 Errors
 ------
@@ -127,6 +128,7 @@ _CHECKPOINT_TABLES = (
     "loan_repayments",
     "dividends_log",
     "retry_state",
+    "task_failure_history",
 )
 
 # Primary-key columns used for privacy-safe key-level diffs (names only, never values).
@@ -138,7 +140,7 @@ _TABLE_KEY_COLUMNS: dict[str, str] = {
     "approval_cache": "action_hash",
     "commerce_queue": "id",
     "claimed_jobs": "job_id",
-    "completion_markers": "marker_key",
+    "completion_markers": "idempotency_key",
 }
 
 # Substrings that mark config/row keys as sensitive — values are never returned.
@@ -225,7 +227,9 @@ def _table_row_count(conn: sqlite3.Connection, table: str) -> int:
         return 0
 
 
-def _table_key_map(conn: sqlite3.Connection, table: str, key_column: str) -> dict[str, str]:
+def _table_key_map(
+    conn: sqlite3.Connection, table: str, key_column: str
+) -> dict[str, str]:
     """Map primary-key -> stable non-sensitive fingerprint (never raw secret values)."""
     try:
         col_info = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
@@ -246,7 +250,9 @@ def _table_key_map(conn: sqlite3.Connection, table: str, key_column: str) -> dic
                 key_s = f"<redacted:{len(key_s)}>"
             # Fingerprint is only used for equality; never expose raw values.
             payload = json.dumps(list(row[1:]), sort_keys=False, default=str)
-            fp = hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:16]
+            fp = hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[
+                :16
+            ]
             out[key_s] = fp
         return out
     except sqlite3.Error:
@@ -279,8 +285,12 @@ def compute_restore_state_diff(
         diff = RestoreStateDiff(would_commit=True)
 
         for table in all_tables:
-            before = _table_row_count(current_conn, table) if current_conn is not None else 0
-            after = _table_row_count(staged_conn, table) if table in staged_tables else 0
+            before = (
+                _table_row_count(current_conn, table) if current_conn is not None else 0
+            )
+            after = (
+                _table_row_count(staged_conn, table) if table in staged_tables else 0
+            )
             table_diff = RestoreTableDiff(
                 table=table,
                 before_count=before,
@@ -292,17 +302,23 @@ def compute_restore_state_diff(
             if key_col is not None:
                 table_diff.key_column = key_col
                 before_keys = (
-                    _table_key_map(current_conn, table, key_col) if current_conn is not None else {}
+                    _table_key_map(current_conn, table, key_col)
+                    if current_conn is not None
+                    else {}
                 )
                 after_keys = (
-                    _table_key_map(staged_conn, table, key_col) if table in staged_tables else {}
+                    _table_key_map(staged_conn, table, key_col)
+                    if table in staged_tables
+                    else {}
                 )
                 before_set = set(before_keys)
                 after_set = set(after_keys)
                 table_diff.added_keys = sorted(after_set - before_set)
                 table_diff.removed_keys = sorted(before_set - after_set)
                 table_diff.changed_keys = sorted(
-                    k for k in (before_set & after_set) if before_keys[k] != after_keys[k]
+                    k
+                    for k in (before_set & after_set)
+                    if before_keys[k] != after_keys[k]
                 )
 
             diff.tables.append(table_diff)
@@ -330,7 +346,207 @@ def compute_restore_state_diff(
         staged_conn.close()
 
 
+# ── Restore checksum + reconciliation telemetry ────────────────────────────────
+
+_RESTORE_CHECKSUM_VERSION = 1
+_LAST_RECONCILIATION_TELEMETRY: dict[str, Any] | None = None
+
+
+@dataclass
+class RestoreChecksum:
+    """Privacy-safe integrity checksum of restored durable agent state.
+
+    Digests cover table names, row counts, and keyed fingerprints only —
+    never secret values, seeds, payment proofs, or sensitive media.
+    """
+
+    algorithm: str = "sha256"
+    digest: str = ""
+    version: int = _RESTORE_CHECKSUM_VERSION
+    table_count: int = 0
+    total_rows: int = 0
+    computed_at: str = ""
+    empty: bool = False
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        if not data.get("error"):
+            data.pop("error", None)
+        return data
+
+
+def _safe_checksum_error(exc: BaseException) -> str:
+    """Return an explicit, privacy-safe error label (no secret material)."""
+    name = type(exc).__name__
+    detail = str(exc)
+    lower = detail.lower()
+    if any(
+        tok in lower
+        for tok in (
+            "password",
+            "secret",
+            "token",
+            "seed",
+            "mnemonic",
+            "private",
+            "proof",
+            "api_key",
+        )
+    ):
+        return name
+    if len(detail) > 120:
+        detail = detail[:117] + "..."
+    return f"{name}:{detail}" if detail else name
+
+
+def _canonical_checksum_payload(snapshot: dict[str, Any]) -> str:
+    payload = {"v": _RESTORE_CHECKSUM_VERSION, "tables": snapshot}
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _hash_canonical(canonical: str) -> str:
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _resolve_sqlite_conn(source: Any) -> tuple[sqlite3.Connection, bool]:
+    """Return ``(connection, should_close)`` for a LocalDB / path / connection."""
+    if isinstance(source, sqlite3.Connection):
+        return source, False
+    if isinstance(source, (str, Path)):
+        conn = sqlite3.connect(str(source))
+        return conn, True
+    conn = getattr(source, "_conn", None)
+    if not isinstance(conn, sqlite3.Connection):
+        raise TypeError("source must be a LocalDB, path, or sqlite3.Connection")
+    return conn, False
+
+
+def compute_restore_checksum(source: Any) -> RestoreChecksum:
+    """Compute a privacy-safe restore checksum for durable agent state.
+
+    Parameters
+    ----------
+    source:
+        A :class:`~talos_agent.db.LocalDB`, filesystem path, or open
+        ``sqlite3.Connection``.  A missing path is treated as an empty
+        database (boundary-safe) rather than raising.
+    """
+    computed_at = datetime.now(timezone.utc).isoformat()
+
+    if source is None:
+        digest = _hash_canonical(_canonical_checksum_payload({}))
+        return RestoreChecksum(
+            digest=digest,
+            computed_at=computed_at,
+            empty=True,
+            error="missing_source",
+        )
+
+    if isinstance(source, (str, Path)) and not Path(source).exists():
+        digest = _hash_canonical(_canonical_checksum_payload({}))
+        return RestoreChecksum(
+            digest=digest,
+            computed_at=computed_at,
+            empty=True,
+            table_count=0,
+            total_rows=0,
+        )
+
+    should_close = False
+    conn: sqlite3.Connection | None = None
+    try:
+        conn, should_close = _resolve_sqlite_conn(source)
+    except Exception as exc:
+        return RestoreChecksum(
+            digest="",
+            computed_at=computed_at,
+            empty=True,
+            error=_safe_checksum_error(exc),
+        )
+
+    try:
+        tables = sorted(_list_user_tables(conn))
+        snapshot: dict[str, Any] = {}
+        total_rows = 0
+        for table in tables:
+            count = _table_row_count(conn, table)
+            total_rows += count
+            entry: dict[str, Any] = {"count": count}
+            key_col = _TABLE_KEY_COLUMNS.get(table)
+            if key_col is not None:
+                key_map = _table_key_map(conn, table, key_col)
+                entry["keys"] = {k: key_map[k] for k in sorted(key_map)}
+            snapshot[table] = entry
+
+        digest = _hash_canonical(_canonical_checksum_payload(snapshot))
+        return RestoreChecksum(
+            digest=digest,
+            computed_at=computed_at,
+            table_count=len(tables),
+            total_rows=total_rows,
+            empty=(len(tables) == 0 and total_rows == 0),
+        )
+    except Exception as exc:
+        return RestoreChecksum(
+            digest="",
+            computed_at=computed_at,
+            empty=True,
+            error=_safe_checksum_error(exc),
+        )
+    finally:
+        if should_close and conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def get_last_reconciliation_telemetry() -> dict[str, Any] | None:
+    """Return the most recent privacy-safe reconciliation telemetry snapshot."""
+    if _LAST_RECONCILIATION_TELEMETRY is None:
+        return None
+    return dict(_LAST_RECONCILIATION_TELEMETRY)
+
+
+def clear_last_reconciliation_telemetry() -> None:
+    """Reset cached reconciliation telemetry (tests / process restart)."""
+    global _LAST_RECONCILIATION_TELEMETRY
+    _LAST_RECONCILIATION_TELEMETRY = None
+
+
+def record_reconciliation_telemetry(
+    result: ReconcileResult,
+    checksum: RestoreChecksum | None = None,
+) -> dict[str, Any]:
+    """Cache and return privacy-safe reconciliation telemetry for collectors."""
+    global _LAST_RECONCILIATION_TELEMETRY
+    telemetry: dict[str, Any] = {
+        "markers_pruned": result.markers_pruned,
+        "backoff_rows_capped": result.backoff_rows_capped,
+        "schedules_reset": result.schedules_reset,
+        "claimed_jobs_found": result.claimed_jobs_found,
+        "claimed_jobs_restored": result.claimed_jobs_restored,
+        "claimed_jobs_dropped": result.claimed_jobs_dropped,
+        "claimed_jobs_deferred": result.claimed_jobs_deferred,
+        "error_count": len(result.errors),
+    }
+    if checksum is not None:
+        telemetry["checksum"] = checksum.digest
+        telemetry["checksum_algorithm"] = checksum.algorithm
+        telemetry["checksum_version"] = checksum.version
+        telemetry["checksum_table_count"] = checksum.table_count
+        telemetry["checksum_total_rows"] = checksum.total_rows
+        telemetry["checksum_empty"] = checksum.empty
+        telemetry["checksum_computed_at"] = checksum.computed_at
+        if checksum.error:
+            telemetry["checksum_error"] = checksum.error
+    _LAST_RECONCILIATION_TELEMETRY = dict(telemetry)
+    return telemetry
+
+
 # ── Configuration ──────────────────────────────────────────────────────────────
+
 
 @dataclass
 class ReconcileConfig:
@@ -365,12 +581,14 @@ class ReconcileConfig:
     completion_marker_retain_days: int = 7
     api_verify_leases: bool = True
     api_timeout_secs: float = 10.0
+    encryption_key_version: int = 1
 
 
 _DEFAULT_CONFIG = ReconcileConfig()
 
 
 # ── Result dataclass ───────────────────────────────────────────────────────────
+
 
 @dataclass
 class ReconcileResult:
@@ -390,15 +608,40 @@ class ReconcileResult:
 
     # Claimed jobs
     claimed_jobs_found: int = 0
-    claimed_jobs_restored: int = 0   # lease verified ✓ → populated in memory
-    claimed_jobs_dropped: int = 0    # lease lost/expired → removed from DB
-    claimed_jobs_deferred: int = 0   # API unreachable → kept in DB, not in memory
+    claimed_jobs_restored: int = 0  # lease verified ✓ → populated in memory
+    claimed_jobs_dropped: int = 0  # lease lost/expired → removed from DB
+    claimed_jobs_deferred: int = 0  # API unreachable → kept in DB, not in memory
+    encryption_key_rotations: int = 0
+
+    # Restore checksum (privacy-safe)
+    checksum: str = ""
+    checksum_algorithm: str = "sha256"
+    checksum_table_count: int = 0
+    checksum_total_rows: int = 0
 
     # Errors
     errors: list[str] = field(default_factory=list)
 
+    def to_telemetry(self) -> dict[str, Any]:
+        """Return a privacy-safe reconciliation telemetry dict (counts + checksum)."""
+        return {
+            "markers_pruned": self.markers_pruned,
+            "backoff_rows_capped": self.backoff_rows_capped,
+            "schedules_reset": self.schedules_reset,
+            "claimed_jobs_found": self.claimed_jobs_found,
+            "claimed_jobs_restored": self.claimed_jobs_restored,
+            "claimed_jobs_dropped": self.claimed_jobs_dropped,
+            "claimed_jobs_deferred": self.claimed_jobs_deferred,
+            "error_count": len(self.errors),
+            "checksum": self.checksum,
+            "checksum_algorithm": self.checksum_algorithm,
+            "checksum_table_count": self.checksum_table_count,
+            "checksum_total_rows": self.checksum_total_rows,
+        }
+
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
+
 
 def _parse_dt(value: str | None) -> datetime | None:
     """Parse an ISO-8601 string (possibly without timezone) into a UTC datetime."""
@@ -419,6 +662,7 @@ def _now_utc() -> datetime:
 
 # ── Step 1: prune expired completion markers ───────────────────────────────────
 
+
 def _prune_completion_markers(db: LocalDB, result: ReconcileResult) -> None:
     """Delete completion markers whose ``expires_at`` is in the past."""
     try:
@@ -436,6 +680,7 @@ def _prune_completion_markers(db: LocalDB, result: ReconcileResult) -> None:
 
 
 # ── Step 2: cap future-skewed backoff timestamps ───────────────────────────────
+
 
 def _cap_stale_backoff(
     db: LocalDB,
@@ -510,14 +755,13 @@ def _cap_stale_backoff(
                     skew_secs=round((next_at - now).total_seconds()),
                 )
             except Exception as exc:  # noqa: BLE001
-                msg = (
-                    f"cap_stale_backoff: failed to cap row for {task_name!r}: {exc}"
-                )
+                msg = f"cap_stale_backoff: failed to cap row for {task_name!r}: {exc}"
                 result.errors.append(msg)
                 logger.warning(msg)
 
 
 # ── Step 3: validate schedule timestamps for clock skew ───────────────────────
+
 
 def _validate_schedule_timestamps(
     db: LocalDB,
@@ -598,6 +842,7 @@ def _validate_schedule_timestamps(
 
 # ── Step 4: re-verify claimed jobs against authoritative API ───────────────────
 
+
 async def _verify_claimed_jobs(
     db: LocalDB,
     api: TalosAPIClient | None,
@@ -629,6 +874,16 @@ async def _verify_claimed_jobs(
     result.claimed_jobs_found = len(claimed_rows)
     if not claimed_rows:
         return
+
+    # Rotate encryption keys with versioned envelopes if version changed
+    if config.encryption_key_version > 1:
+        try:
+            await commerce.rotate_encryption_keys(config.encryption_key_version)
+            result.encryption_key_rotations += 1
+        except Exception as exc:  # noqa: BLE001
+            msg = f"verify_claimed_jobs: encryption key rotation failed: {exc}"
+            result.errors.append(msg)
+            logger.warning(msg)
 
     now = _now_utc()
 
@@ -669,6 +924,7 @@ async def _verify_claimed_jobs(
         # ── Verify via API heartbeat ───────────────────────────────────────
         try:
             import asyncio
+
             heartbeat_ok = await asyncio.wait_for(
                 api.heartbeat_job(job_id, fencing_token),
                 timeout=config.api_timeout_secs,
@@ -718,6 +974,7 @@ async def _verify_claimed_jobs(
 
 
 # ── Public entry point ─────────────────────────────────────────────────────────
+
 
 async def reconcile_after_restore(
     db: LocalDB,
@@ -779,6 +1036,31 @@ async def reconcile_after_restore(
     # Step 4 — re-verify claimed jobs against authoritative API (async, network)
     await _verify_claimed_jobs(db, api, result, config)
 
+    # Step 5 — emit restore checksum + reconciliation telemetry (privacy-safe)
+    checksum = compute_restore_checksum(db)
+    result.checksum = checksum.digest
+    result.checksum_algorithm = checksum.algorithm
+    result.checksum_table_count = checksum.table_count
+    result.checksum_total_rows = checksum.total_rows
+    if checksum.error:
+        result.errors.append(f"restore_checksum:{checksum.error}")
+
+    record_reconciliation_telemetry(result, checksum)
+    log.info(
+        "restore_checksum",
+        algorithm=checksum.algorithm,
+        digest=checksum.digest,
+        version=checksum.version,
+        table_count=checksum.table_count,
+        total_rows=checksum.total_rows,
+        empty=checksum.empty,
+        error=checksum.error,
+    )
+    log.info(
+        "restore_reconciliation_complete",
+        encryption_key_rotations=result.encryption_key_rotations,
+    )
+
     log.info(
         "restore_reconciliation_complete",
         markers_pruned=result.markers_pruned,
@@ -789,6 +1071,10 @@ async def reconcile_after_restore(
         claimed_jobs_dropped=result.claimed_jobs_dropped,
         claimed_jobs_deferred=result.claimed_jobs_deferred,
         errors=len(result.errors),
+        checksum=result.checksum,
+        checksum_algorithm=result.checksum_algorithm,
+        checksum_table_count=result.checksum_table_count,
+        checksum_total_rows=result.checksum_total_rows,
     )
 
     if result.errors:
@@ -802,6 +1088,7 @@ async def reconcile_after_restore(
 
 
 # ── Transactional Staged Checkpoint Restore ────────────────────────────────────
+
 
 class StagedRestoreError(Exception):
     """Base class for transactional staged restore errors."""
@@ -972,8 +1259,12 @@ class StagedRestoreManager:
             result.dry_run = True
             result.committed = False
             try:
-                current_for_diff: Path | None = target_path if target_path.exists() else None
-                result.state_diff = compute_restore_state_diff(current_for_diff, staged_path)
+                current_for_diff: Path | None = (
+                    target_path if target_path.exists() else None
+                )
+                result.state_diff = compute_restore_state_diff(
+                    current_for_diff, staged_path
+                )
             finally:
                 staged_path.unlink(missing_ok=True)
                 for ext in ("-wal", "-shm"):
@@ -984,7 +1275,9 @@ class StagedRestoreManager:
                 "restore_staged_dry_run_complete",
                 agent_id=agent_id,
                 duration_ms=result.duration_ms,
-                tables_changed=len(result.state_diff.tables_changed) if result.state_diff else 0,
+                tables_changed=len(result.state_diff.tables_changed)
+                if result.state_diff
+                else 0,
             )
             return result
 
@@ -1056,7 +1349,10 @@ class StagedRestoreManager:
         if payload_agent_id is not None:
             if not isinstance(payload_agent_id, str):
                 raise PreflightError("Checkpoint agent_id must be a string")
-            if self.config.require_agent_match and payload_agent_id != expected_agent_id:
+            if (
+                self.config.require_agent_match
+                and payload_agent_id != expected_agent_id
+            ):
                 raise PreflightError(
                     f"Checkpoint agent_id ({payload_agent_id!r}) does not match expected ({expected_agent_id!r})"
                 )
@@ -1069,7 +1365,9 @@ class StagedRestoreManager:
                 if not isinstance(table_name, str):
                     raise PreflightError("Table names must be strings")
                 if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-                    raise PreflightError(f"Row count for table {table_name!r} must be a non-negative integer")
+                    raise PreflightError(
+                        f"Row count for table {table_name!r} must be a non-negative integer"
+                    )
                 result.tables_restored[table_name] = count
 
         return payload
@@ -1085,8 +1383,12 @@ class StagedRestoreManager:
         target_dir = target_path.parent
         target_dir.mkdir(parents=True, exist_ok=True)
 
-        staging_dir = Path(self.config.staging_dir) if self.config.staging_dir else target_dir
-        staged_path = staging_dir / f"{target_path.name}.staged.{secrets.token_hex(8)}.db"
+        staging_dir = (
+            Path(self.config.staging_dir) if self.config.staging_dir else target_dir
+        )
+        staged_path = (
+            staging_dir / f"{target_path.name}.staged.{secrets.token_hex(8)}.db"
+        )
 
         try:
             from talos_agent.db import LocalDB
@@ -1125,7 +1427,9 @@ class StagedRestoreManager:
             staged_counts: dict[str, int] = {}
             for table_name in _CHECKPOINT_TABLES:
                 try:
-                    cnt = staged_db._conn.execute(f'SELECT COUNT(*) FROM "{table_name}"').fetchone()[0]
+                    cnt = staged_db._conn.execute(
+                        f'SELECT COUNT(*) FROM "{table_name}"'
+                    ).fetchone()[0]
                     staged_counts[table_name] = cnt
                 except sqlite3.OperationalError:
                     pass
@@ -1161,15 +1465,22 @@ class StagedRestoreManager:
 
             check = conn.execute("PRAGMA quick_check").fetchone()
             if not check or check[0] != "ok":
-                raise InvariantError(f"SQLite integrity check failed: {check[0] if check else 'empty'}")
+                raise InvariantError(
+                    f"SQLite integrity check failed: {check[0] if check else 'empty'}"
+                )
 
             existing_tables = {
-                r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                r["name"]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
             }
             required_tables = {"schedules", "talos_config", "activity_log"}
             missing = required_tables - existing_tables
             if missing:
-                raise InvariantError(f"Staged database missing required tables: {missing}")
+                raise InvariantError(
+                    f"Staged database missing required tables: {missing}"
+                )
 
             for tbl in existing_tables:
                 if not tbl.startswith("sqlite_"):
@@ -1177,7 +1488,9 @@ class StagedRestoreManager:
                     if cnt < 0:
                         raise InvariantError(f"Negative row count in table {tbl}")
 
-            cfg_row = conn.execute("SELECT value FROM talos_config WHERE key='agent_id'").fetchone()
+            cfg_row = conn.execute(
+                "SELECT value FROM talos_config WHERE key='agent_id'"
+            ).fetchone()
             if cfg_row and cfg_row["value"] != expected_agent_id:
                 raise InvariantError(
                     f"In-database agent_id ({cfg_row['value']!r}) does not match expected ({expected_agent_id!r})"
@@ -1189,7 +1502,9 @@ class StagedRestoreManager:
                 staged_path.unlink(missing_ok=True)
             if isinstance(exc, InvariantError):
                 raise
-            raise InvariantError(f"Staged database invariant verification failed: {exc}") from exc
+            raise InvariantError(
+                f"Staged database invariant verification failed: {exc}"
+            ) from exc
 
     async def _commit_and_reconcile(
         self,
@@ -1215,7 +1530,9 @@ class StagedRestoreManager:
 
             if target_path.exists():
                 timestamp_str = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
-                backup_path = target_path.parent / f"{target_path.name}.backup.{timestamp_str}"
+                backup_path = (
+                    target_path.parent / f"{target_path.name}.backup.{timestamp_str}"
+                )
                 shutil.copy2(target_path, backup_path)
                 result.backup_path = str(backup_path)
                 journal_payload["backup_path"] = str(backup_path)
@@ -1241,8 +1558,12 @@ class StagedRestoreManager:
 
             active_db = LocalDB(path=target_path)
             try:
-                reconcile_cfg = ReconcileConfig(api_verify_leases=self.config.api_verify_leases)
-                reconcile_res = await reconcile_after_restore(active_db, api=api, config=reconcile_cfg)
+                reconcile_cfg = ReconcileConfig(
+                    api_verify_leases=self.config.api_verify_leases
+                )
+                reconcile_res = await reconcile_after_restore(
+                    active_db, api=api, config=reconcile_cfg
+                )
                 result.reconciliation_result = reconcile_res
                 log.info("restore_staged_reconciliation_completed")
             finally:
@@ -1257,19 +1578,25 @@ class StagedRestoreManager:
                     result.rolled_back = True
                     journal_payload["status"] = "rolled_back"
                     journal_path.write_text(json.dumps(journal_payload, indent=2))
-                    log.warning("restore_staged_rollback_executed", target_path=str(target_path))
+                    log.warning(
+                        "restore_staged_rollback_executed", target_path=str(target_path)
+                    )
                 except Exception as rollback_exc:
                     logger.error(f"Failed to rollback active DB: {rollback_exc}")
 
             if staged_path.exists():
                 staged_path.unlink(missing_ok=True)
 
-            raise RollbackError(f"Restore commit failed and active state was rolled back: {exc}") from exc
+            raise RollbackError(
+                f"Restore commit failed and active state was rolled back: {exc}"
+            ) from exc
 
     def _prune_old_backups(self, target_path: Path) -> None:
         """Prune old database backups beyond backup_retain_count."""
         pattern = f"{target_path.name}.backup.*"
-        backups = sorted(target_path.parent.glob(pattern), key=lambda p: p.stat().st_mtime)
+        backups = sorted(
+            target_path.parent.glob(pattern), key=lambda p: p.stat().st_mtime
+        )
         while len(backups) > self.config.backup_retain_count:
             oldest = backups.pop(0)
             oldest.unlink(missing_ok=True)
@@ -1311,7 +1638,6 @@ def perform_staged_restore_sync(
             api=api,
         )
     )
-
 
 
 async def perform_restore_dry_run(
@@ -1372,7 +1698,9 @@ def recover_interrupted_restore(target_db_path: Path | str) -> bool:
             backup_path = Path(backup_path_str)
             if backup_path.exists():
                 os.replace(backup_path, target_path)
-                log.warning("restore_interrupted_recovered", target_path=str(target_path))
+                log.warning(
+                    "restore_interrupted_recovered", target_path=str(target_path)
+                )
 
         journal_path.unlink(missing_ok=True)
         return True
@@ -1386,6 +1714,7 @@ __all__ = [
     "PreflightError",
     "ReconcileConfig",
     "ReconcileResult",
+    "RestoreChecksum",
     "RestoreStateDiff",
     "RestoreTableDiff",
     "RollbackError",
@@ -1394,12 +1723,15 @@ __all__ = [
     "StagedRestoreManager",
     "StagedRestoreResult",
     "StagingError",
+    "clear_last_reconciliation_telemetry",
+    "compute_restore_checksum",
     "compute_restore_state_diff",
+    "get_last_reconciliation_telemetry",
     "perform_restore_dry_run",
     "perform_restore_dry_run_sync",
     "perform_staged_restore",
     "perform_staged_restore_sync",
     "reconcile_after_restore",
+    "record_reconciliation_telemetry",
     "recover_interrupted_restore",
 ]
-

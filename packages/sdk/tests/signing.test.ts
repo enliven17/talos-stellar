@@ -1,13 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
+import signingVectors from "./fixtures/request-signing-vectors.json" with { type: "json" };
 import {
+  REQUEST_SIGNATURE_VERSION,
   SigningController,
-  SigningError,
   canonicalizeRequest,
   detectSignerCapability,
+  WalletMessageSigner,
+  signRequestWithWallet,
   type RequestSigner,
   type SignatureResult,
   type SigningPayload,
-} from "../src/signing.js";
+} from "../src/index.js";
 import { TalosClient } from "../src/client.js";
 
 const signature: SignatureResult = {
@@ -30,30 +33,37 @@ function signer(
 }
 
 describe("request canonicalization", () => {
-  it("matches the stable empty-body test vector", async () => {
-    const bytes = await canonicalizeRequest({
-      method: "get",
-      url: "https://example.test/v1/jobs?z=2&a=1#ignored",
-      headers: {
-        "X-Zeta": "  one   two ",
-        Authorization: "Bearer must-not-be-signed",
-        Accept: "application/json",
-      },
-      timestamp: "2026-01-02T03:04:05.000Z",
-      nonce: "vector-1",
+  it("publishes vectors for the supported signature version", () => {
+    expect(signingVectors.format).toBe("talos-request-signing-vectors");
+    expect(signingVectors.version).toBe(REQUEST_SIGNATURE_VERSION);
+  });
+  for (const vector of signingVectors.vectors) {
+    it(`matches the published ${vector.name} byte vector`, async () => {
+      const bytes = await canonicalizeRequest(vector.request);
+      expect(Array.from(bytes)).toEqual(Array.from(new TextEncoder().encode(vector.canonical)));
     });
+  }
 
-    expect(new TextDecoder().decode(bytes)).toBe(
-      [
-        "talos-request-v1",
-        "GET",
-        "https://example.test/v1/jobs?a=1&z=2",
-        "accept:application/json\nx-zeta:one two",
-        "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU",
-        "2026-01-02T03:04:05.000Z",
-        "vector-1",
-      ].join("\n"),
-    );
+  it("rejects line breaks and credential-bearing request URLs", async () => {
+    const valid = { method: "GET", url: "https://example.test/", timestamp: "now", nonce: "n" };
+    await expect(canonicalizeRequest(undefined as never)).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    const injectedNonce = { ...valid, nonce: ["n", "forged"].join("\n") };
+    const injectedTimestamp = { ...valid, timestamp: ["now", "forged"].join("\r\n") };
+    const credentialUrl = { ...valid, url: "https://user:pass@example.test/" };
+    await expect(canonicalizeRequest(injectedNonce)).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    await expect(canonicalizeRequest(injectedTimestamp)).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    await expect(canonicalizeRequest(credentialUrl)).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  });
+
+  it("uses the browser Web API path without Node Buffer", async () => {
+    const vector = signingVectors.vectors[1];
+    vi.stubGlobal("Buffer", undefined);
+    try {
+      const bytes = await canonicalizeRequest(vector.request);
+      expect(Array.from(bytes)).toEqual(Array.from(new TextEncoder().encode(vector.canonical)));
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("rejects non-replayable bodies", async () => {
@@ -161,5 +171,35 @@ describe("TalosClient signer integration", () => {
     await new TalosClient({ baseUrl: "https://example.test" }).getTalos("1");
     const headers = vi.mocked(fetch).mock.calls[0][1]?.headers as Record<string, string>;
     expect(headers["X-Talos-Signature"]).toBeUndefined();
+  });
+});
+
+describe("signRequestWithWallet", () => {
+  const request = {
+    method: "POST",
+    url: "https://api.example.test/v1/payments",
+    body: "{}",
+    timestamp: "2026-01-01T00:00:00.000Z",
+    nonce: "nonce-1",
+  };
+
+  it("signs the canonical request bytes with the wallet", async () => {
+    const signMessage = vi.fn(async () => ({ signature: "AQID", signerAddress: "GWALLET" }));
+    const signer = new WalletMessageSigner({ keyId: "GWALLET", signMessage });
+    const result = await signRequestWithWallet(signer, request);
+    const expected = new TextDecoder().decode(await canonicalizeRequest(request));
+    expect(signMessage).toHaveBeenCalledWith(expected, expect.anything());
+    expect(result.keyId).toBe("GWALLET");
+    expect(Array.from(result.signature)).toEqual([1, 2, 3]);
+  });
+
+  it("surfaces a wallet rejection as REJECTED", async () => {
+    const signer = new WalletMessageSigner({
+      keyId: "GWALLET",
+      signMessage: async () => {
+        throw Object.assign(new Error("User rejected"), { code: 4001 });
+      },
+    });
+    await expect(signRequestWithWallet(signer, request)).rejects.toMatchObject({ code: "REJECTED" });
   });
 });

@@ -1,3 +1,4 @@
+import { withRequestId } from "@/lib/with-request-id";
 import { NextRequest } from "next/server";
 import { db } from "@/db";
 import { tlsTalos, tlsApiAuditLogs } from "@/db/schema";
@@ -7,15 +8,8 @@ import { regenerateKeySchema, parseBody } from "@/lib/schemas";
 import { parseOwnerProofMessage } from "@/lib/api-key-owner-message";
 
 // POST /api/talos/:id/regenerate-key — Regenerate API key (invalidates old key)
-// Requires a timestamped Stellar ED25519 owner-proof signature.
-//
-// The signed message must follow the format produced by createOwnerProofMessage:
-//   talos-owner-proof:v1:regenerate-key:<talosId>:<unixTimestampSeconds>
-//
-// The proof is bound to both the "regenerate-key" resource and the target
-// TALOS ID, and expires after 5 minutes, preventing cross-resource replay and
-// long-lived credential capture attacks.
-export async function POST(
+// Requires Stellar ED25519 signature proof of wallet ownership.
+async function _POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
@@ -77,7 +71,7 @@ export async function POST(
     const newApiKey = `tlk_${randomBytes(24).toString("hex")}`;
 
     // Atomic transaction: invalidate old key, set new key, write audit log
-    await db.transaction(async (tx: any) => {
+    await db.transaction(async (tx) => {
       await tx
         .update(tlsTalos)
         .set({ apiKey: newApiKey })
@@ -103,3 +97,5 @@ export async function POST(
     return Response.json({ error: "Internal server error" }, { status: 500 });
   }
 }
+
+export const POST = withRequestId(_POST);

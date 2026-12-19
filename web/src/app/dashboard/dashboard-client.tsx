@@ -2,14 +2,22 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { WalletGate, useWallet } from "@/components/wallet-gate";
+import { useSearchParams } from "next/navigation";
 import { AgentAvatar } from "@/components/agent-avatar";
-import { FinancialProjectionChart } from "@/components/financial-projection-chart";
+import { LazyFinancialProjectionChart } from "@/components/lazy-financial-projection-chart";
+import { FinancialSnapshotBadge, FinancialMetricValue } from "@/components/financial-state";
+import { FinancialStatementButton } from "@/components/financial-statement-button";
+import {
+  FinancialActionAnnouncementRegion,
+  useFinancialActionAnnouncement,
+} from "@/components/financial-action-announcement";
+import { TransactionReviewSheet, type TransactionPayload } from "@/components/transaction-review-sheet";
 
 interface DashboardData {
   stats: {
     totalValue: string;
     activeTalos: number;
-    totalRevenue: string;
+    totalRevenue: string | null;
     pendingCount: number;
   };
   approvals: {
@@ -51,7 +59,9 @@ interface DashboardData {
   revenueStreams: {
     talosId: string;
     talosName: string;
-    totalRevenue: number;
+    totalRevenue: number | null;
+    observationCount?: number;
+    ownerPublicKeys?: Array<string | null>;
     bySource: Record<string, number>;
     recentTx: { amount: number; source: string; currency: string; date: string }[];
   }[];
@@ -69,6 +79,7 @@ interface DashboardData {
     apiKeyMasked: string | null;
     apiKeyRaw: string | null;
   }[];
+  observedAt?: string | null;
 }
 
 function StatusBadge({ status }: { status: string }) {
@@ -102,26 +113,52 @@ export function DashboardClient() {
 
 function DashboardLoader() {
   const { address } = useWallet();
+  const searchParams = useSearchParams();
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
+
+  // Retrieve saved scroll position
+  const getSavedScroll = () => {
+    const saved = sessionStorage.getItem('dashboardScrollY');
+    const pos = saved ? parseInt(saved, 10) : 0;
+    return isNaN(pos) ? 0 : pos;
+  };
 
   const fetchData = useCallback(async () => {
     if (!address) return;
     setLoading(true);
     try {
-      const res = await fetch(`/api/dashboard?wallet=${encodeURIComponent(address)}`);
+      // Include any URL-backed filters in the request
+      const filterParams = [];
+      for (const [key, value] of searchParams.entries()) {
+        // wallet is set explicitly above; never let a URL param override it
+        if (value && key !== "wallet") filterParams.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
+      }
+      const filterQuery = filterParams.length ? `&${filterParams.join('&')}` : '';
+      const res = await fetch(`/api/dashboard?wallet=${encodeURIComponent(address)}${filterQuery}`);
       if (res.ok) {
         setData(await res.json());
       }
     } finally {
       setLoading(false);
     }
-  }, [address]);
+  }, [address, searchParams]);
 
-  // Initial load
+  // Initial load and restore scroll after data is set
   useEffect(() => {
     fetchData();
   }, [fetchData]);
+
+  useEffect(() => {
+    if (data) {
+      const y = getSavedScroll();
+      window.scrollTo(0, y);
+    }
+    // Save scroll on unmount or navigation away
+    return () => {
+      sessionStorage.setItem('dashboardScrollY', window.scrollY.toString());
+    };
+  }, [data]);
 
   // SSE: auto-refresh when the agent creates approvals or logs activities
   useEffect(() => {
@@ -232,16 +269,23 @@ function ApiKeyCell({ masked, raw }: { talosId: string; masked: string | null; r
   );
 }
 
-function DashboardContent({ stats, approvals: initialApprovals, approvalHistory: initialHistory, activities, agents, revenueStreams, talosManagement, onRefresh }: DashboardData & { onRefresh: () => void }) {
+function DashboardContent({ stats, approvals: initialApprovals, approvalHistory: initialHistory, activities, agents, revenueStreams, talosManagement, observedAt, onRefresh }: DashboardData & { onRefresh: () => void }) {
+  const { announcement, announce } = useFinancialActionAnnouncement();
   const [approvals, setApprovals] = useState(initialApprovals);
   const [approvalHistory, setApprovalHistory] = useState(initialHistory);
   const [approvalTab, setApprovalTab] = useState<"pending" | "history">("pending");
   const [approvalError, setApprovalError] = useState<string | null>(null);
+  const [reviewOpen, setReviewOpen] = useState<
+    null | { id: string; talosId: string; decision: "approved" | "rejected"; payload: TransactionPayload }
+  >(null);
   const { address } = useWallet();
 
   async function handleDecision(id: string, talosId: string, status: "approved" | "rejected") {
+    const actionId = `${talosId}:approval:${id}:${Date.now()}`;
+    const actionLabel = status === "approved" ? "Approval" : "Rejection";
     setApprovalError(null);
     const target = approvals.find((a) => a.id === id);
+    announce({ actionId, label: actionLabel, outcome: "submitted" });
     try {
       const res = await fetch(`/api/talos/${talosId}/approvals/${id}`, {
         method: "PATCH",
@@ -263,12 +307,15 @@ function DashboardContent({ stats, approvals: initialApprovals, approvalHistory:
             ...prev,
           ]);
         }
+        announce({ actionId, label: actionLabel, outcome: "confirmed" });
       } else {
         const data = await res.json().catch(() => null);
         setApprovalError(data?.error ?? `Failed to ${status === "approved" ? "approve" : "reject"} (${res.status})`);
+        announce({ actionId, label: actionLabel, outcome: "failed" });
       }
     } catch {
       setApprovalError("Network error — please try again.");
+      announce({ actionId, label: actionLabel, outcome: "failed" });
     }
   }
 
@@ -281,7 +328,31 @@ function DashboardContent({ stats, approvals: initialApprovals, approvalHistory:
     { label: "Pending Approvals", value: stats.pendingCount.toString() },
   ];
 
-  return (
+      return (
+    <>
+      <FinancialActionAnnouncementRegion announcement={announcement} />
+      <TransactionReviewSheet
+        open={reviewOpen !== null}
+        title={
+          reviewOpen?.decision === "approved"
+            ? "Approve transaction"
+            : "Reject transaction"
+        }
+        payload={
+          reviewOpen?.payload ?? { amount: null, destination: null, network: null }
+        }
+        expectedNetwork={
+          (process.env.NEXT_PUBLIC_STELLAR_NETWORK === "mainnet" ? "mainnet" : "testnet") as
+            | "mainnet"
+            | "testnet"
+        }
+        onDismiss={() => setReviewOpen(null)}
+        onConfirm={async () => {
+          const pending = reviewOpen;
+          setReviewOpen(null);
+          if (pending) handleDecision(pending.id, pending.talosId, pending.decision);
+        }}
+      />
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-10">
       <div className="mb-10">
         <h1 className="text-accent text-lg font-bold tracking-wider mb-1">DASHBOARD</h1>
@@ -297,14 +368,25 @@ function DashboardContent({ stats, approvals: initialApprovals, approvalHistory:
         <>
           {/* Portfolio Overview */}
           <section className="mb-10">
-            <h2 className="text-sm text-muted mb-4 tracking-wide">{/* PORTFOLIO OVERVIEW */}</h2>
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-sm text-muted tracking-wide">{/* PORTFOLIO OVERVIEW */}</h2>
+              <FinancialSnapshotBadge
+                observedAt={observedAt}
+                onRefresh={onRefresh}
+              />
+            </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               {PORTFOLIO_STATS.map((stat) => {
                 const testId = `portfolio-stat-${stat.label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
                 return (
                   <div key={stat.label} data-testid={testId} className="bg-surface border border-border p-5 hover:bg-surface-hover transition-colors">
                     <p className="text-muted text-sm mb-2 uppercase tracking-wider">{stat.label}</p>
-                    <p data-testid={`${testId}-value`} className="text-accent text-2xl font-bold">{stat.value}</p>
+                    <p data-testid={`${testId}-value`} className="text-accent text-2xl font-bold">
+                      <FinancialMetricValue
+                        value={stat.value}
+                        state={stat.value ? "live" : "unavailable"}
+                      />
+                    </p>
                   </div>
                 );
               })}
@@ -461,7 +543,7 @@ function DashboardContent({ stats, approvals: initialApprovals, approvalHistory:
             ) : (
               <div className="space-y-6">
                 {talosManagement.slice(0, 3).map((talos) => (
-                  <FinancialProjectionChart key={talos.id} talosId={talos.id} />
+                  <LazyFinancialProjectionChart key={talos.id} talosId={talos.id} />
                 ))}
               </div>
             )}
@@ -469,9 +551,15 @@ function DashboardContent({ stats, approvals: initialApprovals, approvalHistory:
 
           {/* Revenue Stream */}
           <section className="mb-10">
-            <h2 className="text-sm text-muted mb-4 tracking-wide">{/* REVENUE STREAM */}</h2>
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-sm text-muted tracking-wide">{/* REVENUE STREAM */}</h2>
+              <FinancialSnapshotBadge
+                observedAt={observedAt}
+                onRefresh={onRefresh}
+              />
+            </div>
             {revenueStreams.length === 0 ? (
-              <div className="bg-surface border border-border p-6 text-muted text-sm text-center">No revenue data yet.</div>
+              <div className="bg-surface border border-border p-6 text-muted text-sm text-center">No revenue observations recorded yet.</div>
             ) : (
               <div className="space-y-4">
                 {revenueStreams.map((rs) => (
@@ -481,7 +569,19 @@ function DashboardContent({ stats, approvals: initialApprovals, approvalHistory:
                         <AgentAvatar name={rs.talosName} size={18} className="shrink-0" />
                         {rs.talosName}
                       </h3>
-                      <span data-testid={`revenue-total-${rs.talosId}`} className="text-sm text-foreground font-bold">${rs.totalRevenue.toFixed(2)}</span>
+                      <div className="flex items-center gap-3">
+                        <FinancialStatementButton
+                          talosId={rs.talosId}
+                          ownerKeys={rs.ownerPublicKeys}
+                          address={address}
+                        />
+                        <span data-testid={`revenue-total-${rs.talosId}`} className="text-sm text-foreground font-bold">
+                          <FinancialMetricValue
+                            value={rs.totalRevenue != null ? `$${rs.totalRevenue.toFixed(2)}` : null}
+                            state={rs.totalRevenue != null ? "live" : "unavailable"}
+                          />
+                        </span>
+                      </div>
                     </div>
                     <div className="mb-4 px-3 py-2 bg-background border border-border text-xs text-muted">
                       100% Agent Treasury &mdash; revenue funds operations &amp; Mitos buyback
@@ -489,7 +589,13 @@ function DashboardContent({ stats, approvals: initialApprovals, approvalHistory:
                     <div className="flex gap-3 mb-4">
                       {Object.entries(rs.bySource).map(([source, amount]) => (
                         <span key={source} className="text-xs text-muted">
-                          {source}: <span data-testid={`revenue-source-${rs.talosId}-${source.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`} className="text-foreground">${amount.toFixed(2)}</span>
+                          {source}:{" "}
+                          <span data-testid={`revenue-source-${rs.talosId}-${source.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`} className="text-foreground">
+                            <FinancialMetricValue
+                              value={amount != null ? `$${amount.toFixed(2)}` : null}
+                              state={amount != null ? "live" : "unavailable"}
+                            />
+                          </span>
                         </span>
                       ))}
                     </div>
@@ -501,7 +607,12 @@ function DashboardContent({ stats, approvals: initialApprovals, approvalHistory:
                               <span className="text-muted">{new Date(tx.date).toLocaleDateString()}</span>
                               <span className="text-muted">[{tx.source.toUpperCase()}]</span>
                             </div>
-                            <span data-testid={`recent-revenue-${rs.talosId}-${i}`} className="text-foreground">+${tx.amount.toFixed(2)} {tx.currency}</span>
+                            <span data-testid={`recent-revenue-${rs.talosId}-${i}`} className="text-foreground">
+                              <FinancialMetricValue
+                                value={tx.amount != null ? `+$${tx.amount.toFixed(2)} ${tx.currency}` : null}
+                                state={tx.amount != null ? "live" : "unavailable"}
+                              />
+                            </span>
                           </div>
                         ))}
                       </div>
@@ -653,5 +764,6 @@ function DashboardContent({ stats, approvals: initialApprovals, approvalHistory:
         </>
       )}
     </div>
+    </>
   );
 }

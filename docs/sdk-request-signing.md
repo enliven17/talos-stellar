@@ -18,9 +18,11 @@ receive bytes only after the SDK has canonicalized an HTTP request as
 4. ISO timestamp and per-attempt nonce
 
 Fields are LF-delimited. Credentials (`authorization`, cookies, API keys) and
-signature headers are deliberately excluded. The stable vector is in
-`packages/sdk/tests/signing.test.ts`. Servers should reject timestamps outside
-their clock-skew window and nonce reuse for the same key ID.
+signature headers are deliberately excluded. The published wire-level vectors
+are in `packages/sdk/tests/fixtures/request-signing-vectors.json`; unit and
+compatibility tests verify these bytes. Query and header ordering uses ordinal
+comparison so signatures do not vary by runtime locale. Servers should reject
+timestamps outside their clock-skew window and nonce reuse for the same key ID.
 
 ## Configuration
 
@@ -76,17 +78,52 @@ are enforced across replicas.
 
 ## Verification and troubleshooting
 
-Run `npm test` and `npm run build` in `packages/sdk`. `UNSUPPORTED` means the
+Run `npm test` and `npm run build` in `packages/sdk`. The browser wallet signer (`WalletMessageSigner`) is covered by unit tests using a fake wallet function, including user rejection (`SigningError` code `USER_REJECTED`) and malformed signature cases; the bundle size check must pass before merging. `UNSUPPORTED` means the
 provider did not advertise `http-request-v1`; `SATURATED` means limits are too
 low or the signer is unhealthy; `TIMEOUT` calls for checking wallet/custody
 latency; `INVALID_RESULT` indicates a provider contract bug. Clock or replay
 rejections are server verification concerns. FormData and streaming bodies are
 rejected because they cannot be replayed and canonicalized safely.
 
+## Server-side verification
+
+The web app verifies `talos-request-v1` signatures in the request path:
+the proxy (`web/src/proxy.ts`) runs the guard in
+`web/src/lib/security/request-signature-guard.ts` on every API request,
+backed by the verifier in `web/src/lib/security/request-signature.ts`.
+It rebuilds the canonical
+request from the published signing vectors, rejects timestamps outside a
+five-minute clock-skew window, and claims each nonce once per key ID after
+the signature verifies, so forged requests cannot burn a client's nonce.
+Rejections are `401` responses with a distinct, privacy-safe `code`:
+`signature_missing`, `signature_malformed`,
+`signature_unsupported_version`, `signature_unknown_key`,
+`signature_stale_timestamp`, `signature_replayed_nonce`,
+`signature_invalid`, or `signature_unconfigured`. Hop-by-hop transport headers added by fetch runtimes
+and proxies after signing are dropped before canonicalization.
+
+Enforcement is opt-in per route and defaults to off. List route paths in
+`TALOS_REQUEST_SIGNATURE_ROUTES` (comma separated; a trailing `/*` covers a
+subtree), for example `TALOS_REQUEST_SIGNATURE_ROUTES=/api/jobs/*`. Routes
+not listed keep accepting unsigned API-key clients. On a listed route the
+`X-Talos-Key-Id` header must equal a Stellar public key registered on the
+TALOS record that the request's Bearer API key authenticates (wallet,
+creator, or agent wallet key); a self-generated keypair that is not
+registered for that caller is rejected as `signature_unknown_key`, so
+signing clients must register their signing key on their TALOS record
+before an operator enables enforcement for their routes. The verifier
+itself requires an explicit key resolver whenever enforcement is on and
+fails closed with `signature_unconfigured` without one. The default nonce
+store is process-local, so inject a durable store before enforcing across
+replicas.
+
 ## Limitations
 
 This release signs SDK HTTP requests and exposes raw
-`stellar-transaction-v1` capability for custom workflows. It does not change
+`stellar-transaction-v1` capability for custom workflows. Browser apps can sign
+requests through `WalletMessageSigner`, which wraps an injected wallet
+`signMessage`-style function (for example Freighter or Albedo) without bundling
+any wallet SDK; user rejection surfaces as a `USER_REJECTED` `SigningError`. It does not change
 the existing x402 payment-header format or silently replace the server-side
 `signPayment` endpoint. Enforcing signatures and durable replay storage are
 server rollout steps, deliberately outside this backward-compatible SDK gate.

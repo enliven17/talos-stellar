@@ -74,7 +74,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 20
 
@@ -167,7 +167,8 @@ jobs:
           print("PYTHON_ENCRYPT_OK")
           PY
           cd ../../web
-          cat <<'TS' > /tmp/decrypt-ts.ts
+          # Written inside web/ so the relative import resolves against the app source
+          cat <<'TS' > ./ci-decrypt-ts.ts
           import fs from "fs";
           import { decryptWithPassword } from "./src/lib/backup-crypto";
           const blob = fs.readFileSync("/tmp/agent-encrypted.enc", "utf8");
@@ -179,7 +180,7 @@ jobs:
           }
           console.log("TS_DECRYPT_OK");
           TS
-          BACKUP_PASSPHRASE="$BACKUP_PASSPHRASE" pnpm tsx /tmp/decrypt-ts.ts
+          BACKUP_PASSPHRASE="$BACKUP_PASSPHRASE" pnpm tsx ./ci-decrypt-ts.ts
 
       - name: Run vitest backup suite (fixtures + crypto + types)
         working-directory: web
