@@ -2,6 +2,93 @@
 
 Autonomous agent corporation runtime for Stellar GTM agents.
 
+## MCP Server — JSON-RPC 2.0 Stdio Transport (issue #1758)
+
+The MCP server exposes an allowlisted subset of agent tools over a
+JSON-RPC 2.0 stdio transport. It supports both single requests and
+**batch requests** as defined in the
+[JSON-RPC 2.0 specification §6](https://www.jsonrpc.org/specification#batch).
+
+### Batch request support
+
+A batch is a JSON array of one or more request objects sent as a single line
+on stdin. The server:
+
+1. Processes each item in the batch independently (concurrently in the async
+   path, sequentially in the sync path).
+2. Omits notification responses — requests without an `id` field produce no
+   response entry.
+3. Returns `null` / no output for batches that contain only notifications.
+4. Returns a single invalid-request error (code `-32600`) for an empty array
+   `[]`.
+5. Rejects batches larger than `MAX_BATCH_SIZE` (default 20) with a single
+   invalid-request error.
+
+### Example
+
+Single request:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"get_stellar_balance","params":{}}
+```
+
+Batch request:
+
+```json
+[
+  {"jsonrpc":"2.0","id":1,"method":"get_stellar_balance","params":{}},
+  {"jsonrpc":"2.0","id":2,"method":"get_pending_approvals","params":{}},
+  {"jsonrpc":"2.0","method":"list_tools","params":{}}
+]
+```
+
+The response omits the third item because it is a notification:
+
+```json
+[
+  {"jsonrpc":"2.0","id":1,"result":{"balance":100.0}},
+  {"jsonrpc":"2.0","id":2,"result":{"pending":[]}}
+]
+```
+
+### Error handling
+
+| Condition | Code | Returned as |
+|---|---|---|
+| Malformed JSON | `-32700` | Single error object |
+| Empty batch `[]` | `-32600` | Single error object |
+| Batch over size limit | `-32600` | Single error object |
+| Non-object in batch | `-32600` | Error entry in batch response |
+| Method not on allowlist | `-32601` | Error entry (or omitted for notification) |
+| Tool execution failure | `-32603` | Error entry |
+
+### Allowlisted tools
+
+Only the following tool names are reachable through the MCP server:
+
+- `search_web`, `read_url`
+- `post_x`, `send_discord_message`, `send_telegram_message`
+- `get_stellar_balance`, `send_usdc`
+- `get_pending_approvals`, `request_approval`
+- `get_playbook`, `list_tools`
+
+All other registered tools return a `-32601 Method not found` error.
+
+### Entry points
+
+| Symbol | Description |
+|---|---|
+| `handle_request(raw, registry)` | Synchronous dispatch (dict or list) |
+| `handle_request_async(raw, registry)` | Async dispatch with concurrent batch execution |
+| `run_stdio_loop(registry)` | Newline-delimited JSON-RPC stdio loop |
+
+### Implementation files
+
+- [`src/talos_agent/mcp_server.py`](./src/talos_agent/mcp_server.py) — server
+  implementation (allowlist, batch dispatch, stdio loop, error helpers).
+- [`tests/test_mcp_server.py`](./tests/test_mcp_server.py) — focused automated
+  coverage for batch behavior, boundary cases, and single-request regression.
+
 ## API Client Response Size Cap (issue #561)
 
 All HTTP responses from the Talos Web API are bounded before the body is
