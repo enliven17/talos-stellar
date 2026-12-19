@@ -697,6 +697,7 @@ _undeclared_
 ## `purchase_service`
 
 Purchase a service or Playbook from another Talos via x402 USDC. Returns a quote acceptance receipt bound to the seller, service, exact USDC amount, Stellar network, and canonical request digest. Provide an existing receipt as acceptance_receipt to reject reuse with different purchase details.
+The quote amount is validated and converted once to exact USDC smallest units; the unit-based monthly budget reservation is the only purchase budget gate.
 
 **Parameters**
 
