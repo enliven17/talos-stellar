@@ -12,13 +12,6 @@
 //!
 //! Rollback only moves the schema-version pointer. It does not undo data
 //! written by a forward migration.
-//!
-//! ## Read-only status
-//!
-//! [`migration_status`] returns a [`MigrationStatus`] snapshot of the three
-//! observable migration fields — schema version, lock state, and pending step
-//! — without writing any storage. It is safe to call at any time, including
-//! while a migration is in progress.
 
 #![no_std]
 
@@ -71,32 +64,6 @@ pub struct MigrationRecord {
     pub to_version: u32,
     pub applied_at: u64,
     pub rolled_back: bool,
-}
-
-/// A read-only snapshot of the migration subsystem's observable state.
-///
-/// Returned by [`migration_status`]. The fields cover the three items callers
-/// previously had no single call to read together: the current schema version,
-/// whether the migration lock is held, and the pending migration target (if
-/// any).
-///
-/// No storage is written when this struct is produced.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MigrationStatus {
-    /// The schema version currently stored on-chain, or `0` when the
-    /// migration framework has not yet been initialized.
-    pub version: u32,
-
-    /// `true` while a [`begin_migration`] call holds the lock and before
-    /// [`complete_migration`] or [`abort_migration`] releases it.
-    pub locked: bool,
-
-    /// The migration target version recorded by the most recent
-    /// [`begin_migration`] call, or `None` when no migration is in progress
-    /// and no pending step has been stored. When the lock is held this is the
-    /// version the in-progress migration intends to reach.
-    pub pending_step: Option<u32>,
 }
 
 /// Outcome of a storage-migration dry-run.
@@ -173,11 +140,19 @@ impl MigrationError {
 
 fn emit_schema_migrated(env: &Env, from_version: u32, to_version: u32) {
     let topics = (symbol_short!("sch_mig"),);
+
     env.events().publish(topics, (from_version, to_version));
 }
 
 fn emit_schema_rolled_back(env: &Env, from_version: u32, to_version: u32) {
     let topics = (symbol_short!("sch_rbk"),);
+
+    env.events().publish(topics, (from_version, to_version));
+}
+
+fn emit_schema_aborted(env: &Env, from_version: u32, to_version: u32) {
+    let topics = (symbol_short!("sch_abt"),);
+
     env.events().publish(topics, (from_version, to_version));
 }
 
@@ -419,43 +394,6 @@ pub fn schema_version(e: &Env) -> Option<u32> {
     e.storage().persistent().get(&MigrationKey::SchemaVersion)
 }
 
-/// Return a read-only snapshot of the migration subsystem's observable state.
-///
-/// This is a pure read helper: it never acquires the migration lock, never
-/// writes storage, never appends history, and never emits events. It is safe
-/// to call at any time — including while a migration is in progress.
-///
-/// # Fields
-///
-/// | Field          | Meaning |
-/// |----------------|---------|
-/// | `version`      | Current schema version (`0` when uninitialized) |
-/// | `locked`       | `true` while a [`begin_migration`] holds the lock |
-/// | `pending_step` | Target version of the in-progress or last-recorded migration step, `None` if none stored |
-///
-/// # Example
-///
-/// ```ignore
-/// let status = storage_migration::migration_status(&env);
-/// assert_eq!(status.version, 2);
-/// assert!(!status.locked);
-/// assert_eq!(status.pending_step, None);
-/// ```
-pub fn migration_status(e: &Env) -> MigrationStatus {
-    let version = schema_version(e).unwrap_or(0);
-    let locked = is_locked(e);
-    let pending_step = e
-        .storage()
-        .persistent()
-        .get(&MigrationKey::PendingStep);
-
-    MigrationStatus {
-        version,
-        locked,
-        pending_step,
-    }
-}
-
 /// Initialize the schema version.
 ///
 /// This operation is idempotent. If a schema version already exists,
@@ -475,9 +413,6 @@ pub fn initialize_schema(e: &Env, genesis: u32) {
 /// `current` is retained in the API for compatibility with existing
 /// callers, but the stored schema version is authoritative once the
 /// migration framework has been initialized.
-///
-/// Records `to` as the pending step target so [`migration_status`] can
-/// report which step is in progress.
 pub fn begin_migration(e: &Env, current: u32, from: u32, to: u32) -> Result<(), MigrationError> {
     // The stored value is authoritative.
     //
@@ -500,10 +435,9 @@ pub fn begin_migration(e: &Env, current: u32, from: u32, to: u32) -> Result<(), 
         .persistent()
         .set(&MigrationKey::MigrationLock, &true);
 
-    // Record the target so migration_status can report the pending step.
     e.storage()
         .persistent()
-        .set(&MigrationKey::PendingStep, &to);
+        .set(&MigrationKey::PendingStep, &(from, to));
 
     Ok(())
 }
@@ -512,8 +446,7 @@ pub fn begin_migration(e: &Env, current: u32, from: u32, to: u32) -> Result<(), 
 /// [`begin_migration`].
 ///
 /// The schema version is advanced, the migration lock is released,
-/// the pending step is cleared, history is appended, and the migration
-/// event is emitted.
+/// history is appended, and the migration event is emitted.
 pub fn complete_migration(e: &Env, from_version: u32, to_version: u32) {
     // Do not silently commit an invalid migration.
     //
@@ -542,10 +475,7 @@ pub fn complete_migration(e: &Env, from_version: u32, to_version: u32) {
         .persistent()
         .set(&MigrationKey::MigrationLock, &false);
 
-    // Clear the pending step now that the migration has completed.
-    e.storage()
-        .persistent()
-        .remove(&MigrationKey::PendingStep);
+    e.storage().persistent().remove(&MigrationKey::PendingStep);
 
     append_history(e, from_version, to_version, false);
 
@@ -554,17 +484,26 @@ pub fn complete_migration(e: &Env, from_version: u32, to_version: u32) {
 
 /// Abort the currently running migration.
 ///
-/// The schema version remains unchanged and the migration lock is released.
-/// The pending step is also cleared.
+/// The schema version remains unchanged, the migration lock is released, and
+/// an audit event is emitted for the aborted step.
 pub fn abort_migration(e: &Env) {
+    if !is_locked(e) {
+        panic!("No migration is currently in progress");
+    }
+
+    let (from_version, to_version): (u32, u32) = e
+        .storage()
+        .persistent()
+        .get(&MigrationKey::PendingStep)
+        .unwrap_or_else(|| panic!("Pending migration step is missing"));
+
     e.storage()
         .persistent()
         .set(&MigrationKey::MigrationLock, &false);
 
-    // Clear the pending step so migration_status reflects the aborted state.
-    e.storage()
-        .persistent()
-        .remove(&MigrationKey::PendingStep);
+    e.storage().persistent().remove(&MigrationKey::PendingStep);
+
+    emit_schema_aborted(e, from_version, to_version);
 }
 
 /// Roll the schema version back to `target`.
@@ -617,7 +556,8 @@ pub fn migration_record_at(e: &Env, index: u32) -> Option<MigrationRecord> {
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
-    use soroban_sdk::Env;
+    use soroban_sdk::testutils::Events;
+    use soroban_sdk::{Env, IntoVal};
 
     #[test]
     fn forward_step_accepts_matching_sequential_version() {
@@ -658,6 +598,7 @@ mod tests {
     #[test]
     fn rollback_accepts_target_within_depth() {
         assert_eq!(validate_rollback(3, 2, 1), Ok(()));
+
         assert_eq!(validate_rollback(3, 1, 2), Ok(()));
     }
 
@@ -730,16 +671,22 @@ mod tests {
     #[test]
     fn initialize_schema_is_idempotent() {
         let env = Env::default();
+
         let contract_id = register_test_contract(&env);
 
         env.as_contract(&contract_id, || {
             initialize_schema(&env, 1);
+
             assert_eq!(schema_version(&env), Some(1));
+
             assert_eq!(migration_history_len(&env), 1);
 
-            // Second initialization must not overwrite the existing schema version.
+            // Second initialization must not overwrite
+            // the existing schema version.
             initialize_schema(&env, 99);
+
             assert_eq!(schema_version(&env), Some(1));
+
             assert_eq!(migration_history_len(&env), 1);
         });
     }
@@ -747,23 +694,32 @@ mod tests {
     #[test]
     fn full_lifecycle_begin_complete_advances_version_and_history() {
         let env = Env::default();
+
         let contract_id = register_test_contract(&env);
 
         env.as_contract(&contract_id, || {
             initialize_schema(&env, 1);
+
             assert_eq!(schema_version(&env), Some(1));
+
             assert_eq!(migration_history_len(&env), 1);
 
             begin_migration(&env, 1, 1, 2).unwrap();
+
             complete_migration(&env, 1, 2);
 
             assert_eq!(schema_version(&env), Some(2));
+
             assert_eq!(migration_history_len(&env), 2);
+
             assert!(!is_locked(&env));
 
             let record = migration_record_at(&env, 1).unwrap();
+
             assert_eq!(record.from_version, 1);
+
             assert_eq!(record.to_version, 2);
+
             assert!(!record.rolled_back);
         });
     }
@@ -771,13 +727,14 @@ mod tests {
     #[test]
     fn begin_rejects_stale_caller_version() {
         let env = Env::default();
+
         let contract_id = register_test_contract(&env);
 
         env.as_contract(&contract_id, || {
             initialize_schema(&env, 2);
 
             assert_eq!(
-                begin_migration(&env, 1, 1, 2),
+                begin_migration(&env, 1, 1, 2,),
                 Err(MigrationError::OutOfOrder)
             );
 
@@ -788,6 +745,7 @@ mod tests {
     #[test]
     fn concurrent_begin_is_rejected_until_completed_or_aborted() {
         let env = Env::default();
+
         let contract_id = register_test_contract(&env);
 
         env.as_contract(&contract_id, || {
@@ -796,35 +754,80 @@ mod tests {
             begin_migration(&env, 1, 1, 2).unwrap();
 
             assert_eq!(
-                begin_migration(&env, 1, 1, 2),
+                begin_migration(&env, 1, 1, 2,),
                 Err(MigrationError::MigrationInProgress)
             );
 
             abort_migration(&env);
+
             assert_eq!(schema_version(&env), Some(1));
 
             begin_migration(&env, 1, 1, 2).unwrap();
+
             complete_migration(&env, 1, 2);
+
             assert_eq!(schema_version(&env), Some(2));
         });
     }
 
     #[test]
+    fn abort_releases_lock_emits_pending_step_and_preserves_schema_version() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || {
+            initialize_schema(&env, 1);
+            begin_migration(&env, 1, 1, 3).unwrap();
+
+            abort_migration(&env);
+
+            assert_eq!(schema_version(&env), Some(1));
+            assert!(!is_locked(&env));
+
+            let expected_events = soroban_sdk::vec![
+                &env,
+                (
+                    contract_id.clone(),
+                    soroban_sdk::vec![&env, symbol_short!("sch_abt").into_val(&env)],
+                    (1u32, 3u32).into_val(&env),
+                )
+            ];
+            assert_eq!(env.events().all(), expected_events);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "No migration is currently in progress")]
+    fn abort_without_lock_panics() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || abort_migration(&env));
+    }
+
+    #[test]
     fn rollback_then_reapply_round_trips() {
         let env = Env::default();
+
         let contract_id = register_test_contract(&env);
 
         env.as_contract(&contract_id, || {
             initialize_schema(&env, 1);
 
             begin_migration(&env, 1, 1, 2).unwrap();
+
             complete_migration(&env, 1, 2);
+
             rollback(&env, 2, 1, 1).unwrap();
+
             assert_eq!(schema_version(&env), Some(1));
 
             begin_migration(&env, 1, 1, 2).unwrap();
+
             complete_migration(&env, 1, 2);
+
             assert_eq!(schema_version(&env), Some(2));
+
             assert_eq!(migration_history_len(&env), 4);
         });
     }
@@ -832,128 +835,15 @@ mod tests {
     #[test]
     fn rollback_rejects_stale_caller_version() {
         let env = Env::default();
+
         let contract_id = register_test_contract(&env);
 
         env.as_contract(&contract_id, || {
             initialize_schema(&env, 3);
 
-            assert_eq!(rollback(&env, 2, 1, 1), Err(MigrationError::OutOfOrder));
+            assert_eq!(rollback(&env, 2, 1, 1,), Err(MigrationError::OutOfOrder));
+
             assert_eq!(schema_version(&env), Some(3));
-        });
-    }
-
-    // ── migration_status tests ───────────────────────────────────────────────
-
-    /// Before anything, status returns zeroed fields and no pending step.
-    #[test]
-    fn migration_status_uninitialized_returns_zeroed_fields() {
-        let env = Env::default();
-        let contract_id = register_test_contract(&env);
-
-        env.as_contract(&contract_id, || {
-            let status = migration_status(&env);
-            assert_eq!(status.version, 0);
-            assert!(!status.locked);
-            assert_eq!(status.pending_step, None);
-        });
-    }
-
-    /// After initialize_schema, version is set, locked is false, no pending step.
-    #[test]
-    fn migration_status_after_initialize_reflects_genesis_version() {
-        let env = Env::default();
-        let contract_id = register_test_contract(&env);
-
-        env.as_contract(&contract_id, || {
-            initialize_schema(&env, 3);
-
-            let status = migration_status(&env);
-            assert_eq!(status.version, 3);
-            assert!(!status.locked);
-            assert_eq!(status.pending_step, None);
-        });
-    }
-
-    /// While a migration is in progress, locked is true and pending_step holds
-    /// the target version.
-    #[test]
-    fn migration_status_while_locked_reports_lock_and_pending_step() {
-        let env = Env::default();
-        let contract_id = register_test_contract(&env);
-
-        env.as_contract(&contract_id, || {
-            initialize_schema(&env, 1);
-            begin_migration(&env, 1, 1, 2).unwrap();
-
-            let status = migration_status(&env);
-            assert_eq!(status.version, 1); // version hasn't advanced yet
-            assert!(status.locked);
-            assert_eq!(status.pending_step, Some(2));
-        });
-    }
-
-    /// After complete_migration, locked is false, pending_step is cleared, and
-    /// version has advanced.
-    #[test]
-    fn migration_status_after_complete_clears_lock_and_pending_step() {
-        let env = Env::default();
-        let contract_id = register_test_contract(&env);
-
-        env.as_contract(&contract_id, || {
-            initialize_schema(&env, 1);
-            begin_migration(&env, 1, 1, 2).unwrap();
-            complete_migration(&env, 1, 2);
-
-            let status = migration_status(&env);
-            assert_eq!(status.version, 2);
-            assert!(!status.locked);
-            assert_eq!(status.pending_step, None);
-        });
-    }
-
-    /// After abort_migration, locked is false, pending_step is cleared, and
-    /// version remains unchanged.
-    #[test]
-    fn migration_status_after_abort_clears_lock_and_pending_step() {
-        let env = Env::default();
-        let contract_id = register_test_contract(&env);
-
-        env.as_contract(&contract_id, || {
-            initialize_schema(&env, 1);
-            begin_migration(&env, 1, 1, 2).unwrap();
-            abort_migration(&env);
-
-            let status = migration_status(&env);
-            assert_eq!(status.version, 1); // version unchanged
-            assert!(!status.locked);
-            assert_eq!(status.pending_step, None);
-        });
-    }
-
-    /// migration_status is strictly read-only: calling it does not alter
-    /// version, lock state, history length, or the pending step key.
-    #[test]
-    fn migration_status_does_not_write_storage() {
-        let env = Env::default();
-        let contract_id = register_test_contract(&env);
-
-        env.as_contract(&contract_id, || {
-            initialize_schema(&env, 1);
-            begin_migration(&env, 1, 1, 2).unwrap();
-
-            // Snapshot state before the read.
-            let v_before = schema_version(&env);
-            let locked_before = is_locked(&env);
-            let hist_before = migration_history_len(&env);
-
-            // Read status — must not mutate anything.
-            let _status = migration_status(&env);
-
-            assert_eq!(schema_version(&env), v_before);
-            assert_eq!(is_locked(&env), locked_before);
-            assert_eq!(migration_history_len(&env), hist_before);
-            // Lock is still held after the read.
-            assert!(is_locked(&env));
         });
     }
 
@@ -1250,5 +1140,256 @@ mod tests {
             assert!(!plan.applicable);
             assert_eq!(plan.error(), Some(MigrationError::OutOfOrder));
         });
+    }
+
+    // ── Budget regression gates (#610) ───────────────────────────────────────
+    //
+    // storage_migration is a library crate (no contract struct), so calls run
+    // through `env.as_contract(&contract_id, || { … })`.  Budget tracking is
+    // still active in this mode and measures real host resource consumption.
+    // Ceilings are loose regression sentinels; WASM costs will be higher.
+
+    const BUDGET_CPU_INITIALIZE_SCHEMA: u64 = 300_000;
+    const BUDGET_MEM_INITIALIZE_SCHEMA: u64 = 60_000;
+
+    const BUDGET_CPU_BEGIN_MIGRATION: u64 = 300_000;
+    const BUDGET_MEM_BEGIN_MIGRATION: u64 = 60_000;
+
+    const BUDGET_CPU_COMPLETE_MIGRATION: u64 = 400_000;
+    const BUDGET_MEM_COMPLETE_MIGRATION: u64 = 80_000;
+
+    const BUDGET_CPU_DRY_RUN: u64 = 200_000;
+    const BUDGET_MEM_DRY_RUN: u64 = 40_000;
+
+    #[test]
+    fn budget_initialize_schema_within_limits() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || {
+            env.budget().reset_default();
+            initialize_schema(&env, 1);
+        });
+
+        let cpu = env.budget().cpu_instruction_cost();
+        let mem = env.budget().memory_bytes_cost();
+        assert!(
+            cpu < BUDGET_CPU_INITIALIZE_SCHEMA,
+            "initialize_schema CPU {} exceeded ceiling {}",
+            cpu,
+            BUDGET_CPU_INITIALIZE_SCHEMA,
+        );
+        assert!(
+            mem < BUDGET_MEM_INITIALIZE_SCHEMA,
+            "initialize_schema memory {} exceeded ceiling {}",
+            mem,
+            BUDGET_MEM_INITIALIZE_SCHEMA,
+        );
+    }
+
+    #[test]
+    fn budget_begin_migration_within_limits() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || {
+            initialize_schema(&env, 1);
+
+            env.budget().reset_default();
+            let result = begin_migration(&env, 1, 1, 2);
+            assert_eq!(result, Ok(()));
+        });
+
+        let cpu = env.budget().cpu_instruction_cost();
+        let mem = env.budget().memory_bytes_cost();
+        assert!(
+            cpu < BUDGET_CPU_BEGIN_MIGRATION,
+            "begin_migration CPU {} exceeded ceiling {}",
+            cpu,
+            BUDGET_CPU_BEGIN_MIGRATION,
+        );
+        assert!(
+            mem < BUDGET_MEM_BEGIN_MIGRATION,
+            "begin_migration memory {} exceeded ceiling {}",
+            mem,
+            BUDGET_MEM_BEGIN_MIGRATION,
+        );
+    }
+
+    #[test]
+    fn budget_complete_migration_within_limits() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || {
+            initialize_schema(&env, 1);
+            assert_eq!(begin_migration(&env, 1, 1, 2), Ok(()));
+
+            env.budget().reset_default();
+            complete_migration(&env, 1, 2);
+        });
+
+        let cpu = env.budget().cpu_instruction_cost();
+        let mem = env.budget().memory_bytes_cost();
+        assert!(
+            cpu < BUDGET_CPU_COMPLETE_MIGRATION,
+            "complete_migration CPU {} exceeded ceiling {}",
+            cpu,
+            BUDGET_CPU_COMPLETE_MIGRATION,
+        );
+        assert!(
+            mem < BUDGET_MEM_COMPLETE_MIGRATION,
+            "complete_migration memory {} exceeded ceiling {}",
+            mem,
+            BUDGET_MEM_COMPLETE_MIGRATION,
+        );
+    }
+
+    #[test]
+    fn budget_dry_run_within_limits() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || {
+            initialize_schema(&env, 1);
+
+            env.budget().reset_default();
+            let plan = dry_run(&env, 1, 1, 2);
+            assert!(plan.applicable);
+        });
+
+        let cpu = env.budget().cpu_instruction_cost();
+        let mem = env.budget().memory_bytes_cost();
+        assert!(
+            cpu < BUDGET_CPU_DRY_RUN,
+            "dry_run CPU {} exceeded ceiling {}",
+            cpu,
+            BUDGET_CPU_DRY_RUN,
+        );
+        assert!(
+            mem < BUDGET_MEM_DRY_RUN,
+            "dry_run memory {} exceeded ceiling {}",
+            mem,
+            BUDGET_MEM_DRY_RUN,
+        );
+    }
+
+    /// Boundary: dry_run on an already-up-to-date schema reports a no-op
+    /// and must be just as cheap as a regular dry_run.
+    #[test]
+    fn budget_dry_run_up_to_date_within_limits() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || {
+            initialize_schema(&env, 2);
+
+            env.budget().reset_default();
+            let plan = dry_run(&env, 2, 2, 2);
+            assert!(plan.up_to_date);
+            assert!(plan.applicable);
+        });
+
+        let cpu = env.budget().cpu_instruction_cost();
+        let mem = env.budget().memory_bytes_cost();
+        assert!(
+            cpu < BUDGET_CPU_DRY_RUN,
+            "dry_run (up-to-date) CPU {} exceeded ceiling {}",
+            cpu,
+            BUDGET_CPU_DRY_RUN,
+        );
+        assert!(
+            mem < BUDGET_MEM_DRY_RUN,
+            "dry_run (up-to-date) memory {} exceeded ceiling {}",
+            mem,
+            BUDGET_MEM_DRY_RUN,
+        );
+    }
+
+    /// Negative: begin_migration with a mismatched `from` version must be
+    /// rejected cheaply — the early-exit path costs less than a full migration.
+    #[test]
+    fn budget_begin_migration_out_of_order_rejected_cheaply() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || {
+            initialize_schema(&env, 1);
+
+            env.budget().reset_default();
+            let result = begin_migration(&env, 1, 3, 4); // from=3 but stored=1
+            assert_eq!(result, Err(MigrationError::OutOfOrder));
+        });
+
+        let cpu = env.budget().cpu_instruction_cost();
+        let mem = env.budget().memory_bytes_cost();
+        assert!(
+            cpu < BUDGET_CPU_BEGIN_MIGRATION,
+            "rejected begin_migration CPU {} exceeded ceiling {}",
+            cpu,
+            BUDGET_CPU_BEGIN_MIGRATION,
+        );
+        assert!(
+            mem < BUDGET_MEM_BEGIN_MIGRATION,
+            "rejected begin_migration memory {} exceeded ceiling {}",
+            mem,
+            BUDGET_MEM_BEGIN_MIGRATION,
+        );
+    }
+
+    #[test]
+    fn budget_dry_run_to_within_limits() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || {
+            initialize_schema(&env, 1);
+
+            env.budget().reset_default();
+            let plan = dry_run_to(&env, 1, 2, 3);
+            assert!(plan.applicable);
+        });
+
+        let cpu = env.budget().cpu_instruction_cost();
+        let mem = env.budget().memory_bytes_cost();
+        assert!(
+            cpu < BUDGET_CPU_DRY_RUN,
+            "dry_run_to CPU {} exceeded ceiling {}",
+            cpu,
+            BUDGET_CPU_DRY_RUN,
+        );
+        assert!(
+            mem < BUDGET_MEM_DRY_RUN,
+            "dry_run_to memory {} exceeded ceiling {}",
+            mem,
+            BUDGET_MEM_DRY_RUN,
+        );
+    }
+
+    #[test]
+    fn budget_validate_migration_target_within_limits() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || {
+            env.budget().reset_default();
+            let result = validate_migration_target(1, 2, 3);
+            assert_eq!(result, Ok(()));
+        });
+
+        let cpu = env.budget().cpu_instruction_cost();
+        let mem = env.budget().memory_bytes_cost();
+        assert!(
+            cpu < BUDGET_CPU_DRY_RUN,
+            "validate_migration_target CPU {} exceeded ceiling {}",
+            cpu,
+            BUDGET_CPU_DRY_RUN,
+        );
+        assert!(
+            mem < BUDGET_MEM_DRY_RUN,
+            "validate_migration_target memory {} exceeded ceiling {}",
+            mem,
+            BUDGET_MEM_DRY_RUN,
+        );
     }
 }

@@ -45,15 +45,22 @@ CHROME_ARGS = [
 ]
 
 # Suppress Stagehand SEA server logs by redirecting stdout/stderr
+
+
 def _quiet_sea_server():
     try:
         import subprocess as _sp
+
         _orig_popen = _sp.Popen
 
         class _QuietPopen(_orig_popen):
             def __init__(self, *args, **kwargs):
                 cmd = args[0] if args else kwargs.get("args", [])
-                if isinstance(cmd, list) and len(cmd) == 1 and "stagehand" in str(cmd[0]).lower():
+                if (
+                    isinstance(cmd, list)
+                    and len(cmd) == 1
+                    and "stagehand" in str(cmd[0]).lower()
+                ):
                     kwargs["stdout"] = subprocess.DEVNULL
                     kwargs["stderr"] = subprocess.DEVNULL
                 super().__init__(*args, **kwargs)
@@ -61,6 +68,7 @@ def _quiet_sea_server():
         _sp.Popen = _QuietPopen
     except Exception:
         pass
+
 
 _quiet_sea_server()
 
@@ -95,11 +103,14 @@ class BrowserSession:
             )
             session = client.sessions.start(
                 model_name="gpt-4o",
-                browser={"type": "local", "launchOptions": {
-                    "headless": headless,
-                    "userDataDir": CHROME_PROFILE_DIR,
-                    "args": CHROME_ARGS,
-                }},
+                browser={
+                    "type": "local",
+                    "launchOptions": {
+                        "headless": headless,
+                        "userDataDir": CHROME_PROFILE_DIR,
+                        "args": CHROME_ARGS,
+                    },
+                },
             )
             session_id = session.id if hasattr(session, "id") else str(session)
             return client, session_id
@@ -123,6 +134,7 @@ class BrowserSession:
 
         for attempt in range(1, MAX_RECONNECT_ATTEMPTS + 1):
             try:
+
                 def _reconnect():
                     client = Stagehand(
                         server="local",
@@ -130,11 +142,14 @@ class BrowserSession:
                     )
                     session = client.sessions.start(
                         model_name="gpt-4o",
-                        browser={"type": "local", "launchOptions": {
-                            "headless": headless,
-                            "userDataDir": CHROME_PROFILE_DIR,
-                            "args": CHROME_ARGS,
-                        }},
+                        browser={
+                            "type": "local",
+                            "launchOptions": {
+                                "headless": headless,
+                                "userDataDir": CHROME_PROFILE_DIR,
+                                "args": CHROME_ARGS,
+                            },
+                        },
                     )
                     session_id = session.id if hasattr(session, "id") else str(session)
                     return client, session_id
@@ -143,7 +158,9 @@ class BrowserSession:
                 self._client = client
                 self._session_id = session_id
                 self._closed = False
-                console.print(f"[green]Browser reconnected (attempt {attempt}).[/green]")
+                console.print(
+                    f"[green]Browser reconnected (attempt {attempt}).[/green]"
+                )
                 return
             except Exception as e:
                 console.print(f"[red]Reconnect attempt {attempt} failed: {e}[/red]")
@@ -165,18 +182,25 @@ class BrowserSession:
         """Get the CDP websocket URL from the Stagehand SEA server."""
         try:
             import httpx
+
             sea = self._client._sea_server
             if sea and sea.base_url:
                 r = httpx.get(f"{sea.base_url}/v1/sessions/{self._session_id}")
                 if r.status_code == 200:
                     data = r.json()
-                    return data.get("cdpUrl") or data.get("wsUrl") or data.get("debuggerUrl")
+                    return (
+                        data.get("cdpUrl")
+                        or data.get("wsUrl")
+                        or data.get("debuggerUrl")
+                    )
         except Exception:
             pass
         return None
 
     async def goto(self, url: str) -> None:
-        await asyncio.to_thread(self._client.sessions.navigate, self._session_id, url=url)
+        await asyncio.to_thread(
+            self._client.sessions.navigate, self._session_id, url=url
+        )
 
     async def act(self, instruction: str) -> str:
         result = await asyncio.to_thread(
@@ -184,7 +208,9 @@ class BrowserSession:
         )
         return str(result)
 
-    async def extract(self, instruction: str, schema: dict | None = None) -> dict | list:
+    async def extract(
+        self, instruction: str, schema: dict | None = None
+    ) -> dict | list:
         kwargs: dict = {"instruction": instruction}
         if schema:
             kwargs["schema"] = schema
@@ -199,8 +225,10 @@ class BrowserSession:
 
     async def keyboard_type(self, text: str) -> None:
         """Type text using Playwright keyboard (bypasses Stagehand LLM)."""
+
         def _type():
             from playwright.sync_api import sync_playwright
+
             cdp_url = self._get_cdp_url()
             if cdp_url:
                 pw = sync_playwright().start()
@@ -209,12 +237,15 @@ class BrowserSession:
                 page.keyboard.type(text, delay=30)
                 browser.close()
                 pw.stop()
+
         await asyncio.to_thread(_type)
 
     async def keyboard_press(self, key: str) -> None:
         """Press a key combo using Playwright keyboard (bypasses Stagehand LLM)."""
+
         def _press():
             from playwright.sync_api import sync_playwright
+
             cdp_url = self._get_cdp_url()
             if cdp_url:
                 pw = sync_playwright().start()
@@ -223,14 +254,71 @@ class BrowserSession:
                 page.keyboard.press(key)
                 browser.close()
                 pw.stop()
+
         await asyncio.to_thread(_press)
 
     async def url(self) -> str:
         return ""
 
-    async def close(self) -> None:
+    async def close(self) -> dict:
+        """End the Stagehand session. Idempotent and privacy-safe.
+
+        Returns a small status dict suitable for operators/tests. Never includes
+        session payloads, cookies, profile paths, or API keys.
+        """
+        if self._closed:
+            return {
+                "status": "already_closed",
+                "session_present": bool(self._session_id),
+            }
+
         self._closed = True
+        session_id = self._session_id
+        ended = False
+        error_type: str | None = None
+
+        if not session_id:
+            # Missing / malformed session — treat as clean so callers can proceed.
+            self._session_id = ""
+            return {
+                "status": "closed",
+                "session_present": False,
+                "ended": False,
+                "reason": "missing_session_id",
+            }
+
         try:
-            await asyncio.to_thread(self._client.sessions.end, self._session_id)
-        except Exception:
-            pass
+            await asyncio.to_thread(self._client.sessions.end, session_id)
+            ended = True
+        except Exception as exc:
+            # Dependency failure (Stagehand down, already-ended, network): still
+            # mark closed locally so cancellation paths cannot leak a live handle.
+            error_type = type(exc).__name__
+            console.print(
+                f"[yellow]Browser session end failed during close "
+                f"({error_type}); marking closed locally.[/yellow]"
+            )
+
+        self._session_id = ""
+        return {
+            "status": "closed",
+            "session_present": True,
+            "ended": ended,
+            "error_type": error_type,
+        }
+
+    async def cleanup_on_cancellation(self) -> dict:
+        """Tear down the browser session after task/job cancellation.
+
+        Safe to call multiple times and from concurrent cancel paths. Errors are
+        explicit and privacy-safe — no secrets, seeds, or media are logged.
+        """
+        if self._closed and not self._session_id:
+            return {
+                "status": "already_cleaned",
+                "closed": True,
+            }
+
+        result = await self.close()
+        result["cleanup"] = "cancellation"
+        return result
