@@ -338,18 +338,17 @@ async function _POST(
           TransactionBuilder,
           Operation,
           BASE_FEE,
-          Networks,
           Horizon,
         } = await import("@stellar/stellar-sdk");
 
         const operatorKeypair = Keypair.fromSecret(operatorSecret);
-        const server = new Horizon.Server("https://horizon-testnet.stellar.org");
+        const server = new Horizon.Server(process.env.STELLAR_HORIZON_URL ?? "https://horizon-testnet.stellar.org");
         const operatorAccount = await server.loadAccount(operatorKeypair.publicKey());
         const mitosAsset = new Asset(mitosCode, mitosIssuer);
 
         const mitosTx = new TransactionBuilder(operatorAccount, {
           fee: BASE_FEE,
-          networkPassphrase: Networks.TESTNET,
+          networkPassphrase: getNetworkPassphrase(),
         })
           .addOperation(
             Operation.payment({
