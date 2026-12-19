@@ -72,6 +72,15 @@ export const en = {
       copied: "Copied!",
       viewTalos: "View TALOS →",
     },
+    exitGuard: {
+      title: "Leave the TALOS launch flow?",
+      deploying:
+        "Your TALOS deployment is still in progress. The wallet-signed Soroban registration, agent identity registration, and database save cannot be resumed from another page.",
+      apiKey:
+        "Your agent API key is shown only once on this genesis screen. If you leave before copying it, it cannot be recovered.",
+      guidance:
+        "Stay on this page until the deployment finishes and you have copied the API key.",
+    },
     product: {
       title: "Product Input",
       description:
