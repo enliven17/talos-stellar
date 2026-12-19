@@ -600,9 +600,10 @@ describe("InMemoryIdempotencyStore", () => {
 
   it("evicts oldest entries when maxEntries is exceeded", () => {
     const store = new InMemoryIdempotencyStore<string>({ maxEntries: 2 });
-    store.set("a", { key: "a", response: "1", createdAt: 1 });
-    store.set("b", { key: "b", response: "2", createdAt: 2 });
-    store.set("c", { key: "c", response: "3", createdAt: 3 });
+    const now = Date.now();
+    store.set("a", { key: "a", response: "1", createdAt: now });
+    store.set("b", { key: "b", response: "2", createdAt: now });
+    store.set("c", { key: "c", response: "3", createdAt: now });
 
     expect(store.get("a")).toBeUndefined();
     expect(store.get("b")?.response).toBe("2");
@@ -612,11 +613,12 @@ describe("InMemoryIdempotencyStore", () => {
 
   it("refreshes an existing key without evicting other live entries", () => {
     const store = new InMemoryIdempotencyStore<string>({ maxEntries: 2 });
-    store.set("a", { key: "a", response: "1", createdAt: 1 });
-    store.set("b", { key: "b", response: "2", createdAt: 2 });
+    const now = Date.now();
+    store.set("a", { key: "a", response: "1", createdAt: now });
+    store.set("b", { key: "b", response: "2", createdAt: now });
     // Update "a" (existing key) — should not evict "b"
-    store.set("a", { key: "a", response: "1b", createdAt: 3 });
-    store.set("c", { key: "c", response: "3", createdAt: 4 });
+    store.set("a", { key: "a", response: "1b", createdAt: now });
+    store.set("c", { key: "c", response: "3", createdAt: now });
 
     expect(store.get("b")).toBeUndefined();
     expect(store.get("a")?.response).toBe("1b");
@@ -648,8 +650,9 @@ describe("createIdempotencyStore", () => {
 
   it("forwards maxEntries option", () => {
     const store = createIdempotencyStore<string>({ maxEntries: 1 });
-    store.set("a", { key: "a", response: "1", createdAt: 1 });
-    store.set("b", { key: "b", response: "2", createdAt: 2 });
+    const now = Date.now();
+    store.set("a", { key: "a", response: "1", createdAt: now });
+    store.set("b", { key: "b", response: "2", createdAt: now });
     expect(store.get("a")).toBeUndefined();
     expect(store.get("b")?.response).toBe("2");
   });
