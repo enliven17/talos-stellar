@@ -1,5 +1,14 @@
 This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
 
+## Internationalization
+
+Add visible page copy to the relevant section of `src/lib/i18n/messages/en.ts`
+and read it with `useTranslation()` in client components or
+`getServerTranslations()` in server components. Use `{name}` placeholders with
+the translator's parameter object for dynamic values. The `test` locale prefixes
+the English catalogue automatically; add a focused test that renders or
+translates the new keys in that locale.
+
 ## Activity API
 
 `GET /api/activity` returns the activity summary and a page of commerce transactions:
