@@ -6,6 +6,7 @@ import { tlsTalos, tlsCommerceServices, tlsCommerceJobs, tlsRevenues } from "@/d
 import { eq, and } from "drizzle-orm";
 import { fulfillInstant } from "@/lib/fulfillment";
 import { OPERATOR_PUBLIC_KEY, USDC_ISSUER } from "@/lib/stellar-config";
+import { getNetworkPassphrase } from "@/lib/stellar";
 import { ingestJobToLedger } from "@/lib/reputation-ledger";
 
 /**
@@ -68,14 +69,30 @@ function idempotentResponse(
   return res;
 }
 
+/** Thrown when the XDR cannot be decoded with the configured network passphrase. */
+class NetworkPassphraseMismatchError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NetworkPassphraseMismatchError";
+  }
+}
+
 async function submitAndVerifyPayment(
   signedXdr: string,
   expectedAmount: string,
   expectedRecipient: string,
 ): Promise<{ txHash: string }> {
-  const { TransactionBuilder, Horizon, Networks, Asset } = await import("@stellar/stellar-sdk");
-  const server = new Horizon.Server("https://horizon-testnet.stellar.org");
-  const tx = TransactionBuilder.fromXDR(signedXdr, Networks.TESTNET);
+  const { TransactionBuilder, Horizon, Asset } = await import("@stellar/stellar-sdk");
+  const networkPassphrase = getNetworkPassphrase();
+  const server = new Horizon.Server(process.env.STELLAR_HORIZON_URL ?? "https://horizon-testnet.stellar.org");
+  let tx: ReturnType<typeof TransactionBuilder.fromXDR>;
+  try {
+    tx = TransactionBuilder.fromXDR(signedXdr, networkPassphrase);
+  } catch {
+    throw new NetworkPassphraseMismatchError(
+      "Transaction was signed for a different network. Check STELLAR_NETWORK configuration.",
+    );
+  }
   const result = await server.submitTransaction(tx);
   const txHash = result.hash;
 
@@ -250,6 +267,9 @@ export async function POST(
       try {
         ({ txHash } = await submitAndVerifyPayment(signedXdr, String(service.price), recipient));
       } catch (err: unknown) {
+        if (err instanceof NetworkPassphraseMismatchError) {
+          return Response.json({ error: err.message }, { status: 400 });
+        }
         return Response.json({ error: err instanceof Error ? err.message : "Payment submission failed" }, { status: 402 });
       }
     } else {
