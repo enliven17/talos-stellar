@@ -20,6 +20,8 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
+from talos_agent.sql_identifiers import quote_identifier
+
 
 class RecordClass(str, Enum):
     """Broad categorization of agent state records."""
@@ -63,12 +65,15 @@ class StateRetentionPreviewReport:
     as_of: str
     summary_by_class: dict[str, dict[str, Any]] = field(default_factory=dict)
     tables: list[TableRetentionPreview] = field(default_factory=list)
+    # Table name -> error type for tables that could not be read.
+    skipped_tables: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "as_of": self.as_of,
             "summary_by_class": self.summary_by_class,
             "tables": [t.to_dict() for t in self.tables],
+            "skipped_tables": dict(self.skipped_tables),
         }
 
 
@@ -132,8 +137,10 @@ def preview_table_retention(
             retention_policy=retention_policy,
         )
 
+    table_sql = quote_identifier(table)
+
     # Total rows count
-    total_row = cur.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()
+    total_row = cur.execute(f"SELECT COUNT(*) FROM {table_sql}").fetchone()
     total_count = int(total_row[0]) if total_row else 0
 
     if total_count == 0:
@@ -147,8 +154,11 @@ def preview_table_retention(
         )
 
     # Check whether table has the specified date_column
-    col_names = [r[1] for r in cur.execute(f'PRAGMA table_info("{table}")').fetchall()]
+    col_names = [
+        r[1] for r in cur.execute(f"PRAGMA table_info({table_sql})").fetchall()
+    ]
     actual_date_col = date_column if date_column and date_column in col_names else None
+    date_sql = quote_identifier(actual_date_col) if actual_date_col else ""
 
     candidate_count = 0
     oldest_candidate: str | None = None
@@ -157,8 +167,8 @@ def preview_table_retention(
     if cutoff_iso and actual_date_col:
         # Age-based candidates
         res = cur.execute(
-            f'SELECT COUNT(*), MIN("{actual_date_col}"), MAX("{actual_date_col}") '
-            f'FROM "{table}" WHERE "{actual_date_col}" < ?',
+            f"SELECT COUNT(*), MIN({date_sql}), MAX({date_sql}) "
+            f"FROM {table_sql} WHERE {date_sql} < ?",
             (cutoff_iso,),
         ).fetchone()
         candidate_count = int(res[0]) if res and res[0] is not None else 0
@@ -169,9 +179,9 @@ def preview_table_retention(
         excess = total_count - max_count
         candidate_count = excess
         res = cur.execute(
-            f'SELECT MIN("{actual_date_col}"), MAX("{actual_date_col}") FROM ('
-            f'  SELECT "{actual_date_col}" FROM "{table}" '
-            f'  ORDER BY "{actual_date_col}" ASC LIMIT ?'
+            f"SELECT MIN({date_sql}), MAX({date_sql}) FROM ("
+            f"  SELECT {date_sql} FROM {table_sql} "
+            f"  ORDER BY {date_sql} ASC LIMIT ?"
             f")",
             (excess,),
         ).fetchone()
@@ -181,7 +191,7 @@ def preview_table_retention(
         # No cutoff/count condition evaluated, report overall table date boundaries as candidate boundaries
         if actual_date_col:
             res = cur.execute(
-                f'SELECT MIN("{actual_date_col}"), MAX("{actual_date_col}") FROM "{table}"'
+                f"SELECT MIN({date_sql}), MAX({date_sql}) FROM {table_sql}"
             ).fetchone()
             oldest_candidate = str(res[0]) if res and res[0] is not None else None
             newest_candidate = str(res[1]) if res and res[1] is not None else None
@@ -208,6 +218,9 @@ def preview_state_retention(
 ) -> StateRetentionPreviewReport:
     """Generate a full local state retention preview separated by record class.
 
+    A table that cannot be read is listed in ``skipped_tables`` with the error
+    type, so one unreadable table does not hide the rest of the report.
+
     Args:
         conn: Open SQLite connection.
         record_class_filter: Optional filter to report only a specific RecordClass.
@@ -222,6 +235,7 @@ def preview_state_retention(
     )
 
     table_previews: list[TableRetentionPreview] = []
+    skipped_tables: dict[str, str] = {}
     summary_by_class: dict[str, dict[str, Any]] = {
         rc.value: {
             "record_class": rc.value,
@@ -259,14 +273,18 @@ def preview_state_retention(
         if target_class and rc != target_class:
             continue
 
-        preview = preview_table_retention(
-            conn=conn,
-            table=tbl,
-            record_class=rc,
-            date_column=date_col,
-            retention_policy=policy,
-            cutoff_iso=cutoff_iso,
-        )
+        try:
+            preview = preview_table_retention(
+                conn=conn,
+                table=tbl,
+                record_class=rc,
+                date_column=date_col,
+                retention_policy=policy,
+                cutoff_iso=cutoff_iso,
+            )
+        except (sqlite3.Error, ValueError) as exc:
+            skipped_tables[tbl] = type(exc).__name__
+            continue
         table_previews.append(preview)
 
         # Update summary for this class
@@ -292,4 +310,5 @@ def preview_state_retention(
         as_of=ref_time.isoformat(),
         summary_by_class=summary_by_class,
         tables=table_previews,
+        skipped_tables=skipped_tables,
     )
