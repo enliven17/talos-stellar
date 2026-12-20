@@ -68,7 +68,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  SBOM_REF_NAME: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref_name }}
   SBOM_FORMAT_VERSION: "1.0.0"
   PROVENANCE_SLSA_LEVEL: "L3"
   RETENTION_DAYS: 90
@@ -245,7 +244,9 @@ jobs:
           mkdir -p "$OUT_DIR"
           TS="$(date -u +%Y%m%d-%H%M%S)"
           SHA="${GITHUB_SHA:0:7}"
-          BASE="${OUT_DIR}/talos-sdk-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}-$TS"
+          # PR refs look like "123/merge"; a slash would turn the file name into a missing directory
+          REF_SLUG="$(printf '%s' "${GITHUB_REF_NAME:-$SHA}" | tr '/' '-')"
+          BASE="${OUT_DIR}/talos-sdk-${REF_SLUG}-$TS"
 
           cd "${{ github.workspace }}/packages/sdk"
 
@@ -277,7 +278,7 @@ jobs:
             }
 
           echo "cdx-json=${BASE}.cdx.json" >> "$GITHUB_OUTPUT"
-          echo "cdx-name=talos-sdk-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}-$TS" >> "$GITHUB_OUTPUT"
+          echo "cdx-name=talos-sdk-${REF_SLUG}-$TS" >> "$GITHUB_OUTPUT"
 
       - name: Validate CycloneDX SBOM
         shell: bash
@@ -304,7 +305,8 @@ jobs:
           mkdir -p "$OUT_DIR"
           TS="$(date -u +%Y%m%d-%H%M%S)"
           SHA="${GITHUB_SHA:0:7}"
-          BASE="${OUT_DIR}/talos-sdk-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}-$TS"
+          REF_SLUG="$(printf '%s' "${GITHUB_REF_NAME:-$SHA}" | tr '/' '-')"
+          BASE="${OUT_DIR}/talos-sdk-${REF_SLUG}-$TS"
 
           cd "${{ github.workspace }}/packages/sdk"
           node -e "
@@ -410,7 +412,8 @@ jobs:
           mkdir -p "$OUT_DIR"
           TS="$(date -u +%Y%m%d-%H%M%S)"
           SHA="${GITHUB_SHA:0:7}"
-          BASE="${OUT_DIR}/talos-sdk-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}-$TS"
+          REF_SLUG="$(printf '%s' "${GITHUB_REF_NAME:-$SHA}" | tr '/' '-')"
+          BASE="${OUT_DIR}/talos-sdk-${REF_SLUG}-$TS"
 
           node -e "
             const fs=require('fs');
@@ -481,9 +484,10 @@ jobs:
         shell: bash
         run: |
           SHA="${GITHUB_SHA:0:7}"
-          echo "cyclonedx-artifact=sbom-sdk-cyclonedx-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}" >> "$GITHUB_OUTPUT"
-          echo "spdx-artifact=sbom-sdk-spdx-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}" >> "$GITHUB_OUTPUT"
-          echo "signature-artifact=sbom-sdk-signatures-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}" >> "$GITHUB_OUTPUT"
+          REF_SLUG="$(printf '%s' "${GITHUB_REF_NAME:-$SHA}" | tr '/' '-')"
+          echo "cyclonedx-artifact=sbom-sdk-cyclonedx-${REF_SLUG}" >> "$GITHUB_OUTPUT"
+          echo "spdx-artifact=sbom-sdk-spdx-${REF_SLUG}" >> "$GITHUB_OUTPUT"
+          echo "signature-artifact=sbom-sdk-signatures-${REF_SLUG}" >> "$GITHUB_OUTPUT"
 
       - name: Upload CycloneDX SBOM
         uses: actions/upload-artifact@v4
@@ -581,7 +585,8 @@ jobs:
           mkdir -p "$OUT_DIR"
           TS="$(date -u +%Y%m%d-%H%M%S)"
           SHA="${GITHUB_SHA:0:7}"
-          BASE="${OUT_DIR}/talos-agent-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}-$TS"
+          REF_SLUG="$(printf '%s' "${GITHUB_REF_NAME:-$SHA}" | tr '/' '-')"
+          export BASE="${OUT_DIR}/talos-agent-${REF_SLUG}-$TS"
 
           cyclonedx-py environment \
             --output-format json \
@@ -589,7 +594,7 @@ jobs:
             --pyproject pyproject.toml \
             2>&1 | tee "${BASE}.cdx.log" || {
               echo "::warning::cyclonedx-py failed, generating fallback"
-              BASE="$BASE" python3 << 'PYEOF'
+              python3 << 'PYEOF'
           import json, tomllib, uuid, os
           base=os.environ["BASE"]
           with open("pyproject.toml","rb") as f: p=tomllib.load(f)
@@ -615,7 +620,7 @@ jobs:
             }
 
           echo "cdx-json=${BASE}.cdx.json" >> "$GITHUB_OUTPUT"
-          echo "cdx-name=talos-agent-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}-$TS" >> "$GITHUB_OUTPUT"
+          echo "cdx-name=talos-agent-${REF_SLUG}-$TS" >> "$GITHUB_OUTPUT"
 
       - name: Generate SPDX SBOM
         id: spdx
@@ -627,9 +632,10 @@ jobs:
           mkdir -p "$OUT_DIR"
           TS="$(date -u +%Y%m%d-%H%M%S)"
           SHA="${GITHUB_SHA:0:7}"
-          BASE="${OUT_DIR}/talos-agent-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}-$TS"
+          REF_SLUG="$(printf '%s' "${GITHUB_REF_NAME:-$SHA}" | tr '/' '-')"
+          export BASE="${OUT_DIR}/talos-agent-${REF_SLUG}-$TS"
 
-          BASE="$BASE" python3 << 'PYEOF'
+          python3 << 'PYEOF'
           import json, tomllib, hashlib, uuid, os, datetime
           base=os.environ["BASE"]
           with open("pyproject.toml","rb") as f: p=tomllib.load(f)
@@ -713,8 +719,9 @@ jobs:
           mkdir -p "$OUT_DIR"
           TS="$(date -u +%Y%m%d-%H%M%S)"
           SHA="${GITHUB_SHA:0:7}"
-          BASE="${OUT_DIR}/talos-agent-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}-$TS"
-          BASE="$BASE" python3 << 'PYEOF'
+          REF_SLUG="$(printf '%s' "${GITHUB_REF_NAME:-$SHA}" | tr '/' '-')"
+          export BASE="${OUT_DIR}/talos-agent-${REF_SLUG}-$TS"
+          python3 << 'PYEOF'
           import json, hashlib, os
           def sha256(f):
             h=hashlib.sha256()
@@ -741,9 +748,10 @@ jobs:
         shell: bash
         run: |
           SHA="${GITHUB_SHA:0:7}"
-          echo "cyclonedx-artifact=sbom-agent-cyclonedx-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}" >> "$GITHUB_OUTPUT"
-          echo "spdx-artifact=sbom-agent-spdx-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}" >> "$GITHUB_OUTPUT"
-          echo "signature-artifact=sbom-agent-signatures-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}" >> "$GITHUB_OUTPUT"
+          REF_SLUG="$(printf '%s' "${GITHUB_REF_NAME:-$SHA}" | tr '/' '-')"
+          echo "cyclonedx-artifact=sbom-agent-cyclonedx-${REF_SLUG}" >> "$GITHUB_OUTPUT"
+          echo "spdx-artifact=sbom-agent-spdx-${REF_SLUG}" >> "$GITHUB_OUTPUT"
+          echo "signature-artifact=sbom-agent-signatures-${REF_SLUG}" >> "$GITHUB_OUTPUT"
 
       - name: Upload CycloneDX
         uses: actions/upload-artifact@v4
@@ -871,7 +879,8 @@ jobs:
           mkdir -p "$OUT_DIR"
           TS="$(date -u +%Y%m%d-%H%M%S)"
           SHA="${GITHUB_SHA:0:7}"
-          BASE="${OUT_DIR}/talos-contracts-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}-$TS"
+          REF_SLUG="$(printf '%s' "${GITHUB_REF_NAME:-$SHA}" | tr '/' '-')"
+          BASE="${OUT_DIR}/talos-contracts-${REF_SLUG}-$TS"
 
           if command -v cargo-sbom >/dev/null 2>&1; then
             cargo-sbom --format cyclonedx --output "${BASE}.cdx.json" 2>&1 | tee "${BASE}.cdx.log" || {
@@ -907,7 +916,7 @@ jobs:
           fi
 
           echo "cdx-json=${BASE}.cdx.json" >> "$GITHUB_OUTPUT"
-          echo "cdx-name=talos-contracts-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}-$TS" >> "$GITHUB_OUTPUT"
+          echo "cdx-name=talos-contracts-${REF_SLUG}-$TS" >> "$GITHUB_OUTPUT"
 
       - name: Generate SPDX SBOM
         id: spdx
@@ -919,7 +928,8 @@ jobs:
           mkdir -p "$OUT_DIR"
           TS="$(date -u +%Y%m%d-%H%M%S)"
           SHA="${GITHUB_SHA:0:7}"
-          BASE="${OUT_DIR}/talos-contracts-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}-$TS"
+          REF_SLUG="$(printf '%s' "${GITHUB_REF_NAME:-$SHA}" | tr '/' '-')"
+          BASE="${OUT_DIR}/talos-contracts-${REF_SLUG}-$TS"
 
           node -e "
             const fs=require('fs');
@@ -1016,7 +1026,8 @@ jobs:
           mkdir -p "$OUT_DIR"
           TS="$(date -u +%Y%m%d-%H%M%S)"
           SHA="${GITHUB_SHA:0:7}"
-          BASE="${OUT_DIR}/talos-contracts-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}-$TS"
+          REF_SLUG="$(printf '%s' "${GITHUB_REF_NAME:-$SHA}" | tr '/' '-')"
+          BASE="${OUT_DIR}/talos-contracts-${REF_SLUG}-$TS"
           node -e "
             const fs=require('fs');const crypto=require('crypto');const path=require('path');
             function sha256(f){const h=crypto.createHash('sha256');h.update(fs.readFileSync(f));return h.digest('hex');}
@@ -1044,9 +1055,10 @@ jobs:
         shell: bash
         run: |
           SHA="${GITHUB_SHA:0:7}"
-          echo "cyclonedx-artifact=sbom-contracts-cyclonedx-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}" >> "$GITHUB_OUTPUT"
-          echo "spdx-artifact=sbom-contracts-spdx-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}" >> "$GITHUB_OUTPUT"
-          echo "signature-artifact=sbom-contracts-signatures-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}" >> "$GITHUB_OUTPUT"
+          REF_SLUG="$(printf '%s' "${GITHUB_REF_NAME:-$SHA}" | tr '/' '-')"
+          echo "cyclonedx-artifact=sbom-contracts-cyclonedx-${REF_SLUG}" >> "$GITHUB_OUTPUT"
+          echo "spdx-artifact=sbom-contracts-spdx-${REF_SLUG}" >> "$GITHUB_OUTPUT"
+          echo "signature-artifact=sbom-contracts-signatures-${REF_SLUG}" >> "$GITHUB_OUTPUT"
 
       - name: Upload CycloneDX
         uses: actions/upload-artifact@v4
@@ -1150,7 +1162,8 @@ jobs:
           mkdir -p "$OUT_DIR"
           TS="$(date -u +%Y%m%d-%H%M%S)"
           SHA="${GITHUB_SHA:0:7}"
-          BASE="${OUT_DIR}/talos-web-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}-$TS"
+          REF_SLUG="$(printf '%s' "${GITHUB_REF_NAME:-$SHA}" | tr '/' '-')"
+          BASE="${OUT_DIR}/talos-web-${REF_SLUG}-$TS"
 
           cd "${{ github.workspace }}/web"
           cyclonedx-npm --omit dev --output-format json --output-file "${BASE}.cdx.json" 2>&1 | tee "${BASE}.cdx.log" || {
@@ -1168,7 +1181,7 @@ jobs:
             "
           }
           echo "cdx-json=${BASE}.cdx.json" >> "$GITHUB_OUTPUT"
-          echo "cdx-name=talos-web-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}-$TS" >> "$GITHUB_OUTPUT"
+          echo "cdx-name=talos-web-${REF_SLUG}-$TS" >> "$GITHUB_OUTPUT"
 
       - name: Generate SPDX SBOM
         id: spdx
@@ -1179,7 +1192,8 @@ jobs:
           mkdir -p "$OUT_DIR"
           TS="$(date -u +%Y%m%d-%H%M%S)"
           SHA="${GITHUB_SHA:0:7}"
-          BASE="${OUT_DIR}/talos-web-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}-$TS"
+          REF_SLUG="$(printf '%s' "${GITHUB_REF_NAME:-$SHA}" | tr '/' '-')"
+          BASE="${OUT_DIR}/talos-web-${REF_SLUG}-$TS"
 
           cd "${{ github.workspace }}/web"
           node -e "
@@ -1246,7 +1260,8 @@ jobs:
           mkdir -p "$OUT_DIR"
           TS="$(date -u +%Y%m%d-%H%M%S)"
           SHA="${GITHUB_SHA:0:7}"
-          BASE="${OUT_DIR}/talos-web-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}-$TS"
+          REF_SLUG="$(printf '%s' "${GITHUB_REF_NAME:-$SHA}" | tr '/' '-')"
+          BASE="${OUT_DIR}/talos-web-${REF_SLUG}-$TS"
           node -e "
             const fs=require('fs');const crypto=require('crypto');const path=require('path');
             function sha256(f){const h=crypto.createHash('sha256');h.update(fs.readFileSync(f));return h.digest('hex');}
@@ -1272,9 +1287,10 @@ jobs:
         shell: bash
         run: |
           SHA="${GITHUB_SHA:0:7}"
-          echo "cyclonedx-artifact=sbom-web-cyclonedx-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}" >> "$GITHUB_OUTPUT"
-          echo "spdx-artifact=sbom-web-spdx-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}" >> "$GITHUB_OUTPUT"
-          echo "signature-artifact=sbom-web-signatures-${SBOM_REF_NAME:-$GITHUB_REF_NAME:-$SHA}" >> "$GITHUB_OUTPUT"
+          REF_SLUG="$(printf '%s' "${GITHUB_REF_NAME:-$SHA}" | tr '/' '-')"
+          echo "cyclonedx-artifact=sbom-web-cyclonedx-${REF_SLUG}" >> "$GITHUB_OUTPUT"
+          echo "spdx-artifact=sbom-web-spdx-${REF_SLUG}" >> "$GITHUB_OUTPUT"
+          echo "signature-artifact=sbom-web-signatures-${REF_SLUG}" >> "$GITHUB_OUTPUT"
 
       - name: Upload CycloneDX
         uses: actions/upload-artifact@v4
