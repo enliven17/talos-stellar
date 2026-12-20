@@ -8,7 +8,7 @@ const request = (headers: Record<string, string> = {}) => ({
 afterEach(() => vi.unstubAllEnvs());
 
 describe("trusted proxy client IP", () => {
-  it.each([undefined, "", "0", "-1", "1.5", "1junk", "1e2", " 1", "01", "Infinity", "9007199254740992"])(
+  it.each([undefined, "", "0", "-1", "1.5", "1junk", "1e2", " 1", "1\n", "01", "Infinity", "9007199254740992"])(
     "ignores both headers when depth is disabled or invalid: %s",
     (depth) => {
       vi.stubEnv("TRUSTED_PROXY_DEPTH", depth);

@@ -16,7 +16,7 @@ export function getClientIp(
   if (!/^[1-9]\d*$/.test(configuredDepth)) return null;
 
   const depth = Number(configuredDepth);
-  if (!Number.isSafeInteger(depth)) return null;
+  if (!Number.isSafeInteger(depth) || String(depth) !== configuredDepth) return null;
 
   const forwarded = request.headers.get("x-forwarded-for");
   if (forwarded !== null) {
