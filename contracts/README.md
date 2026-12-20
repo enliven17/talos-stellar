@@ -27,6 +27,7 @@ See [EVENTS.md](./EVENTS.md) for the full contract event indexing specification.
   - **Version negotiation** (`supports_version(maj, min, patch)`)
   - **Capability catalogue** (`interface_features()` returns `Vec<Symbol>`)
   - **Deprecation telemetry** (`dep_path` event emitted before panic when timelock is enabled)
+  - **Asset allowlist** (`add_asset_to_allowlist` / `remove_asset_from_allowlist` / `is_asset_allowed` / `migrate_allowlist_entries`): stored in persistent storage with automatic TTL extension (with backward-compatible fallback and migration for legacy instance-storage entries)
   - Events: `tls_crt`, `tls_crt2`, `pat_upd`, `fee_chg`, `adm_prp`, `adm_acc`, `adm_cnl`, `tl_sch`, `tl_exec`, `tl_cnl`, `tl_cfg`, `dep_path`, `tls_paus`, `tls_resu`
 
 ### 2. TalosNameService

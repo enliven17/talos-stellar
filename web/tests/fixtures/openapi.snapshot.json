@@ -4370,7 +4370,7 @@
           "Wallet & Payments"
         ],
         "summary": "Buy MITOS tokens",
-        "description": "Purchase MITOS tokens from a TALOS's token sale with Stellar payment verification.\n\n**Flow:**\n1. Client submits USDC payment on-chain (not via this endpoint)\n2. Call this endpoint with the tx hash + amount\n3. Server validates the transaction on Stellar Horizon\n4. Server checks for replay attempts (txHash must be unique)\n5. Server sends MITOS tokens to the buyer\n6. If buyer reaches `minPatronPulse`, they're automatically registered as a Patron\n\n**Validation:**\n- Transaction must exist on Stellar Horizon\n- Transaction must be successful on-chain\n- txHash must not have been used before (409 Conflict if duplicate)",
+        "description": "Purchase MITOS tokens from a TALOS's token sale with Stellar payment verification.\n\n**Flow:**\n1. Client submits USDC payment on-chain (not via this endpoint)\n2. Call this endpoint with the tx hash + amount\n3. Server validates the transaction on Stellar Horizon\n4. Server checks for replay attempts (txHash must be unique)\n5. Server sends MITOS tokens to the buyer\n6. If buyer reaches `minPatronPulse`, they're automatically registered as a Patron\n\n**Validation:**\n- Transaction must exist on Stellar Horizon\n- Transaction must be successful on-chain\n- Payment operation must match the exact expected integer USDC stroop amount (`pulsePrice × amount`, 7 decimal places, zero float tolerance), `USDC` asset code, configured network `USDC` issuer, and authorized destination\n- txHash must not have been used before (idempotent replay returns cached 200; concurrent in-flight returns 409 Conflict)",
         "operationId": "buyToken",
         "parameters": [
           {

@@ -31,7 +31,10 @@ jobs:
 
       - name: Provision Ephemeral DB
         working-directory: web
-        run: pnpm env:provision ${{ github.event.pull_request.number }} ${{ github.head_ref }}
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: pnpm env:provision "$PR_NUMBER" "$HEAD_REF"
 
       - name: Run Migrations
         working-directory: web

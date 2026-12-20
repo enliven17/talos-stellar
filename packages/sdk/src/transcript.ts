@@ -135,9 +135,9 @@ export interface TranscriptReplayOptions {
   onUnmatched?: "throw" | "404";
 }
 
-/** Default sensitive header keys that must always be redacted. */
+/** Default sensitive header name segments that must always be redacted. */
 const SENSITIVE_HEADER_PATTERN =
-  /^(?:x-)?(token|authorization|secret|api[_-]?key|password|cookie|set-cookie|signature|message|nonce|hash|payment)$/i;
+  /(^|[-_])(token|authorization|secret|api[-_]?key|password|cookie|set-cookie|signature|message|nonce|hash|payment)([-_]|$)/i;
 
 /**
  * Sanitize a request path by stripping/redacting sensitive query parameters.

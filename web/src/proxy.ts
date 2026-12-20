@@ -191,6 +191,30 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
     return response as NextResponse;
   }
 
+  // ─── Request signature guard (opt-in per route, default off) ──
+  // Only routes listed in TALOS_REQUEST_SIGNATURE_ROUTES require a valid
+  // talos-request-v1 signature bound to a key registered for the
+  // API-key-authenticated caller. The guard module (and its database
+  // lookup) loads lazily so unlisted routes and the default-off
+  // configuration never pay for it.
+  if (process.env.TALOS_REQUEST_SIGNATURE_ROUTES) {
+    const { enforceRequestSignature } = await import(
+      "@/lib/security/request-signature-guard"
+    );
+    const signatureRejection = await enforceRequestSignature(request, {
+      pathname: isVersionedPath(pathname)
+        ? stripVersionPrefix(pathname)
+        : pathname,
+    });
+    if (signatureRejection) {
+      addVersionHeaders(signatureRejection.headers, versionInfo);
+      return applyRateLimitHeaders(
+        signatureRejection,
+        result,
+      ) as NextResponse;
+    }
+  }
+
   // ─── API versioning ───────────────────────────────────────────
 
   if (isVersionedPath(pathname)) {
