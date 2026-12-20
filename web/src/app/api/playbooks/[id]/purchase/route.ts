@@ -23,6 +23,8 @@ function getUniqueConstraintDetail(err: unknown): string {
   const cause = (e.cause ?? {}) as Record<string, unknown>;
   return String(e.constraint ?? cause.constraint ?? e.detail ?? cause.detail ?? "");
 }
+import { verifyX402Payment, settleX402Payment } from "@/lib/stellar-x402";
+import { logger } from "@/lib/logger";
 
 // POST /api/playbooks/:id/purchase — Purchase a playbook via Stellar x402 payment
 async function _POST(
@@ -117,11 +119,14 @@ async function _POST(
     // Verify x402 payment on Stellar
     const verificationResult = await verifyX402Payment(paymentToken, String(playbook.price), expectedPayee);
     if (!verificationResult.valid) {
-      console.error("[purchase route] x402 verification failed:", {
-        errorCategory: verificationResult.errorCategory,
-        errorMessage: verificationResult.errorMessage,
-        playbookId: id,
-      });
+      logger.error(
+        {
+          errorClass: verificationResult.errorCategory ?? "X402VerificationError",
+          errorCategory: verificationResult.errorCategory,
+          playbookId: id,
+        },
+        "playbook_purchase_x402_verification_failed",
+      );
       return Response.json({ error: "Invalid or insufficient payment" }, { status: 402 });
     }
 
@@ -131,7 +136,13 @@ async function _POST(
       const settled = await settleX402Payment(paymentToken);
       txHash = settled.txHash;
     } catch (err) {
-      console.error("Playbook purchase settlement failed:", err);
+      logger.error(
+        {
+          errorClass: err instanceof Error ? err.name : "UnknownError",
+          playbookId: id,
+        },
+        "playbook_purchase_settlement_failed",
+      );
       return Response.json(
         {
           error: "On-chain payment settlement failed",

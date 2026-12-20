@@ -50,6 +50,66 @@ describe("OpenAPI snapshot", () => {
       normalizeLineEndings(expected),
     );
   });
+
+  it("preserves escaped inline code spans and draining semantics in /api/services description", async () => {
+    const response = GET();
+    const spec = (await response.json()) as {
+      paths?: Record<
+        string,
+        {
+          get?: {
+            description?: string;
+            responses?: Record<
+              string,
+              {
+                content?: {
+                  "application/json"?: {
+                    schema?: {
+                      allOf?: Array<{
+                        properties?: {
+                          data?: {
+                            items?: {
+                              properties?: Record<
+                                string,
+                                { type?: string; enum?: string[] }
+                              >;
+                            };
+                          };
+                        };
+                      }>;
+                    };
+                  };
+                };
+              }
+            >;
+          };
+        }
+      >;
+    };
+
+    const servicesGet = spec.paths?.["/api/services"]?.get;
+    const description = servicesGet?.description ?? "";
+
+    expect(description).toContain('`availability: "draining"`');
+    expect(description).toContain("`acceptsNewWork: false`");
+    expect(description).toContain(
+      "new purchases are rejected while accepted jobs finish",
+    );
+
+    // Every inline code backtick in the description must be paired (no broken spans)
+    const backtickCount = (description.match(/`/g) ?? []).length;
+    expect(backtickCount).toBeGreaterThan(0);
+    expect(backtickCount % 2).toBe(0);
+
+    const itemProps =
+      servicesGet?.responses?.["200"]?.content?.["application/json"]?.schema
+        ?.allOf?.[1]?.properties?.data?.items?.properties;
+    expect(itemProps?.availability).toEqual({
+      type: "string",
+      enum: ["available", "draining"],
+    });
+    expect(itemProps?.acceptsNewWork).toEqual({ type: "boolean" });
+  });
 });
 
 describe("generated request JSON Schemas", () => {
