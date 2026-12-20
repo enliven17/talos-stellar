@@ -308,4 +308,8 @@ test("doctor --json emits parseable JSON and keeps its exit code in sync", () =>
     typeof finding.expected === "string" &&
     (finding.observed === null || typeof finding.observed === "string"),
   ));
+  const codeowners = report.findings.find((finding) => finding.id === "codeowners");
+  assert.ok(codeowners, "doctor CLI includes the CODEOWNERS pattern check");
+  assert.equal(codeowners.ok, true);
+  assert.match(codeowners.observed, /matched/);
 });

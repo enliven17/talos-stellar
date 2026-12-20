@@ -17,6 +17,7 @@ import {
 } from "@/components/financial-action-announcement";
 import { TransactionReviewSheet, type TransactionPayload } from "@/components/transaction-review-sheet";
 import { OPERATOR_PUBLIC_KEY, STELLAR_NETWORK, USDC_ISSUER as STELLAR_USDC_ISSUER } from "@/lib/stellar-config";
+import { computeExpectedUsdcStroops, formatUsdcUnits } from "@/lib/parse-price";
 import {
   TabActivity,
   TabPatrons,
@@ -205,9 +206,19 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
   const [buyResult, setBuyResult] = useState<{ txHash: string; message: string } | null>(null);
   const buyInputRef = useRef<HTMLInputElement>(null);
 
-  const priceNum = parseFloat(talos.pulsePrice.replace("$", "")) || 0;
+  const cleanPulsePrice = talos.pulsePrice.replace("$", "").trim();
+  const priceNum = parseFloat(cleanPulsePrice) || 0;
   const buyQty = Math.max(0, parseInt(buyAmount, 10) || 0);
-  const buyCost = Math.round(buyQty * priceNum * 100) / 100;
+  const buyCostStroops =
+    buyQty > 0 ? computeExpectedUsdcStroops(cleanPulsePrice, buyQty) : null;
+  const buyCost =
+    buyCostStroops !== null
+      ? Number(formatUsdcUnits(buyCostStroops))
+      : Math.round(buyQty * priceNum * 100) / 100;
+  const buyPaymentAmount =
+    buyCostStroops !== null
+      ? formatUsdcUnits(buyCostStroops, { fixed: true })
+      : buyCost.toFixed(7);
 
   const handleBuyTokenInner = useCallback(async () => {
     if (!address || buyQty <= 0) return;
@@ -256,7 +267,7 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
         Operation.payment({
           destination: recipient,
           asset: usdc,
-          amount: buyCost.toFixed(7),
+          amount: buyPaymentAmount,
         }),
       );
 
@@ -294,7 +305,7 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
       setBuyStatus("error");
       announce({ actionId, label: "Token purchase", outcome: "failed" });
     }
-  }, [address, buyQty, buyCost, talos.id, talos.agentWalletAddress, talos.stellarAssetCode, signTransaction, announce]);
+  }, [address, buyQty, buyPaymentAmount, talos.id, talos.agentWalletAddress, talos.stellarAssetCode, signTransaction, announce]);
 
   const closeBuyModal = useCallback(() => {
     setBuyOpen(false);

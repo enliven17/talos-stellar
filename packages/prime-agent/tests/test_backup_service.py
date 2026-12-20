@@ -72,13 +72,22 @@ def test_decrypt_accepts_known_good_blob():
     # in the wire format that web/src/lib/backup-crypto.ts also emits.
     pw = "talos-test-vector-v1"
     pt = "hello-talos"
-    from talos_agent.crypto import encrypt_with_password
+    from talos_agent.crypto import (
+        DEFAULT_PBKDF2_ITERATIONS,
+        ENVELOPE_VERSION_V2,
+        V2_HEADER_SIZE,
+        encrypt_with_password,
+        parse_encrypted_blob,
+    )
 
     blob = encrypt_with_password(pt, pw)
     assert blob.startswith("ENC::")
     raw = base64.b64decode(blob[len("ENC::"):])
-    # Wire layout: salt(16) | nonce(12) | ciphertext(N) | tag(16)
-    assert len(raw) >= 16 + 12 + len(pt.encode()) + 16
+    # v2 wire layout: version(1) | kdf_id(1) | iterations(4) | salt(16) | nonce(12) | ct(N) | tag(16)
+    assert len(raw) == V2_HEADER_SIZE + len(pt.encode()) + 16
+    parsed = parse_encrypted_blob(blob)
+    assert parsed.version == ENVELOPE_VERSION_V2
+    assert parsed.iterations == DEFAULT_PBKDF2_ITERATIONS
     out = decrypt_with_password(blob, pw)
     assert out.decode() == pt
 
@@ -100,6 +109,36 @@ def test_decrypt_rejects_truncated_blob():
 def test_decrypt_rejects_non_prefixed_input():
     with pytest.raises(ValueError):
         decrypt_with_password("not-encrypted", "anything")
+
+
+@pytest.mark.parametrize("injected", ["!", " ", "\n", "-", "_", "é"])
+def test_decrypt_rejects_injected_non_base64_characters(injected: str):
+    """Strict base64 decoding must reject non-alphabet characters rather than discarding them."""
+    from talos_agent.crypto import encrypt_with_password
+
+    blob = encrypt_with_password("hello-talos", "talos-test-vector-v1")
+    mid = len("ENC::") + 8
+    corrupted = blob[:mid] + injected + blob[mid:]
+    with pytest.raises(ValueError, match="^Invalid encrypted blob$"):
+        decrypt_with_password(corrupted, "talos-test-vector-v1")
+
+
+def test_decrypt_rejects_malformed_base64_padding():
+    from talos_agent.crypto import encrypt_with_password
+
+    blob = encrypt_with_password("hello-talos", "talos-test-vector-v1")
+    corrupted = blob.rstrip("=") + "==="
+    with pytest.raises(ValueError, match="^Invalid encrypted blob$"):
+        decrypt_with_password(corrupted, "talos-test-vector-v1")
+
+
+def test_decrypt_preserves_valid_padding_variants():
+    from talos_agent.crypto import encrypt_with_password
+
+    pw = "talos-test-vector-v1"
+    for pt in ("a", "ab", "abc"):
+        blob = encrypt_with_password(pt, pw)
+        assert decrypt_with_password(blob, pw) == pt.encode("utf-8")
 
 
 # ── Backup build / verify roundtrip ───────────────────────────────
@@ -166,6 +205,51 @@ def test_verify_rejects_wrong_password(tmp_path: Path, monkeypatch):
     with pytest.raises(BackupError) as exc_info:
         verify_backup(artifact_path=out, password="wrong-pw-1")
     assert getattr(exc_info.value, "code", "BAD_INPUT") == "AUTH_FAILED"
+
+
+def test_backup_emits_v2_rejects_header_tamper_and_verifies_legacy_v1(
+    tmp_path: Path, monkeypatch
+):
+    """Backup artifacts default to v2 AAD envelopes while still verifying legacy v1 backups."""
+    from talos_agent.crypto import (
+        ENVELOPE_VERSION_V1,
+        ENVELOPE_VERSION_V2,
+        encrypt_with_password,
+        parse_encrypted_blob,
+    )
+
+    db_path = tmp_path / "talos-agent.db"
+    db = _seed_agent_db(db_path)
+    db.close()
+    _patch_app_dir(monkeypatch, tmp_path)
+
+    out = tmp_path / "v2.enc"
+    pw = "test-passphrase-v2-long"
+    build_backup(password=pw, out_path=out, scope="agent")
+
+    v2_blob = out.read_text(encoding="utf8")
+    parsed = parse_encrypted_blob(v2_blob)
+    assert parsed.version == ENVELOPE_VERSION_V2
+
+    # Tampering the recorded KDF iteration count in the v2 header must fail verification.
+    raw = bytearray(base64.b64decode(v2_blob[len("ENC::") :]))
+    raw[5] ^= 0x01  # 200_000 -> 200_001
+    tampered = tmp_path / "v2-tampered-header.enc"
+    tampered.write_text("ENC::" + base64.b64encode(bytes(raw)).decode("ascii"), encoding="utf8")
+    with pytest.raises(BackupError) as exc_info:
+        verify_backup(artifact_path=tampered, password=pw)
+    assert getattr(exc_info.value, "code", "BAD_INPUT") == "AUTH_FAILED"
+
+    # Re-encrypting the exact same backup payload as legacy v1 still verifies cleanly.
+    plaintext = decrypt_with_password(v2_blob, pw).decode("utf8")
+    legacy_out = tmp_path / "legacy-v1.enc"
+    legacy_out.write_text(
+        encrypt_with_password(plaintext, pw, version=ENVELOPE_VERSION_V1),
+        encoding="utf8",
+    )
+    assert parse_encrypted_blob(legacy_out.read_text(encoding="utf8")).version == ENVELOPE_VERSION_V1
+    verified_v1 = verify_backup(artifact_path=legacy_out, password=pw)
+    assert verified_v1.scope == "agent"
 
 
 def test_build_rejects_output_path_aliasing_live_db(tmp_path: Path, monkeypatch):

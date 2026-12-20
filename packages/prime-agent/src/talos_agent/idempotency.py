@@ -12,6 +12,8 @@ import re
 import uuid
 from typing import Any
 
+from talos_agent.response_bounds import bounded_error_body
+
 logger = logging.getLogger(__name__)
 
 IDEMPOTENCY_KEY_MAX_BYTES: int = 128
@@ -73,15 +75,22 @@ class IdempotencyConflictError(Exception):
 
     This is a caller error — the caller should generate a new key for the
     new request.  It is *not* retryable.
+
+    The exception message contains a sanitized key and bounded, redacted
+    server response. The raw key and body remain available through ``key``
+    and ``body`` for callers that need them.
     """
 
     def __init__(self, key: str, path: str, body: str) -> None:
         self.key = key
         self.path = path
         self.body = body
+        safe_key = sanitize_idempotency_key(key)
+        safe_body = bounded_error_body(body)
         super().__init__(
-            f'Idempotency key "{key}" was reused with a different payload on {path}. '
-            f"Generate a new key for a different request. Server said: {body}"
+            f'Idempotency key "{safe_key}" was reused with a different payload on '
+            f"{path}. Generate a new key for a different request. "
+            f"Server said: {safe_body}"
         )
 
 

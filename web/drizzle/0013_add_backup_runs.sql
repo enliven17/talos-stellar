@@ -8,7 +8,7 @@
 -- op is 'backup' | 'restore' | 'verify'.
 -- scope is 'system' (full Postgres + agent state coverage) | 'config' (env/metadata only).
 
-CREATE TABLE "tls_backup_runs" (
+CREATE TABLE IF NOT EXISTS "tls_backup_runs" (
 	"id" text PRIMARY KEY NOT NULL,
 	"op" text NOT NULL,
 	"scope" text NOT NULL,
@@ -28,15 +28,25 @@ CREATE TABLE "tls_backup_runs" (
 );
 --> statement-breakpoint
 
-CREATE INDEX "tls_backup_runs_status_idx" ON "tls_backup_runs" USING btree ("status" text_ops);
+CREATE INDEX IF NOT EXISTS "tls_backup_runs_status_idx" ON "tls_backup_runs" USING btree ("status" text_ops);
 --> statement-breakpoint
-CREATE INDEX "tls_backup_runs_startedAt_idx" ON "tls_backup_runs" USING btree ("startedAt" text_ops);
+CREATE INDEX IF NOT EXISTS "tls_backup_runs_startedAt_idx" ON "tls_backup_runs" USING btree ("startedAt");
 --> statement-breakpoint
-CREATE INDEX "tls_backup_runs_op_status_idx" ON "tls_backup_runs" USING btree ("op" text_ops,"status" text_ops);
+CREATE INDEX IF NOT EXISTS "tls_backup_runs_op_status_idx" ON "tls_backup_runs" USING btree ("op" text_ops,"status" text_ops);
 --> statement-breakpoint
 
 ALTER TABLE "tls_backup_runs" ENABLE ROW LEVEL SECURITY;
 --> statement-breakpoint
-CREATE POLICY "auth_all_backup_runs" ON "tls_backup_runs" FOR ALL TO authenticated USING (true) WITH CHECK (true);
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'tls_backup_runs' AND policyname = 'auth_all_backup_runs') THEN
+    CREATE POLICY "auth_all_backup_runs" ON "tls_backup_runs" FOR ALL TO authenticated USING (true) WITH CHECK (true);
+  END IF;
+END $$;
 --> statement-breakpoint
-CREATE POLICY "postgres_all_backup_runs" ON "tls_backup_runs" FOR ALL TO postgres USING (true) WITH CHECK (true);
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'tls_backup_runs' AND policyname = 'postgres_all_backup_runs') THEN
+    CREATE POLICY "postgres_all_backup_runs" ON "tls_backup_runs" FOR ALL TO postgres USING (true) WITH CHECK (true);
+  END IF;
+END $$;

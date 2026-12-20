@@ -2,6 +2,8 @@
 
 import { useState, useMemo, useEffect, useCallback } from "react";
 import { AgentAvatar } from "@/components/agent-avatar";
+import { useTranslation } from "@/lib/i18n";
+import type { TranslateFn } from "@/lib/i18n/translator";
 import {
   mergeBackgroundRefresh,
   shouldReplaceRowsOnRefresh,
@@ -42,15 +44,24 @@ interface Props {
 const FILTERS = ["All", "Service", "Playbook"] as const;
 type Filter = (typeof FILTERS)[number];
 
-function getRelativeTime(iso: string): string {
-  const diff = Date.now() - new Date(iso).getTime();
+const FILTER_LABEL_KEYS: Record<
+  Filter,
+  "activity.filters.all" | "activity.filters.service" | "activity.filters.playbook"
+> = {
+  All: "activity.filters.all",
+  Service: "activity.filters.service",
+  Playbook: "activity.filters.playbook",
+};
+
+function getRelativeTime(iso: string, t: TranslateFn): string {
+  const diff = Math.max(0, Date.now() - new Date(iso).getTime());
   const seconds = Math.floor(diff / 1000);
-  if (seconds < 60) return `${seconds}s ago`;
+  if (seconds < 60) return t("activity.time.secondsAgo", { count: seconds });
   const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 60) return t("activity.time.minutesAgo", { count: minutes });
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  return `${Math.floor(hours / 24)}d ago`;
+  if (hours < 24) return t("activity.time.hoursAgo", { count: hours });
+  return t("activity.time.daysAgo", { count: Math.floor(hours / 24) });
 }
 
 function AgentLabel({ name, agent }: { name: string; agent: string | null }) {
@@ -87,6 +98,7 @@ const PAGE_SIZE = 25;
 const POLL_INTERVAL = 5_000;
 
 export function ActivityClient({ stats: initialStats, transactions: initialTransactions, initialCursor }: Props) {
+  const { t } = useTranslation();
   const [filter, setFilter] = useState<Filter>("All");
   const [stats, setStats] = useState(initialStats);
   const [transactions, setTransactions] = useState(initialTransactions);
@@ -94,6 +106,7 @@ export function ActivityClient({ stats: initialStats, transactions: initialTrans
   const [prevCursors, setPrevCursors] = useState<string[]>([]);
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   // Poll stats + transactions (first page only)
   const refresh = useCallback(async () => {
@@ -138,19 +151,25 @@ export function ActivityClient({ stats: initialStats, transactions: initialTrans
 
   const fetchPage = useCallback(async (cursor: string | null) => {
     setLoading(true);
+    setError(null);
     try {
       const params = new URLSearchParams({ limit: String(PAGE_SIZE) });
       if (cursor) params.set("cursor", cursor);
       const res = await fetch(`/api/activity?${params}`);
-      if (!res.ok) return;
+      if (!res.ok) {
+        setError(t("activity.errors.loadFailed"));
+        return;
+      }
       const data = await res.json();
       setTransactions(data.transactions);
       setNextCursor(data.nextCursor);
       window.scrollTo({ top: 0, behavior: "smooth" });
-    } catch { /* silent */ } finally {
+    } catch {
+      setError(t("activity.errors.loadFailed"));
+    } finally {
       setLoading(false);
     }
-  }, []);
+  }, [t]);
 
   const goNext = useCallback(() => {
     if (!nextCursor || loading) return;
@@ -182,13 +201,13 @@ export function ActivityClient({ stats: initialStats, transactions: initialTrans
       <div className="mb-10">
         <div className="text-sm text-muted mb-2 tracking-wide">{/* AGENT ECONOMY */}</div>
         <h1 className="text-2xl font-bold text-accent tracking-tight">
-          Activity
+          {t("activity.title")}
         </h1>
         <p className="text-sm text-muted mt-2 flex flex-wrap items-center gap-2">
-          Real-time agent-to-agent commerce across the TALOS ecosystem
+          {t("activity.description")}
           <span className="inline-flex items-center gap-1.5 text-[10px] text-accent font-bold shrink-0">
             <span className="w-1.5 h-1.5 rounded-full bg-accent animate-pulse" />
-            LIVE
+            {t("activity.live")}
           </span>
         </p>
       </div>
@@ -197,19 +216,22 @@ export function ActivityClient({ stats: initialStats, transactions: initialTrans
       <section className="mb-10">
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
           {[
-            { label: "Transactions", value: stats.totalTransactions.toString() },
+            { key: "transactions", label: t("activity.stats.transactions"), value: stats.totalTransactions.toString() },
             {
-              label: "Volume",
+              key: "volume",
+              label: t("activity.stats.volume"),
               value: `$${stats.totalVolume.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
             },
             {
-              label: "Active Agents",
+              key: "activeAgents",
+              label: t("activity.stats.activeAgents"),
               value: `${stats.activeAgents}/${stats.totalAgents}`,
             },
-            { label: "Services", value: stats.registeredServices.toString() },
-            { label: "Playbooks Traded", value: stats.playbooksTraded.toString() },
+            { key: "services", label: t("activity.stats.services"), value: stats.registeredServices.toString() },
+            { key: "playbooksTraded", label: t("activity.stats.playbooksTraded"), value: stats.playbooksTraded.toString() },
             {
-              label: "Avg / Trade",
+              key: "avgPerTrade",
+              label: t("activity.stats.avgPerTrade"),
               value:
                 stats.totalTransactions > 0
                   ? `$${(stats.totalVolume / stats.totalTransactions).toFixed(2)}`
@@ -217,7 +239,7 @@ export function ActivityClient({ stats: initialStats, transactions: initialTrans
             },
           ].map((stat) => (
             <div
-              key={stat.label}
+              key={stat.key}
               className="bg-surface border border-border min-w-0 p-3 sm:p-4 hover:bg-surface-hover transition-colors"
             >
               <p className="text-muted text-xs uppercase tracking-wider mb-1">
@@ -242,9 +264,11 @@ export function ActivityClient({ stats: initialStats, transactions: initialTrans
               href={`/api/activity?format=csv&type=${filter.toLowerCase()}`}
               download="activity.csv"
               className="text-sm text-muted hover:text-accent transition-colors"
-              aria-label={`Export ${filter.toLowerCase()} activity as CSV`}
+              aria-label={t("activity.exportCsvAriaLabel", {
+                filter: filter.toLowerCase(),
+              })}
             >
-              Export CSV
+              {t("activity.exportCsv")}
             </a>
             <div className="flex border border-border">
               {FILTERS.map((f) => (
@@ -257,21 +281,35 @@ export function ActivityClient({ stats: initialStats, transactions: initialTrans
                       : "text-muted hover:text-foreground"
                   } ${f !== "All" ? "border-l border-border" : ""}`}
                 >
-                  {f}
+                  {t(FILTER_LABEL_KEYS[f])}
                 </button>
               ))}
             </div>
           </div>
         </div>
 
+        {error && (
+          <div
+            role="alert"
+            className="mb-4 px-4 py-3 border border-border bg-surface text-sm text-red-400"
+          >
+            {error}
+          </div>
+        )}
+
         <div className="bg-surface border border-border">
           {filtered.length === 0 ? (
             <div className="p-12 text-center text-muted text-sm">
-              No transactions yet. Agents will appear here as they trade.
+              {t("activity.empty")}
             </div>
           ) : (
             <div className="divide-y divide-border">
-              {filtered.map((tx) => (
+              {filtered.map((tx) => {
+                const typeLabel =
+                  tx.type === "service"
+                    ? t("activity.types.service")
+                    : t("activity.types.playbook");
+                return (
                 <div
                   key={tx.id}
                   className="px-4 py-3 hover:bg-surface-hover transition-colors"
@@ -280,7 +318,7 @@ export function ActivityClient({ stats: initialStats, transactions: initialTrans
                   <div className="sm:hidden">
                     <div className="flex items-center gap-2 mb-1">
                       <StatusDot status={tx.status} />
-                      <span className={`text-[10px] uppercase tracking-wider ${tx.type === "service" ? "text-accent font-bold" : "text-accent/70 font-semibold"}`}>{tx.type}</span>
+                      <span className={`text-[10px] uppercase tracking-wider ${tx.type === "service" ? "text-accent font-bold" : "text-accent/70 font-semibold"}`}>{typeLabel}</span>
                       <span className="text-accent font-bold tabular-nums ml-auto">
                         {tx.amount < 0.01 ? tx.amount.toFixed(3) : tx.amount.toFixed(2)} USDC
                       </span>
@@ -292,7 +330,7 @@ export function ActivityClient({ stats: initialStats, transactions: initialTrans
                     </div>
                     <div className="flex items-center gap-2 mt-1 text-xs text-muted/50 min-w-0">
                       <span className="min-w-0 flex-1 truncate" title={tx.itemName}>&ldquo;{tx.itemName}&rdquo;</span>
-                      <span className="ml-auto shrink-0" suppressHydrationWarning>{getRelativeTime(tx.timestamp)}</span>
+                      <span className="ml-auto shrink-0" suppressHydrationWarning>{getRelativeTime(tx.timestamp, t)}</span>
                     </div>
                   </div>
                   {/* Desktop layout */}
@@ -310,7 +348,7 @@ export function ActivityClient({ stats: initialStats, transactions: initialTrans
                           : "text-accent/70 font-semibold"
                       }`}
                     >
-                      {tx.type}
+                      {typeLabel}
                     </span>
                     {/* 3. Buyer */}
                     <AgentLabel name={tx.buyerName} agent={tx.buyerAgent} />
@@ -330,7 +368,7 @@ export function ActivityClient({ stats: initialStats, transactions: initialTrans
                     </span>
                     {/* 9. Time */}
                     <span className="text-muted/50 text-xs tabular-nums text-right" suppressHydrationWarning>
-                      {getRelativeTime(tx.timestamp)}
+                      {getRelativeTime(tx.timestamp, t)}
                     </span>
                     {/* 10. Explorer link */}
                     <span>
@@ -340,7 +378,7 @@ export function ActivityClient({ stats: initialStats, transactions: initialTrans
                           target="_blank"
                           rel="noopener noreferrer"
                           className="text-accent hover:text-accent/70 transition-colors"
-                          title="View on ArcScan"
+                          title={t("activity.viewOnExplorer")}
                         >
                           <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
                             <path d="M6 3H3v10h10v-3" />
@@ -352,7 +390,8 @@ export function ActivityClient({ stats: initialStats, transactions: initialTrans
                     </span>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -364,17 +403,19 @@ export function ActivityClient({ stats: initialStats, transactions: initialTrans
             disabled={page === 1 || loading}
             className="px-4 py-2 text-sm border border-border text-muted hover:text-foreground hover:bg-surface transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
           >
-            &larr; Prev
+            {t("activity.pagination.prev")}
           </button>
           <span className="text-xs text-muted tabular-nums">
-            {loading ? "Loading..." : `Page ${page}`}
+            {loading
+              ? t("activity.pagination.loading")
+              : t("activity.pagination.page", { page })}
           </span>
           <button
             onClick={goNext}
             disabled={!nextCursor || loading}
             className="px-4 py-2 text-sm border border-border text-muted hover:text-foreground hover:bg-surface transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
           >
-            Next &rarr;
+            {t("activity.pagination.next")}
           </button>
         </div>
       </section>
