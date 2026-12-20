@@ -63,7 +63,7 @@ vi.mock("@/lib/backup-service", () => ({
     sha256Plaintext: "hash",
     plaintext: { database: { signalVersion: 1, rowCounts: {} }, timestamp: "2023" },
   })),
-  openBackupPool: vi.fn(() => Promise.resolve({ end: vi.fn() })),
+  openBackupPool: vi.fn(() => Promise.resolve({ end: vi.fn().mockResolvedValue(undefined) })),
 }));
 
 import { POST as backupPost } from "@/app/api/ops/backup/route";
