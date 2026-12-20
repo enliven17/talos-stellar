@@ -3,11 +3,11 @@
 //! ## How it works
 //!
 //! Soroban persistent storage entries carry a Time-To-Live (TTL) measured in
-//! ledgers (~5 s per ledger).  When TTL reaches 0 the entry is **archived**.
+//! ledgers (~5 s per ledger). When TTL reaches 0 the entry is **archived**.
 //!
 //! In soroban-sdk v21.0.0, `get_ttl()` / `extend_ttl()` are **not** available
-//! in production builds.  However **every `set()` call on a persistent entry
-//! automatically resets its TTL to the maximum**.  This crate exploits that
+//! in production builds. However **every `set()` call on a persistent entry
+//! automatically resets its TTL to the maximum**. This crate exploits that
 //! behaviour:
 //!
 //! 1. Each contract tracks `last_touched` (ledger sequence) per key via a
@@ -34,6 +34,9 @@
 //!    `skipped` rather than silently written.
 //! 2. **Work cap** — [`TtlBounds::max_keys`] caps how many ids one sweep may
 //!    visit (see [`bounded_range`]).
+//!
+//! A bounded sweep also returns a resume cursor so callers can continue
+//! processing the remaining ids in a subsequent sweep.
 //!
 //! Invalid bounds fail loudly through [`TtlBounds::validate`] with static
 //! [`BoundsError`] messages that never embed caller or storage data.
@@ -63,7 +66,7 @@ pub const RENEWAL_THRESHOLD: u32 = 2_000_000;
 /// Warning threshold for health checks (~116 days).
 pub const WARN_THRESHOLD: u32 = 2_000_000;
 
-/// Critical threshold (~202 days).  Archival is imminent.
+/// Critical threshold (~202 days). Archival is imminent.
 pub const CRITICAL_THRESHOLD: u32 = 3_500_000;
 
 // ── Storage Health ──────────────────────────────────────────────────
@@ -71,7 +74,7 @@ pub const CRITICAL_THRESHOLD: u32 = 3_500_000;
 /// Accumulator for storage health scans.
 ///
 /// Use `KeyHealth::empty()` to start, then `observe(age_in_ledgers)` for
-/// each scanned key.  The `age` is `current_ledger - last_touched_ledger`.
+/// each scanned key. The `age` is `current_ledger - last_touched_ledger`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KeyHealth {
     pub min_age: u32,
@@ -158,7 +161,7 @@ pub fn age_ledgers(last_touched: u32, current_ledger: u32) -> u32 {
 /// Default cap on how many ids one bounded sweep may visit.
 pub const DEFAULT_MAX_BATCH_KEYS: u32 = 200;
 
-/// Hard upper bound for [`TtlBounds::max_keys`].  Bounds that ask for more
+/// Hard upper bound for [`TtlBounds::max_keys`]. Bounds that ask for more
 /// keys per call are rejected instead of silently clamped, so the caller
 /// always learns that its sweep would exceed the per-transaction budget.
 pub const MAX_BATCH_KEYS: u32 = 1_000;
@@ -214,7 +217,7 @@ impl TtlBounds {
     }
 
     /// Defaults: renew everything at or past [`RENEWAL_THRESHOLD`], capped at
-    /// [`DEFAULT_MAX_BATCH_KEYS`] ids per sweep.  Identical decisions to
+    /// [`DEFAULT_MAX_BATCH_KEYS`] ids per sweep. Identical decisions to
     /// [`needs_touch`], so existing callers keep their behaviour.
     pub const fn renewal() -> Self {
         Self {
@@ -253,7 +256,7 @@ impl TtlBounds {
 /// Decide whether an entry whose last touch is `last_touched` should be
 /// extended, given `bounds`.
 ///
-/// Generalises [`needs_touch`] over an explicit age window.  Bounds are **not**
+/// Generalises [`needs_touch`] over an explicit age window. Bounds are **not**
 /// re-validated here: call [`TtlBounds::validate`] once when the bounds are
 /// admitted (contract entry-points do this before sweeping).
 pub fn should_extend(last_touched: u32, current_ledger: u32, bounds: &TtlBounds) -> bool {
@@ -263,6 +266,10 @@ pub fn should_extend(last_touched: u32, current_ledger: u32, bounds: &TtlBounds)
 /// Ids a bounded sweep may visit: `[start_id, end_exclusive)` clipped to
 /// `limit` and then to `bounds.max_keys`.
 ///
+/// Returns the visited range together with an optional resume cursor.
+/// `Some(next_start)` indicates that more ids remain to be processed.
+/// `None` indicates that the sweep has reached the end of the domain.
+///
 /// Returns [`BoundsError`] for malformed bounds, so an invalid request never
 /// reaches storage.
 pub fn bounded_range(
@@ -270,9 +277,18 @@ pub fn bounded_range(
     limit: u32,
     bounds: &TtlBounds,
     end_exclusive: u32,
-) -> Result<Range<u32>, BoundsError> {
+) -> Result<(Range<u32>, Option<u32>), BoundsError> {
     let capped = bounds.clamp_limit(limit)?;
-    Ok(start_id..end_exclusive.min(start_id.saturating_add(capped)))
+    let end = end_exclusive.min(start_id.saturating_add(capped));
+    let range = start_id..end;
+
+    let next_start = if end < end_exclusive {
+        Some(end)
+    } else {
+        None
+    };
+
+    Ok((range, next_start))
 }
 
 /// What happened to a single id during a sweep.
@@ -378,14 +394,14 @@ mod tests {
 
     #[test]
     fn needs_touch_below_threshold() {
-        assert!(!needs_touch(1_500_000, 3_000_000)); // age = 1.5M < 2M
-        assert!(needs_touch(500_000, 2_500_001)); // age >= 2M
+        assert!(!needs_touch(1_500_000, 3_000_000));
+        assert!(needs_touch(500_000, 2_500_001));
     }
 
     #[test]
     fn age_ledgers_computes_correctly() {
         assert_eq!(age_ledgers(100, 200), 100);
-        assert_eq!(age_ledgers(200, 100), 0); // saturating
+        assert_eq!(age_ledgers(200, 100), 0);
     }
 
     // ── Ledger-boundary & resource-exhaustion tests ────────────────
@@ -394,7 +410,6 @@ mod tests {
     fn key_health_single_key_at_extremes() {
         let mut h = KeyHealth::empty();
 
-        // Age 0 should update bounds correctly
         h.observe(0);
         assert_eq!(h.min_age, 0);
         assert_eq!(h.max_age, 0);
@@ -418,56 +433,47 @@ mod tests {
     fn key_health_multiple_keys_mixed_ages() {
         let mut h = KeyHealth::empty();
 
-        // Below all thresholds
         h.observe(1_000_000);
-        // At WARN but below CRITICAL
         h.observe(2_000_000);
-        // Above CRITICAL
         h.observe(3_500_000);
 
         assert_eq!(h.min_age, 1_000_000);
         assert_eq!(h.max_age, 3_500_000);
         assert_eq!(h.total_keys, 3);
-        assert_eq!(h.keys_below_warn, 2); // 2_000_000 and 3_500_000
-        assert_eq!(h.keys_below_crit, 1); // only 3_500_000
+        assert_eq!(h.keys_below_warn, 2);
+        assert_eq!(h.keys_below_crit, 1);
         assert!(h.needs_immediate_attention());
     }
 
     #[test]
     fn needs_touch_exactly_at_threshold() {
-        // age = 2_000_000 exactly (last_touched=0, current=2_000_000)
         assert!(needs_touch(0, 2_000_000));
     }
 
     #[test]
     fn needs_touch_just_below_threshold() {
-        // age = 1_999_999 (last_touched=0, current=1_999_999)
         assert!(!needs_touch(0, 1_999_999));
     }
 
     #[test]
     fn needs_touch_just_above_threshold() {
-        // age = 2_000_001
         assert!(needs_touch(0, 2_000_001));
     }
 
     #[test]
     fn needs_touch_last_touched_zero() {
-        // last_touched=0 means entry has never been touched
         assert!(needs_touch(0, 2_000_000));
         assert!(!needs_touch(0, 1_000_000));
     }
 
     #[test]
     fn age_ledgers_saturating_when_last_greater_than_current() {
-        // last_touched > current_ledger should saturate to 0
         assert_eq!(age_ledgers(1_000_000, 500_000), 0);
         assert_eq!(age_ledgers(u32::MAX, 0), 0);
     }
 
     #[test]
     fn age_ledgers_max_delta() {
-        // Maximum possible age: current=u32::MAX, last_touched=0
         assert_eq!(age_ledgers(0, u32::MAX), u32::MAX);
     }
 
@@ -475,7 +481,6 @@ mod tests {
     fn key_health_no_critical_when_below_threshold() {
         let mut h = KeyHealth::empty();
 
-        // All keys just below CRITICAL
         h.observe(3_499_999);
         h.observe(3_499_999);
 
@@ -495,7 +500,6 @@ mod tests {
 
     #[test]
     fn key_health_large_observation_count() {
-        // Verify accumulator handles many observations without overflow
         let mut h = KeyHealth::empty();
         for _ in 0..10_000 {
             h.observe(500_000);
@@ -509,17 +513,12 @@ mod tests {
 
     #[test]
     fn threshold_constants_are_ordered_correctly() {
-        // RENEWAL_THRESHOLD must equal WARN_THRESHOLD by design
         assert_eq!(RENEWAL_THRESHOLD, WARN_THRESHOLD);
-        // CRITICAL must be greater than WARN
         assert!(CRITICAL_THRESHOLD > WARN_THRESHOLD);
     }
 
     // ── Batched extension with bounds ────────────────────────────
 
-    /// Regression: default bounds must make exactly the decisions that the
-    /// long-standing `needs_touch` helper makes, so refactoring callers onto
-    /// `should_extend` cannot change behaviour.
     #[test]
     fn renewal_bounds_match_needs_touch() {
         let bounds = TtlBounds::renewal();
@@ -547,20 +546,14 @@ mod tests {
         let bounds = TtlBounds::new(1_000, 10_000, DEFAULT_MAX_BATCH_KEYS);
         assert!(bounds.validate().is_ok());
 
-        // age = 999 → one ledger below the window
         assert!(!should_extend(0, 999, &bounds));
-        // age = 1000 → exactly at min_age (inclusive)
         assert!(should_extend(0, 1_000, &bounds));
-        // age = 10_000 → exactly at max_age (inclusive)
         assert!(should_extend(0, 10_000, &bounds));
-        // age = 10_001 → one ledger above the window
         assert!(!should_extend(0, 10_001, &bounds));
     }
 
     #[test]
     fn should_extend_uses_saturating_age() {
-        // last_touched in the future must saturate to age 0, never wrap into
-        // an in-window age.
         let bounds = TtlBounds::new(0, u32::MAX, DEFAULT_MAX_BATCH_KEYS);
         assert!(should_extend(1_000, 500, &bounds));
         let strict = TtlBounds::new(1, u32::MAX, DEFAULT_MAX_BATCH_KEYS);
@@ -619,7 +612,6 @@ mod tests {
     #[test]
     fn clamp_limit_propagates_invalid_bounds() {
         let bounds = TtlBounds::new(10, 0, 0);
-        // Inverted window is reported before the zero cap.
         assert_eq!(bounds.clamp_limit(5), Err(BoundsError::InvertedAgeWindow));
     }
 
@@ -627,34 +619,69 @@ mod tests {
     fn bounded_range_applies_limit_and_key_cap() {
         let bounds = TtlBounds::new(0, u32::MAX, 3);
 
-        // limit above the key cap is clamped to 3 ids
-        assert_eq!(bounded_range(1, 50, &bounds, 100), Ok(1..4));
-        // limit below the key cap is honoured
-        assert_eq!(bounded_range(1, 2, &bounds, 100), Ok(1..3));
-        // end_exclusive clips the range when the domain is smaller
-        assert_eq!(bounded_range(1, 50, &bounds, 2), Ok(1..2));
+        let (range, cursor) = bounded_range(1, 50, &bounds, 100).unwrap();
+        assert_eq!(range, 1..4);
+        assert_eq!(cursor, Some(4));
+
+        let (range, cursor) = bounded_range(1, 2, &bounds, 100).unwrap();
+        assert_eq!(range, 1..3);
+        assert_eq!(cursor, Some(3));
+
+        let (range, cursor) = bounded_range(1, 50, &bounds, 2).unwrap();
+        assert_eq!(range, 1..2);
+        assert_eq!(cursor, None);
+    }
+
+    #[test]
+    fn bounded_range_returns_resume_cursor_for_continuation() {
+        let bounds = TtlBounds::new(0, u32::MAX, 3);
+
+        let (first_range, first_cursor) =
+            bounded_range(1, 50, &bounds, 100).unwrap();
+        assert_eq!(first_range, 1..4);
+        assert_eq!(first_cursor, Some(4));
+
+        let (second_range, second_cursor) =
+            bounded_range(first_cursor.unwrap(), 50, &bounds, 100).unwrap();
+        assert_eq!(second_range, 4..7);
+        assert_eq!(second_cursor, Some(7));
+    }
+
+    #[test]
+    fn bounded_range_returns_none_when_sweep_is_complete() {
+        let bounds = TtlBounds::new(0, u32::MAX, 10);
+
+        let (range, cursor) = bounded_range(1, 10, &bounds, 5).unwrap();
+        assert_eq!(range, 1..5);
+        assert_eq!(cursor, None);
+
+        let (range, cursor) = bounded_range(5, 10, &bounds, 5).unwrap();
+        assert_eq!(range, 5..5);
+        assert_eq!(cursor, None);
     }
 
     #[test]
     fn bounded_range_boundary_values() {
         let bounds = TtlBounds::renewal();
 
-        // zero limit → empty sweep
-        assert_eq!(bounded_range(1, 0, &bounds, 100), Ok(1..1));
-        // start beyond the domain → empty sweep (end is clipped below start)
-        let beyond = bounded_range(100, 10, &bounds, 50).unwrap();
-        assert_eq!(beyond, 100..50);
-        assert_eq!(beyond.count(), 0);
-        // start at the last id must not overflow when adding the cap
-        assert_eq!(
-            bounded_range(u32::MAX - 1, 10, &bounds, u32::MAX),
-            Ok((u32::MAX - 1)..u32::MAX)
-        );
-        // u32::MAX start with a large domain stays finite
-        assert_eq!(
-            bounded_range(u32::MAX, 10, &bounds, u32::MAX),
-            Ok(u32::MAX..u32::MAX)
-        );
+        let (range, cursor) = bounded_range(1, 0, &bounds, 100).unwrap();
+        assert_eq!(range, 1..1);
+        assert_eq!(cursor, Some(1));
+
+        let (range, cursor) = bounded_range(100, 10, &bounds, 50).unwrap();
+        assert_eq!(range, 100..50);
+        assert_eq!(range.count(), 0);
+        assert_eq!(cursor, None);
+
+        let (range, cursor) =
+            bounded_range(u32::MAX - 1, 10, &bounds, u32::MAX).unwrap();
+        assert_eq!(range, (u32::MAX - 1)..u32::MAX);
+        assert_eq!(cursor, None);
+
+        let (range, cursor) =
+            bounded_range(u32::MAX, 10, &bounds, u32::MAX).unwrap();
+        assert_eq!(range, u32::MAX..u32::MAX);
+        assert_eq!(cursor, None);
     }
 
     #[test]
@@ -681,7 +708,6 @@ mod tests {
         sweep.record(EntryOutcome::Skipped);
         sweep.record(EntryOutcome::Absent);
 
-        // Absent ids are tracked in `absent` and excluded from `total`, matching legacy sweeps.
         assert_eq!(
             (sweep.total, sweep.touched, sweep.skipped, sweep.absent),
             (3, 2, 1, 1)
@@ -757,8 +783,8 @@ mod tests {
 //   ├── one ledger below WARN           → should NOT touch
 //   ├── exactly at WARN                 → MUST touch
 //   ├── one ledger above WARN           → MUST touch
-//   ├── exactly at CRITICAL             → MUST touch  +  immediate attention
-//   ├── one ledger below CRITICAL       → MUST touch  (warn zone)
+//   ├── exactly at CRITICAL             → MUST touch + immediate attention
+//   ├── one ledger below CRITICAL       → MUST touch (warn zone)
 //   ├── last_touched = current_ledger   → age 0, no touch
 //   ├── last_touched in the future      → saturates to 0, no touch
 //   └── extreme: current = u32::MAX     → age = u32::MAX, must touch
@@ -786,11 +812,8 @@ mod tests {
 mod ttl_near_expiration_tests {
     use super::*;
 
-    // ── needs_touch near WARN_THRESHOLD ───────────────────────────────────────
-
     #[test]
     fn needs_touch_one_below_warn() {
-        // age = WARN_THRESHOLD - 1  → must NOT trigger a touch
         let current = WARN_THRESHOLD - 1;
         let last_touched = 0;
         assert!(!needs_touch(last_touched, current),
@@ -799,7 +822,6 @@ mod ttl_near_expiration_tests {
 
     #[test]
     fn needs_touch_exactly_at_warn() {
-        // age = WARN_THRESHOLD exactly → touch must trigger
         let current = WARN_THRESHOLD;
         let last_touched = 0;
         assert!(needs_touch(last_touched, current),
@@ -808,18 +830,14 @@ mod ttl_near_expiration_tests {
 
     #[test]
     fn needs_touch_one_above_warn() {
-        // age = WARN_THRESHOLD + 1 → touch must trigger
         let current = WARN_THRESHOLD + 1;
         let last_touched = 0;
         assert!(needs_touch(last_touched, current),
             "age {} should require touch", current);
     }
 
-    // ── needs_touch near CRITICAL_THRESHOLD ───────────────────────────────────
-
     #[test]
     fn needs_touch_one_below_critical() {
-        // age = CRITICAL - 1 → still in the warn zone, touch required
         let current = CRITICAL_THRESHOLD - 1;
         let last_touched = 0;
         assert!(needs_touch(last_touched, current),
@@ -828,7 +846,6 @@ mod ttl_near_expiration_tests {
 
     #[test]
     fn needs_touch_exactly_at_critical() {
-        // age = CRITICAL → touch required + immediate attention
         let current = CRITICAL_THRESHOLD;
         let last_touched = 0;
         assert!(needs_touch(last_touched, current),
@@ -837,18 +854,14 @@ mod ttl_near_expiration_tests {
 
     #[test]
     fn needs_touch_one_above_critical() {
-        // age = CRITICAL + 1 → archival imminent, touch required
         let current = CRITICAL_THRESHOLD + 1;
         let last_touched = 0;
         assert!(needs_touch(last_touched, current),
             "age {} (above CRITICAL) should require touch", current);
     }
 
-    // ── age_ledgers boundary behaviour ────────────────────────────────────────
-
     #[test]
     fn age_at_exactly_warn_threshold() {
-        // last_touched = 100, current = 100 + WARN_THRESHOLD
         let last_touched = 100_u32;
         let current = last_touched + WARN_THRESHOLD;
         assert_eq!(age_ledgers(last_touched, current), WARN_THRESHOLD,
@@ -874,8 +887,6 @@ mod ttl_near_expiration_tests {
 
     #[test]
     fn age_saturates_to_zero_for_future_last_touched() {
-        // If last_touched > current_ledger (e.g., clock skew or test data),
-        // age must saturate to 0 rather than wrapping.
         let last_touched = 3_000_000_u32;
         let current = 1_000_000_u32;
         assert_eq!(age_ledgers(last_touched, current), 0,
@@ -886,14 +897,11 @@ mod ttl_near_expiration_tests {
 
     #[test]
     fn age_at_u32_max_current_ledger() {
-        // Extreme: current = u32::MAX, last_touched = 0 → age = u32::MAX
         assert_eq!(age_ledgers(0, u32::MAX), u32::MAX,
             "maximum possible age must be u32::MAX");
         assert!(needs_touch(0, u32::MAX),
             "maximum age must require touch");
     }
-
-    // ── KeyHealth near-expiration observations ────────────────────────────────
 
     #[test]
     fn observe_one_ledger_below_warn_is_healthy() {
@@ -923,7 +931,6 @@ mod ttl_near_expiration_tests {
 
     #[test]
     fn observe_one_below_critical_is_warn_only() {
-        // age = CRITICAL - 1: in the warn zone but NOT yet critical
         let mut h = KeyHealth::empty();
         h.observe(CRITICAL_THRESHOLD - 1);
         assert_eq!(h.keys_below_warn, 1, "age just below CRITICAL should still flag warn");
@@ -942,19 +949,15 @@ mod ttl_near_expiration_tests {
 
     #[test]
     fn health_progression_across_thresholds() {
-        // Simulate a scan that captures keys at every distinct health tier.
         let mut h = KeyHealth::empty();
 
-        // Tier 1: healthy (below WARN)
         h.observe(100_000);
         h.observe(1_999_999);
 
-        // Tier 2: warn zone (>= WARN, < CRIT)
         h.observe(WARN_THRESHOLD);
         h.observe(WARN_THRESHOLD + 500_000);
         h.observe(CRITICAL_THRESHOLD - 1);
 
-        // Tier 3: critical zone (>= CRIT)
         h.observe(CRITICAL_THRESHOLD);
         h.observe(CRITICAL_THRESHOLD + 100_000);
 
@@ -962,33 +965,24 @@ mod ttl_near_expiration_tests {
         assert_eq!(h.min_age, 100_000);
         assert_eq!(h.max_age, CRITICAL_THRESHOLD + 100_000);
 
-        // 5 keys are at or above WARN (tiers 2 + 3)
         assert_eq!(h.keys_below_warn, 5,
             "5 keys should be in warn or critical zone");
-        // 2 keys are at or above CRITICAL
         assert_eq!(h.keys_below_crit, 2,
             "2 keys should be in critical zone");
         assert!(h.needs_immediate_attention());
     }
 
-    // ── should_extend with custom TtlBounds (near-expiration window) ──────────
-
     #[test]
     fn should_extend_custom_window_includes_boundary_ages() {
-        // A window that targets only the near-expiration band:
-        // min = WARN, max = CRITICAL (inclusive on both ends).
         let bounds = TtlBounds::new(WARN_THRESHOLD, CRITICAL_THRESHOLD, DEFAULT_MAX_BATCH_KEYS);
         assert!(bounds.validate().is_ok());
 
-        // At the lower boundary
         assert!(should_extend(0, WARN_THRESHOLD, &bounds),
             "age == WARN_THRESHOLD must be in the near-expiration window");
 
-        // Inside the window
         assert!(should_extend(0, WARN_THRESHOLD + 1, &bounds));
         assert!(should_extend(0, CRITICAL_THRESHOLD - 1, &bounds));
 
-        // At the upper boundary
         assert!(should_extend(0, CRITICAL_THRESHOLD, &bounds),
             "age == CRITICAL_THRESHOLD must be in the near-expiration window");
     }
@@ -997,21 +991,15 @@ mod ttl_near_expiration_tests {
     fn should_extend_custom_window_excludes_outside_ages() {
         let bounds = TtlBounds::new(WARN_THRESHOLD, CRITICAL_THRESHOLD, DEFAULT_MAX_BATCH_KEYS);
 
-        // One ledger below the window
         assert!(!should_extend(0, WARN_THRESHOLD - 1, &bounds),
             "age one below WARN should be outside the window");
 
-        // One ledger above the window
         assert!(!should_extend(0, CRITICAL_THRESHOLD + 1, &bounds),
             "age one above CRITICAL should be outside the window");
     }
 
-    // ── Regression: near-expiration does not affect healthy entries ───────────
-
     #[test]
     fn healthy_entry_is_never_touched_by_renewal_bounds() {
-        // An entry touched 1 000 000 ledgers ago (well under WARN) must
-        // not be selected by the default renewal sweep.
         let bounds = TtlBounds::renewal();
         let last_touched = 500_000_u32;
         let current = last_touched + 1_000_000;
@@ -1021,8 +1009,6 @@ mod ttl_near_expiration_tests {
 
     #[test]
     fn near_expiration_entry_is_always_touched_by_renewal_bounds() {
-        // An entry that has not been touched for WARN_THRESHOLD ledgers must
-        // be selected by the default renewal sweep.
         let bounds = TtlBounds::renewal();
         let last_touched = 0_u32;
         let current = WARN_THRESHOLD;
@@ -1030,11 +1016,8 @@ mod ttl_near_expiration_tests {
             "near-expiration entry must be touched by default renewal bounds");
     }
 
-    // ── BatchSweep near-expiration scenarios ──────────────────────────────────
-
     #[test]
     fn batch_sweep_all_near_expiration_all_touched() {
-        // Simulate a sweep that finds only near-expiration entries.
         let mut sweep = BatchSweep::empty();
         for _ in 0..5 {
             sweep.record(EntryOutcome::Touched);
@@ -1046,19 +1029,14 @@ mod ttl_near_expiration_tests {
 
     #[test]
     fn batch_sweep_mixed_near_expiration_and_healthy() {
-        // Simulate a sweep where some entries are healthy (skipped) and
-        // some are near-expiration (touched).
         let mut sweep = BatchSweep::empty();
 
-        // 3 near-expiration → touched
         for _ in 0..3 {
             sweep.record(EntryOutcome::Touched);
         }
-        // 2 healthy → skipped (outside the age window)
         for _ in 0..2 {
             sweep.record(EntryOutcome::Skipped);
         }
-        // 1 absent → tracked in absent, not counted in total
         sweep.record(EntryOutcome::Absent);
 
         assert_eq!(sweep.total, 5, "total counts only existing entries");
@@ -1070,48 +1048,36 @@ mod ttl_near_expiration_tests {
 
     #[test]
     fn batch_sweep_single_critical_entry_is_counted() {
-        // Verify that a single critical entry flowing through the sweep
-        // produces a non-zero touched count in the accumulator.
         let mut sweep = BatchSweep::empty();
         sweep.record(EntryOutcome::Touched);
         assert_eq!(sweep.touched, 1);
         assert!(sweep.total > 0, "a critical touch must be counted in total");
     }
 
-    // ── BoundsError messages are privacy-safe ─────────────────────────────────
-
     #[test]
     fn bounds_errors_contain_no_caller_data() {
-        // The BoundsError messages are compile-time constants and must not
-        // embed any run-time values (ages, ids, storage data).
         let messages = [
             BoundsError::InvertedAgeWindow.message(),
             BoundsError::ZeroMaxKeys.message(),
             BoundsError::MaxKeysTooLarge.message(),
         ];
         for msg in messages {
-            // Each message must be a non-empty static string.
             assert!(!msg.is_empty(), "BoundsError message must not be empty");
-            // Must not contain any numeric values from the test inputs.
             assert!(!msg.contains("5_000"),
                 "BoundsError message must not embed caller values");
         }
     }
 
     // ── Budget regression gates (#610) ───────────────────────────────────────
-    //
-    // TTL-manager functions are pure (no contract entry-points), but they still
-    // consume host resources that are tracked by the Soroban test budget.
-    // Ceilings are loose regression checks; native Rust underestimates WASM cost.
 
-    const BUDGET_CPU_KEY_HEALTH_100: u64    = 500_000;
-    const BUDGET_MEM_KEY_HEALTH_100: u64    = 100_000;
+    const BUDGET_CPU_KEY_HEALTH_100: u64 = 500_000;
+    const BUDGET_MEM_KEY_HEALTH_100: u64 = 100_000;
 
-    const BUDGET_CPU_BATCH_SWEEP_200: u64   = 800_000;
-    const BUDGET_MEM_BATCH_SWEEP_200: u64   = 160_000;
+    const BUDGET_CPU_BATCH_SWEEP_200: u64 = 800_000;
+    const BUDGET_MEM_BATCH_SWEEP_200: u64 = 160_000;
 
-    const BUDGET_CPU_VALIDATE_BOUNDS: u64   = 100_000;
-    const BUDGET_MEM_VALIDATE_BOUNDS: u64   =  20_000;
+    const BUDGET_CPU_VALIDATE_BOUNDS: u64 = 100_000;
+    const BUDGET_MEM_VALIDATE_BOUNDS: u64 = 20_000;
 
     #[test]
     fn budget_key_health_100_observations_within_limits() {
@@ -1176,7 +1142,7 @@ mod ttl_near_expiration_tests {
         env.budget().reset_default();
         let _ = TtlBounds::renewal().validate();
         let _ = TtlBounds::new(0, u32::MAX, MAX_BATCH_KEYS).validate();
-        let _ = TtlBounds::new(u32::MAX, 0, DEFAULT_MAX_BATCH_KEYS).validate(); // inverted — Err
+        let _ = TtlBounds::new(u32::MAX, 0, DEFAULT_MAX_BATCH_KEYS).validate();
 
         let cpu = env.budget().cpu_instruction_cost();
         let mem = env.budget().memory_bytes_cost();
@@ -1192,8 +1158,6 @@ mod ttl_near_expiration_tests {
         );
     }
 
-    /// Boundary: `bounded_range` with `max_keys = MAX_BATCH_KEYS` (hard cap)
-    /// must compute the result in O(1) and stay within budget.
     #[test]
     fn budget_bounded_range_max_keys_within_limits() {
         let env = Env::default();
