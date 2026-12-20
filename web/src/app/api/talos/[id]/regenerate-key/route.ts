@@ -1,3 +1,4 @@
+import { getClientIp } from "@/lib/client-ip";
 import { withRequestId } from "@/lib/with-request-id";
 import { NextRequest } from "next/server";
 import { db } from "@/db";
@@ -68,10 +69,7 @@ async function _POST(
         .where(eq(tlsTalos.id, id));
 
       // Write audit log (never log key material)
-      const ip =
-        request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-        request.headers.get("x-real-ip") ??
-        null;
+      const ip = getClientIp(request);
 
       await tx.insert(tlsApiAuditLogs).values({
         talosId: id,

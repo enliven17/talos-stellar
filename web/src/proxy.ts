@@ -1,3 +1,4 @@
+import { getClientIp } from "@/lib/client-ip";
 import { NextRequest, NextResponse } from "next/server";
 import {
   applyRateLimitHeaders,
@@ -20,42 +21,6 @@ import {
   getReportingEndpointsHeader,
 } from "@/lib/security-headers.mjs";
 
-// ─── Trusted proxy IP extraction ──────────────────────────────────
-//
-// The number of trusted proxy hops is controlled by TRUSTED_PROXY_DEPTH
-// (default: 1).  A value of 1 means we trust the last entry appended by
-// the first upstream proxy (Vercel / Railway edge).  Set to 0 to use the
-// raw remote address only (not available in Next.js middleware — falls
-// back to x-real-ip).
-//
-// SECURITY: Setting this too high lets clients spoof their IP by injecting
-// leading X-Forwarded-For values.  Match this to your infrastructure's
-// actual proxy depth.
-
-const TRUSTED_PROXY_DEPTH = (() => {
-  const n = parseInt(process.env.TRUSTED_PROXY_DEPTH ?? "1", 10);
-  return isNaN(n) || n < 0 ? 1 : n;
-})();
-
-function getClientIp(request: NextRequest): string {
-  const xff = request.headers.get("x-forwarded-for");
-  if (xff) {
-    const ips = xff.split(",").map((s) => s.trim()).filter(Boolean);
-    // Pick the IP at (total - TRUSTED_PROXY_DEPTH) from the right.
-    // e.g. xff="client, proxy1, proxy2", depth=1 → "proxy1" is trusted,
-    // so the client IP is the entry just before the last `depth` entries.
-    const idx = ips.length - TRUSTED_PROXY_DEPTH - 1;
-    if (idx >= 0 && ips[idx]) return ips[idx];
-    // If depth >= list length, use the first (leftmost) entry.
-    if (ips[0]) return ips[0];
-  }
-
-  const realIp = request.headers.get("x-real-ip");
-  if (realIp) return realIp;
-
-  return "unknown";
-}
-
 function getApiKey(request: NextRequest): string | null {
   const authHeader = request.headers.get("authorization");
   if (authHeader?.startsWith("Bearer ")) {
@@ -75,7 +40,7 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
     return applyContentSecurityPolicy(request);
   }
 
-  const ip = getClientIp(request);
+  const ip = getClientIp(request) ?? "unknown";
   const apiKey = getApiKey(request);
   const method = request.method.toUpperCase();
 
