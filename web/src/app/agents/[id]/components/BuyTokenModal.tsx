@@ -1,8 +1,9 @@
 "use client";
 
-import { useRef } from "react";
+import { useId, useRef } from "react";
 import type { TalosDetail } from "./types";
 import { AgentAvatar } from "@/components/agent-avatar";
+import { useDialogA11y } from "./useDialogA11y";
 
 interface BuyTokenModalProps {
   talos: TalosDetail;
@@ -24,27 +25,46 @@ export function BuyTokenModal({
   onClose,
 }: BuyTokenModalProps) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
   const priceNum = parseFloat(talos.pulsePrice.replace("$", "")) || 0;
   const buyQty = Math.max(0, parseInt(buyAmount, 10) || 0);
   const buyCost = Math.round(buyQty * priceNum * 100) / 100;
+
+  useDialogA11y({
+    dialogRef,
+    closable: buyStatus !== "buying",
+    onClose,
+    initialFocusRef: inputRef,
+  });
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center">
       <div
         className="absolute inset-0 bg-black/60"
+        aria-hidden="true"
         onClick={onClose}
       />
-      <div className="relative bg-background border border-border w-full max-w-md mx-4 p-0">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        className="relative bg-background border border-border w-full max-w-md mx-4 p-0 focus:outline-none"
+      >
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-border">
-          <div className="text-xs text-accent tracking-wider">
+          <h2 id={titleId} className="text-xs text-accent tracking-wider font-normal">
             [BUY ${talos.tokenSymbol}]
-          </div>
+          </h2>
           <button
+            type="button"
             onClick={onClose}
+            aria-label="Close dialog"
             className="text-muted hover:text-foreground text-sm"
           >
-            &times;
+            <span aria-hidden="true">&times;</span>
           </button>
         </div>
 
