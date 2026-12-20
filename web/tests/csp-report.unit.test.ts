@@ -179,6 +179,98 @@ describe("parseCspReports", () => {
     const reports = parseCspReports(JSON.stringify(entries));
     expect(reports).toHaveLength(MAX_REPORTS_PER_BATCH);
   });
+
+  // ─── Reporting API camelCase fields ───────────────────────────────
+
+  it("reads Reporting API camelCase fields in a report-to body", () => {
+    const raw = JSON.stringify([
+      {
+        type: "csp-violation",
+        url: "https://app.example/dashboard",
+        user_agent: "test-agent",
+        body: {
+          effectiveDirective: "script-src-elem",
+          documentURL: "https://app.example/dashboard",
+          blockedURL: "https://cdn.evil.example/x.js",
+          sourceFile: "https://app.example/_next/static/chunks/app.js",
+          lineNumber: 42,
+          columnNumber: 7,
+        },
+      },
+    ]);
+
+    expect(parseCspReports(raw)).toEqual([
+      {
+        directive: "script-src-elem",
+        document: "https://app.example/dashboard",
+        blocked: "https://cdn.evil.example/x.js",
+        source: "https://app.example/_next/static/chunks/app.js",
+        line: 42,
+        column: 7,
+      },
+    ]);
+  });
+
+  it("strips query strings from camelCase URL fields", () => {
+    const raw = JSON.stringify([
+      {
+        type: "csp-violation",
+        body: {
+          effectiveDirective: "connect-src",
+          documentURL: "https://app.example/page?session=super-secret#top",
+          blockedURL: "https://api.example/v1/data?token=abc123",
+        },
+      },
+    ]);
+
+    const [report] = parseCspReports(raw) ?? [];
+    expect(report.document).toBe("https://app.example/page");
+    expect(report.blocked).toBe("https://api.example/v1/data");
+  });
+
+  it("prefers kebab-case over camelCase when both are present", () => {
+    const raw = JSON.stringify([
+      {
+        type: "csp-violation",
+        body: {
+          "effective-directive": "img-src",
+          effectiveDirective: "script-src",
+          "document-uri": "https://app.example/kebab",
+          documentURL: "https://app.example/camel",
+          "blocked-uri": "https://blocked-kebab.example/",
+          blockedURL: "https://blocked-camel.example/",
+        },
+      },
+    ]);
+
+    const [report] = parseCspReports(raw) ?? [];
+    expect(report.directive).toBe("img-src");
+    expect(report.document).toBe("https://app.example/kebab");
+    expect(report.blocked).toBe("https://blocked-kebab.example/");
+  });
+
+  it("recognises a bare object with only camelCase keys as a CSP report", () => {
+    const raw = JSON.stringify({
+      effectiveDirective: "font-src",
+      blockedURL: "https://fonts.evil.example/f.woff2",
+    });
+
+    expect(parseCspReports(raw)).toEqual([
+      {
+        directive: "font-src",
+        document: null,
+        blocked: "https://fonts.evil.example/f.woff2",
+        source: null,
+        line: null,
+        column: null,
+      },
+    ]);
+  });
+
+  it("returns an empty list when camelCase-only fields are not CSP keys", () => {
+    const raw = JSON.stringify({ foo: "bar", baz: 123 });
+    expect(parseCspReports(raw)).toEqual([]);
+  });
 });
 
 // ─── Route (POST /api/csp-report) ─────────────────────────────────
