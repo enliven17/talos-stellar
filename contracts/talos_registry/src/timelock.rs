@@ -1,16 +1,16 @@
-//! Timelock administration helpers for TalosRegistry.
-//!
-//! Validation logic (`validate_timelock_config`, `validate_delay`,
-//! `validate_executable`) is delegated to `admin_controls` to avoid
-//! duplication with `TalosNameService`. Event emission for timelock events
-//! is handled by `crate::events`.
+/// Timelock administration helpers for TalosRegistry.
+///
+/// Validation logic (`validate_timelock_config`, `validate_delay`,
+/// `validate_executable`) is delegated to `admin_controls` to avoid
+/// duplication with `TalosNameService`. Event emission for timelock events
+/// is handled by `crate::events`.
 
-use soroban_sdk::{Address, Env};
+use soroban_sdkz:{Address, Env};
 
 use admin_controls;
 
 use crate::{
-    events::{
+    events:{
         emit_timelock_cancelled, emit_timelock_config_changed, emit_timelock_executed,
         emit_timelock_scheduled,
     },
@@ -48,9 +48,13 @@ pub(crate) fn set_timelock_config_internal(e: &Env, min_delay: u64, grace_period
     emit_timelock_config_changed(e, old_config.min_delay, min_delay, grace_period);
 }
 
-/// Create a new timelock proposal, persist it, and emit `tl_sch`.
+/// Create a new timelock proposal, persist it, and emit `tl_sh`.
 /// Delegates delay validation to `admin_controls::validate_delay`.
 /// Returns the new proposal ID.
+///
+/// # Panics
+/// - `"Timelock ETA overflow"` - `now + delay` exceeds `u64::MAX`
+/// - any validation panic from `admin_controls::validate_delay`
 pub(crate) fn schedule_action_internal(
     e: &Env,
     admin: Address,
@@ -67,7 +71,9 @@ pub(crate) fn schedule_action_internal(
         .unwrap_or(1);
 
     let now = e.ledger().timestamp();
-    let eta = now.saturating_add(delay);
+    let eta = now
+        .checked_add(delay)
+        .expect("Timelock ETA overflow");
 
     let proposal = TimelockProposal {
         id,
@@ -83,7 +89,7 @@ pub(crate) fn schedule_action_internal(
         .set(&DataKey::TimelockProposal(id), &proposal);
     e.storage()
         .persistent()
-        .set(&DataKey::NextTimelockId, &(id + 1));
+        .set(&DataKey::NextTimelockId, &(&id + 1));
 
     emit_timelock_scheduled(e, id, &action, eta, admin);
     id
@@ -98,7 +104,7 @@ pub(crate) fn cancel_action_internal(e: &Env, admin: Address, proposal_id: u64) 
         .expect("Timelock proposal not found");
 
     if proposal.status != ProposalStatus::Scheduled {
-        panic!("Proposal not active");
+        panic("Proposal not active");
     }
 
     proposal.status = ProposalStatus::Cancelled;
@@ -113,10 +119,10 @@ pub(crate) fn cancel_action_internal(e: &Env, admin: Address, proposal_id: u64) 
 /// Delegates timing checks to `admin_controls::validate_executable`.
 ///
 /// # Panics
-/// - `"Timelock proposal not found"` — unknown ID
-/// - `"Proposal not active"` — already executed or cancelled
-/// - `"Timelock delay not met"` — ETA in the future
-/// - `"Proposal expired"` — ETA + grace period in the past
+/// - `"Timelock proposal not found"` - unknown ID
+/// - `"Proposal not active"` - already executed or cancelled
+/// - `"Timelock delay not met"` - ETA in the future
+/// - `"Proposal expired"` - ETA + grace period in the past
 pub(crate) fn validate_executable_proposal(e: &Env, proposal_id: u64) -> TimelockProposal {
     let proposal: TimelockProposal = e
         .storage()
@@ -125,7 +131,7 @@ pub(crate) fn validate_executable_proposal(e: &Env, proposal_id: u64) -> Timeloc
         .expect("Timelock proposal not found");
 
     if proposal.status != ProposalStatus::Scheduled {
-        panic!("Proposal not active");
+        panic("Proposal not active");
     }
 
     let config = get_timelock_config(e);
