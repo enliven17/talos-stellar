@@ -126,6 +126,38 @@ pub fn check_not_paused(env: &Env, domain_id: DomainId) {
     require_not_paused(env, domain_id);
 }
 
+/// Return how many seconds remain in the active pause on `domain_id`.
+///
+/// - `None` when no finite deadline exists: no pause record, a record with
+///   `paused == false`, or an indefinite pause (`expires_at == 0`).
+/// - `Some(0)` when the pause has elapsed (`now >= expires_at`), clamped so
+///   the value never wraps.
+/// - `Some(seconds)` with the positive remainder while time is left.
+///
+/// This helper is **read-only**: it never writes storage, never clears the
+/// pause record, and never emits events. Callers that want an elapsed record
+/// cleared must call [`expire_if_elapsed`] or [`check_not_paused`] themselves.
+pub fn remaining_seconds(env: &Env, domain_id: DomainId) -> Option<u64> {
+    let key = PauseDataKey::PauseStatus(domain_id);
+    let status = env.storage().persistent().get::<_, PauseStatus>(&key)?;
+
+    if !status.paused {
+        return None;
+    }
+
+    if status.expires_at == 0 {
+        // Indefinite pause — no finite remaining time.
+        return None;
+    }
+
+    let now = env.ledger().timestamp();
+    if now >= status.expires_at {
+        Some(0)
+    } else {
+        Some(status.expires_at - now)
+    }
+}
+
 fn emit_domain_paused(env: &Env, domain_id: DomainId, by: &Address, duration: u64) {
     let topics = (symbol_short!("dom_paus"), by.clone());
     env.events().publish(topics, (domain_id, duration));
@@ -426,6 +458,133 @@ mod tests {
         });
         env.as_contract(&cid, || {
             unpause_domain(&env, 1, &unpauser);
+        });
+    }
+
+    // ── remaining_seconds ─────────────────────────────────────────────────────
+
+    /// No record at all → None (domain never paused).
+    #[test]
+    fn test_remaining_seconds_none_when_not_paused() {
+        let (env, _admin) = setup_env();
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            assert_eq!(remaining_seconds(&env, 1), None);
+        });
+    }
+
+    /// Indefinite pause (expires_at == 0) → None, never a finite deadline.
+    #[test]
+    fn test_remaining_seconds_none_for_indefinite_pause() {
+        let (env, admin) = setup_env();
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            pause_domain(&env, 1, &admin, 0); // duration 0 = indefinite
+            assert_eq!(remaining_seconds(&env, 1), None);
+        });
+    }
+
+    /// Active timed pause with time still remaining → Some(positive seconds).
+    #[test]
+    fn test_remaining_seconds_positive_while_active() {
+        let (env, admin) = setup_env();
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            // paused_at = 1_000_000, duration = 100 → expires_at = 1_000_100
+            pause_domain(&env, 1, &admin, 100);
+            assert_eq!(remaining_seconds(&env, 1), Some(100));
+
+            // Advance to 1_000_060 — 40 s left.
+            env.ledger().set_timestamp(1_000_060);
+            assert_eq!(remaining_seconds(&env, 1), Some(40));
+        });
+    }
+
+    /// One second before expiry: exactly 1 s should remain.
+    #[test]
+    fn test_remaining_seconds_one_before_expiry() {
+        let (env, admin) = setup_env();
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            pause_domain(&env, 1, &admin, 100); // expires_at = 1_000_100
+            env.ledger().set_timestamp(1_000_099);
+            assert_eq!(remaining_seconds(&env, 1), Some(1));
+        });
+    }
+
+    /// At the exact expiry timestamp → Some(0).
+    #[test]
+    fn test_remaining_seconds_zero_at_exact_expiry() {
+        let (env, admin) = setup_env();
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            pause_domain(&env, 1, &admin, 100); // expires_at = 1_000_100
+            env.ledger().set_timestamp(1_000_100);
+            assert_eq!(remaining_seconds(&env, 1), Some(0));
+        });
+    }
+
+    /// Past the expiry timestamp → Some(0), clamped, never wraps negative.
+    #[test]
+    fn test_remaining_seconds_zero_after_expiry() {
+        let (env, admin) = setup_env();
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            pause_domain(&env, 1, &admin, 100); // expires_at = 1_000_100
+            env.ledger().set_timestamp(1_000_200); // well past expiry
+            assert_eq!(remaining_seconds(&env, 1), Some(0));
+        });
+    }
+
+    /// After unpause the record has paused=false → None.
+    #[test]
+    fn test_remaining_seconds_none_after_unpause() {
+        let (env, admin) = setup_env();
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            pause_domain(&env, 1, &admin, 100);
+        });
+        env.as_contract(&cid, || {
+            unpause_domain(&env, 1, &admin);
+        });
+        env.as_contract(&cid, || {
+            assert_eq!(remaining_seconds(&env, 1), None);
+        });
+    }
+
+    /// remaining_seconds is read-only: it must not clear the pause record
+    /// even when the pause has elapsed.
+    #[test]
+    fn test_remaining_seconds_does_not_write_storage() {
+        let (env, admin) = setup_env();
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            pause_domain(&env, 1, &admin, 100); // expires_at = 1_000_100
+            env.ledger().set_timestamp(1_000_200); // elapsed
+
+            // Returns Some(0) …
+            assert_eq!(remaining_seconds(&env, 1), Some(0));
+            // … but the raw record is untouched — paused is still true.
+            let raw = get_pause_status(&env, 1).expect("record must still exist");
+            assert!(raw.paused, "remaining_seconds must not write storage");
+        });
+    }
+
+    /// Multiple independent domains each return their own remaining time.
+    #[test]
+    fn test_remaining_seconds_independent_across_domains() {
+        let (env, admin) = setup_env();
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            pause_domain(&env, 1, &admin, 200); // expires_at = 1_000_200
+        });
+        env.as_contract(&cid, || {
+            pause_domain(&env, 2, &admin, 0); // indefinite
+        });
+        env.as_contract(&cid, || {
+            assert_eq!(remaining_seconds(&env, 1), Some(200));
+            assert_eq!(remaining_seconds(&env, 2), None); // indefinite
+            assert_eq!(remaining_seconds(&env, 3), None); // no record
         });
     }
 }

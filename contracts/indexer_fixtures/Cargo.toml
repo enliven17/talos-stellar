@@ -25,3 +25,5 @@ soroban-sdk = { workspace = true, features = ["testutils"] }
 talos-registry = { path = "../talos_registry" }
 talos-name-service = { path = "../talos_name_service" }
 talos-governance = { path = "../talos_governance" }
+pause-control = { path = "../pause_control" }
+admin-controls = { path = "../admin_controls" }

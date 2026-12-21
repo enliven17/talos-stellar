@@ -12,6 +12,7 @@ import {
   negotiateApiVersion,
   stripVersionPrefix,
 } from "@/lib/api-versioning";
+import { getRequestId, REQUEST_ID_HEADER } from "@/lib/api-response";
 import {
   CSP_NONCE_HEADER,
   CSP_REPORT_ENDPOINT,
@@ -83,7 +84,26 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
   // path below, including the 429 rate-limit rejection — a client that gets
   // rate-limited on a deprecated version still needs the Deprecation/Sunset
   // signal so a retry lands on the right version.
-  const versionInfo = negotiateApiVersion(pathname);
+  const versionInfo = negotiateApiVersion(
+    pathname,
+    request.headers.get("accept-version"),
+  );
+
+  if (versionInfo.error) {
+    const requestId = getRequestId(request);
+    return NextResponse.json(
+      {
+        code: versionInfo.error.code,
+        message: versionInfo.error.message,
+        requestId,
+        supportedVersions: versionInfo.error.supportedVersions,
+      },
+      {
+        status: versionInfo.error.status,
+        headers: { [REQUEST_ID_HEADER]: requestId },
+      },
+    );
+  }
 
   // Identify which policy bucket applies to this request.
   const isAuthRoute =
