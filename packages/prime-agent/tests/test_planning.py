@@ -315,6 +315,44 @@ class TestPlanEmitterRanking:
         plan = emitter.build([p])
         assert plan.estimated_cost_usdc == 0.0
 
+    def test_tie_breaker_by_talos_id_ignores_discovery_order(self):
+        p_b = _make_provider(talosId="talos-b", serviceName="Market Analysis", price=5.0)
+        p_a = _make_provider(talosId="talos-a", serviceName="Market Analysis", price=5.0)
+        emitter = PlanEmitter(gtm_budget=200.0, spent_this_period=0.0, approval_threshold=10.0)
+        plan_ba = emitter.build([p_b, p_a], target_service="market")
+        plan_ab = emitter.build([p_a, p_b], target_service="market")
+        assert [p["talos_id"] for p in plan_ba.eligible_providers] == ["talos-a", "talos-b"]
+        assert [p["talos_id"] for p in plan_ab.eligible_providers] == ["talos-a", "talos-b"]
+        assert plan_ba.plan_digest == plan_ab.plan_digest
+
+    def test_tie_breaker_by_service_name_when_talos_id_equal(self):
+        p_beta = _make_provider(talosId="talos-same", serviceName="Beta Analysis", price=5.0)
+        p_alpha = _make_provider(talosId="talos-same", serviceName="Alpha Analysis", price=5.0)
+        emitter = PlanEmitter(gtm_budget=200.0, spent_this_period=0.0, approval_threshold=10.0)
+        plan_ba = emitter.build([p_beta, p_alpha], target_service="analysis")
+        plan_ab = emitter.build([p_alpha, p_beta], target_service="analysis")
+        assert [p["service_name"] for p in plan_ba.eligible_providers] == [
+            "Alpha Analysis",
+            "Beta Analysis",
+        ]
+        assert [p["service_name"] for p in plan_ab.eligible_providers] == [
+            "Alpha Analysis",
+            "Beta Analysis",
+        ]
+        assert plan_ba.plan_digest == plan_ab.plan_digest
+
+    def test_tie_breaker_case_insensitive_service_name_boundary(self):
+        p_lower = _make_provider(talosId="talos-same", serviceName="zebra market", price=5.0)
+        p_upper = _make_provider(talosId="talos-same", serviceName="Alpha market", price=5.0)
+        emitter = PlanEmitter(gtm_budget=200.0, spent_this_period=0.0, approval_threshold=10.0)
+        plan_1 = emitter.build([p_lower, p_upper], target_service="market")
+        plan_2 = emitter.build([p_upper, p_lower], target_service="market")
+        assert [p["service_name"] for p in plan_1.eligible_providers] == [
+            "Alpha market",
+            "zebra market",
+        ]
+        assert plan_1.plan_digest == plan_2.plan_digest
+
 
 class TestPlanEmitterDigest:
     def test_digest_is_sha256_hex_64_chars(self):

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { backoffMs, decideRetry } from "../src/lib/jobs/retry";
+import { backoffMs, decideRetry, MIN_RETRY_DELAY_MS } from "../src/lib/jobs/retry";
 
 describe("jobs/retry — backoffMs", () => {
   it("grows exponentially with attempts for transient jobs", () => {
@@ -21,13 +21,19 @@ describe("jobs/retry — backoffMs", () => {
     expect(backoffMs("rate_limited", 20, noJitter)).toBe(15 * 60_000);
   });
 
-  it("applies full jitter — result is in [0, exponentialValue)", () => {
+  it("applies full jitter — result is in [MIN_RETRY_DELAY_MS, exponentialValue)", () => {
     const exponentialValue = 4_000; // attempts=3 → base 1000 * 2^2
     for (const random of [0, 0.5, 0.999999]) {
       const delay = backoffMs("transient", 3, () => random);
-      expect(delay).toBeGreaterThanOrEqual(0);
+      expect(delay).toBeGreaterThanOrEqual(MIN_RETRY_DELAY_MS);
       expect(delay).toBeLessThan(exponentialValue);
     }
+  });
+
+  it("clamps a zero-jitter sample to the documented minimum delay floor", () => {
+    // Before: random=0 returned 0ms (immediate retry). After: floor applies.
+    expect(backoffMs("transient", 1, () => 0)).toBe(MIN_RETRY_DELAY_MS);
+    expect(backoffMs("rate_limited", 1, () => 0)).toBe(MIN_RETRY_DELAY_MS);
   });
 });
 

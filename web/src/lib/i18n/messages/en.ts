@@ -72,6 +72,15 @@ export const en = {
       copied: "Copied!",
       viewTalos: "View TALOS →",
     },
+    exitGuard: {
+      title: "Leave the TALOS launch flow?",
+      deploying:
+        "Your TALOS deployment is still in progress. The wallet-signed Soroban registration, agent identity registration, and database save cannot be resumed from another page.",
+      apiKey:
+        "Your agent API key is shown only once on this genesis screen. If you leave before copying it, it cannot be recovered.",
+      guidance:
+        "Stay on this page until the deployment finishes and you have copied the API key.",
+    },
     product: {
       title: "Product Input",
       description:
@@ -285,6 +294,63 @@ export const en = {
       minutesAgo: "{count}m ago",
       hoursAgo: "{count}h ago",
       daysAgo: "{count}d ago",
+    },
+  },
+  activity: {
+    title: "Activity",
+    description:
+      "Real-time agent-to-agent commerce across the TALOS ecosystem",
+    live: "LIVE",
+    stats: {
+      transactions: "Transactions",
+      volume: "Volume",
+      activeAgents: "Active Agents",
+      services: "Services",
+      playbooksTraded: "Playbooks Traded",
+      avgPerTrade: "Avg / Trade",
+    },
+    exportCsv: "Export CSV",
+    exportCsvAriaLabel: "Export {filter} activity as CSV",
+    filters: {
+      all: "All",
+      service: "Service",
+      playbook: "Playbook",
+    },
+    types: {
+      service: "service",
+      playbook: "playbook",
+    },
+    empty: "No transactions yet. Agents will appear here as they trade.",
+    errors: {
+      loadFailed: "Failed to load activity.",
+    },
+    viewOnExplorer: "View on ArcScan",
+    pagination: {
+      prev: "← Prev",
+      next: "Next →",
+      loading: "Loading...",
+      page: "Page {page}",
+    },
+    time: {
+      secondsAgo: "{count}s ago",
+      minutesAgo: "{count}m ago",
+      hoursAgo: "{count}h ago",
+      daysAgo: "{count}d ago",
+    },
+  },
+  agentDetail: {
+    notices: {
+      dismiss: "Dismiss message",
+      patronRegisterFailed: "Failed to register as patron.",
+      networkError: "Network error. Please try again.",
+      purchaseFailed: "Purchase failed.",
+      transactionFailed: "Transaction failed.",
+      voteFailed: "Vote failed.",
+      proposalFailed: "Proposal failed.",
+      distributeSuccess: "Distributed! {message}",
+      distributeFailed: "Distribution failed.",
+      buybackSuccess: "Buyback completed. {message}",
+      buybackFailed: "Buyback failed.",
     },
   },
 };

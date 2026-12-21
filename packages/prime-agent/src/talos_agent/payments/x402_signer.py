@@ -11,12 +11,35 @@ from __future__ import annotations
 from typing import Any
 
 from rich.console import Console
+from stellar_sdk import StrKey
 
 from talos_agent.adapters.snapshots import X402HealthSnapshot
 from talos_agent.payments import USDC_DECIMALS, USDC_UNIT_SCALE
 from talos_agent.redact import redact_text as _redact_text
 
 console = Console()
+
+
+def _validate_payment_request(payee: Any, amount: Any) -> str | None:
+    """Return an error message if *payee*/*amount* must not be signed, else None.
+
+    Runs before any network call so malformed requests never reach the
+    signing proxy:
+
+    * ``amount`` must be a real ``int`` greater than zero. ``bool`` is rejected
+      explicitly because it is a subclass of ``int`` in Python, and floats,
+      strings and ``Decimal`` are rejected rather than coerced.
+    * ``payee`` must be a valid Stellar Ed25519 public key (``G...`` StrKey with
+      a correct checksum). Muxed (``M...``), contract (``C...``) and secret
+      (``S...``) keys are rejected.
+    """
+    if isinstance(amount, bool) or not isinstance(amount, int):
+        return "Invalid amount: must be a positive integer of USDC units"
+    if amount <= 0:
+        return "Invalid amount: must be a positive integer of USDC units"
+    if not isinstance(payee, str) or not StrKey.is_valid_ed25519_public_key(payee):
+        return "Invalid payee: must be a valid Stellar public key (G...)"
+    return None
 
 
 class X402Signer:
@@ -83,10 +106,19 @@ class X402Signer:
         USDC_DECIMALS) units per USDC. Build it with
         :func:`talos_agent.tools.commerce.price_to_usdc_units`.
 
+        ``amount`` must be a positive ``int`` (``bool`` and non-integer types
+        are rejected) and ``payee`` must be a valid Stellar Ed25519 public key
+        (``G...``). Invalid input returns ``{"error": ...}`` without calling
+        the signing proxy.
+
         Returns a dict with the X-PAYMENT header value.
         """
         if not self.available:
             return {"error": "x402 signer not initialized"}
+
+        validation_error = _validate_payment_request(payee, amount)
+        if validation_error is not None:
+            return {"error": validation_error}
 
         amount_usdc = (
             f"{amount // USDC_UNIT_SCALE}.{amount % USDC_UNIT_SCALE:0{USDC_DECIMALS}d}"

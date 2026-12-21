@@ -636,7 +636,7 @@ class TestStellarKitTransfers:
         kit = StellarKit(mock_api)
         await kit.initialize()
         result = await kit.transfer_xlm(
-            "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ", 50.0
+            "GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57", 50.0
         )
 
         assert result["status"] == "submitted"
@@ -651,7 +651,7 @@ class TestStellarKitTransfers:
         kit = StellarKit(mock_api)
         await kit.initialize()
         result = await kit.transfer_xlm(
-            "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ", 50.0
+            "GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57", 50.0
         )
 
         assert "error" in result
@@ -740,14 +740,14 @@ class TestX402SignerPaymentSigning:
         await signer.initialize()
 
         result = await signer.sign_payment(
-            payee="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ",
+            payee="GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57",
             amount=1_000_000,
             asset_code="USDC",
         )
 
         assert result["status"] == "signed"
         assert "paymentHeader" in result
-        assert result["to"] == "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ"
+        assert result["to"] == "GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57"
         assert result["amount"] == 1_000_000
 
     @pytest.mark.asyncio
@@ -757,7 +757,7 @@ class TestX402SignerPaymentSigning:
 
         signer = X402Signer(mock_api)
         result = await signer.sign_payment(
-            payee="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ",
+            payee="GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57",
             amount=1_000_000,
         )
 
@@ -785,7 +785,7 @@ class TestX402SignerPaymentSigning:
         await signer.initialize()
 
         result = await signer.sign_payment(
-            payee="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ",
+            payee="GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57",
             amount=500_000,
             asset_code="PULSE",
             asset_issuer="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMX",
@@ -817,7 +817,7 @@ class TestX402SignerPaymentSigning:
         await signer.initialize()
 
         result = await signer.sign_payment(
-            payee="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ",
+            payee="GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57",
             amount=1_000_000,
         )
 
@@ -840,7 +840,7 @@ class TestX402SignerPaymentSigning:
         await signer.initialize()
 
         result = await signer.sign_payment(
-            payee="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ",
+            payee="GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57",
             amount=1_000_000,
         )
 
@@ -869,7 +869,7 @@ class TestX402SignerMultipleAssets:
         await signer.initialize()
 
         result = await signer.sign_payment(
-            payee="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ",
+            payee="GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57",
             amount=10_000_000,
             asset_code="USDC",
         )
@@ -894,7 +894,7 @@ class TestX402SignerMultipleAssets:
         await signer.initialize()
 
         result = await signer.sign_payment(
-            payee="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ",
+            payee="GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57",
             amount=50_000_000,
             asset_code="USDC",  # Default
         )

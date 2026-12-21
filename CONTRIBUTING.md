@@ -25,7 +25,16 @@ missing or outdated required tools make the command exit with a non-zero code.
 Use `pnpm doctor:json` for machine-readable findings, including each tool's
 expected range and observed version. The JSON report preserves the doctor's
 stable exit codes. Run its mocked platform-independent checks with
-`pnpm doctor:test`.
+`pnpm doctor:test`. The doctor also reports a `codeowners` finding: every
+pattern in [`.github/CODEOWNERS`](.github/CODEOWNERS) must still match at least
+one tracked file so moved paths do not silently lose their reviewers.
+
+To run that check on its own, use `pnpm codeowners:check` (or
+`pnpm codeowners:check:json` for CI). It reads the local tracked tree with
+`git ls-files`; it never contacts GitHub. Stale patterns are reported with
+their CODEOWNERS line number. Focused fixtures live in
+`scripts/check-codeowners-patterns.test.mjs` and run with
+`pnpm test:codeowners`.
 
 For an offline-reviewable release evidence bundle, run
 `pnpm release:evidence -- --baseline <full-commit-sha>` with required check
@@ -719,8 +728,7 @@ class RedisSeenStore implements SeenStore {
 
 ### Compatibility notes
 
-- Requires `fetch` and `ReadableStream` (native in browsers and Node ≥ 18).
-- In Node 18 you may need `--experimental-fetch` if not enabled by default; Node 20+ needs nothing.
+- Requires `fetch` and `ReadableStream` (native in browsers and Node ≥ 20, the minimum supported Node version).
 - The `fetch` option in `TalosEventStreamOptions` lets you inject a polyfill or mock for older runtimes and tests.
 
 ### Local verification

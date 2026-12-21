@@ -2,22 +2,24 @@ import { NextRequest } from "next/server";
 import { verifyInternalSecret } from "@/lib/admin-auth";
 import { cleanupExpiredIdempotencyKeys, idempotencyConfig } from "@/lib/idempotency";
 import { logger } from "@/lib/logger";
+import { pruneExpiredNonces } from "@/lib/transfer-signature";
 
 /**
  * POST /api/internal/idempotency/cleanup
  *
- * Removes one bounded batch of completed commerce-job idempotency records
- * whose retention window has elapsed, then returns a structured summary.
+ * Removes one bounded batch of completed commerce-job idempotency records and
+ * consumed transfer nonces whose retention windows have elapsed, then returns
+ * a structured summary.
  * Meant to be hit on an interval by an external scheduler (Vercel Cron, a
  * Railway cron service, GitHub Actions schedule, etc.) — see
  * `web/docs/LOAD_TESTING.md` for the same operating model used by the jobs
  * and outbox drain endpoints.
  *
  * Safe to re-run: every run deletes at most
- * `IDEMPOTENCY_CLEANUP_BATCH_SIZE` rows (hard-capped at 5,000), only rows in
- * the terminal "completed" state are ever eligible, and a run with nothing to
- * do is a cheap no-op. Operators can pass `?limit=<n>` to bound a manual run
- * further; a malformed limit is rejected with 400.
+ * `IDEMPOTENCY_CLEANUP_BATCH_SIZE` rows (hard-capped at 5,000). Only completed
+ * idempotency records and nonces beyond their retention windows are eligible.
+ * Operators can pass `?limit=<n>` to bound a manual run further; a malformed
+ * limit is rejected with 400.
  *
  * Auth: `x-internal-idempotency-secret: <INTERNAL_IDEMPOTENCY_SECRET>`.
  *
@@ -44,15 +46,25 @@ export async function POST(request: NextRequest) {
   }
 
   const result = await cleanupExpiredIdempotencyKeys({ limit });
+  let noncesDeleted: number;
+  try {
+    noncesDeleted = await pruneExpiredNonces({ limit: result.limit });
+  } catch (error) {
+    logger.error(
+      { event: "transfer_nonce_cleanup_failed", limit: result.limit, error },
+      "consumed transfer nonce cleanup failed",
+    );
+    return Response.json({ error: "Consumed transfer nonce cleanup failed" }, { status: 500 });
+  }
 
   if (result.code === "invalid_options") {
-    return Response.json(result, { status: 400 });
+    return Response.json({ ...result, noncesDeleted }, { status: 400 });
   }
 
   if (result.code === "table_missing" || result.code === "column_missing") {
     // Not an application error — the ledger is not provisioned. Report the
     // degradation without a 5xx so scheduler alerting stays meaningful.
-    return Response.json(result, { status: 200 });
+    return Response.json({ ...result, noncesDeleted }, { status: 200 });
   }
 
   if (!result.ok) {
@@ -60,7 +72,7 @@ export async function POST(request: NextRequest) {
       { event: "idempotency_cleanup_failed", code: result.code, limit: result.limit },
       "completed idempotency key cleanup failed",
     );
-    return Response.json(result, { status: 500 });
+    return Response.json({ ...result, noncesDeleted }, { status: 500 });
   }
 
   if (result.deleted > 0) {
@@ -78,5 +90,9 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  return Response.json({ ...result, retentionMs: idempotencyConfig.retentionMs });
+  return Response.json({
+    ...result,
+    noncesDeleted,
+    retentionMs: idempotencyConfig.retentionMs,
+  });
 }

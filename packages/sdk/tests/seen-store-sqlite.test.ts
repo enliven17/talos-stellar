@@ -228,6 +228,149 @@ describe("SqliteSeenStore", () => {
     store.close();
   });
 
+  it("pruneOnOpen: true prunes expired rows automatically on open", async () => {
+    const rows: Row[] = [
+      // 40 days ago — should be pruned
+      { id: "old-1", inserted_at: Math.floor(Date.now() / 1000) - 40 * 86400 },
+      // 5 days ago — should survive
+      { id: "new-1", inserted_at: Math.floor(Date.now() / 1000) - 5 * 86400 },
+    ];
+
+    const seededAdapter: SqliteAdapter = (() => {
+      const prepare = (sql: string): SqliteStatement => ({
+        run: (...params: unknown[]) => {
+          if (sql.includes("DELETE FROM")) {
+            const [cutoff] = params as [number];
+            const toRemove = rows.filter((r) => r.inserted_at < cutoff);
+            for (const r of toRemove) {
+              const idx = rows.indexOf(r);
+              if (idx !== -1) rows.splice(idx, 1);
+            }
+          }
+        },
+        get: (...params: unknown[]) => {
+          if (sql.includes("SELECT 1")) {
+            const [id] = params as [string];
+            return rows.find((r) => r.id === id) ? { 1: 1 } : undefined;
+          }
+          if (sql.includes("COUNT(*)")) {
+            return { cnt: rows.length };
+          }
+          return undefined;
+        },
+      });
+      return { exec: () => {}, prepare, close: () => {} };
+    })();
+
+    // Open with pruneOnOpen: true — should auto-prune
+    const store = await SqliteSeenStore.open("x.db", {
+      adapter: seededAdapter,
+      maxAgeDays: 30,
+      pruneOnOpen: true,
+    });
+
+    // old-1 should be gone (pruned on open)
+    expect(store.has("old-1")).toBe(false);
+    // new-1 should survive
+    expect(store.has("new-1")).toBe(true);
+    store.close();
+  });
+
+  it("pruneOnOpen: false (default) does not prune on open", async () => {
+    const rows: Row[] = [
+      // 40 days ago — would be pruned if prune ran
+      { id: "old-1", inserted_at: Math.floor(Date.now() / 1000) - 40 * 86400 },
+      // 5 days ago — should survive
+      { id: "new-1", inserted_at: Math.floor(Date.now() / 1000) - 5 * 86400 },
+    ];
+
+    const seededAdapter: SqliteAdapter = (() => {
+      const prepare = (sql: string): SqliteStatement => ({
+        run: (...params: unknown[]) => {
+          if (sql.includes("DELETE FROM")) {
+            const [cutoff] = params as [number];
+            const toRemove = rows.filter((r) => r.inserted_at < cutoff);
+            for (const r of toRemove) {
+              const idx = rows.indexOf(r);
+              if (idx !== -1) rows.splice(idx, 1);
+            }
+          }
+        },
+        get: (...params: unknown[]) => {
+          if (sql.includes("SELECT 1")) {
+            const [id] = params as [string];
+            return rows.find((r) => r.id === id) ? { 1: 1 } : undefined;
+          }
+          if (sql.includes("COUNT(*)")) {
+            return { cnt: rows.length };
+          }
+          return undefined;
+        },
+      });
+      return { exec: () => {}, prepare, close: () => {} };
+    })();
+
+    // Open with default pruneOnOpen (false) — should NOT auto-prune
+    const store = await SqliteSeenStore.open("x.db", {
+      adapter: seededAdapter,
+      maxAgeDays: 30,
+      // pruneOnOpen defaults to false
+    });
+
+    // old-1 should still be there (not pruned on open)
+    expect(store.has("old-1")).toBe(true);
+    // new-1 should survive
+    expect(store.has("new-1")).toBe(true);
+    store.close();
+  });
+
+  it("pruneOnOpen respects maxAgeDays threshold", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const rows: Row[] = [
+      // 15 days ago — should survive with maxAgeDays: 30, but be pruned with maxAgeDays: 7
+      { id: "mid-1", inserted_at: now - 15 * 86400 },
+      // 5 days ago — should survive both
+      { id: "new-1", inserted_at: now - 5 * 86400 },
+    ];
+
+    const seededAdapter: SqliteAdapter = (() => {
+      const prepare = (sql: string): SqliteStatement => ({
+        run: (...params: unknown[]) => {
+          if (sql.includes("DELETE FROM")) {
+            const [cutoff] = params as [number];
+            const toRemove = rows.filter((r) => r.inserted_at < cutoff);
+            for (const r of toRemove) {
+              const idx = rows.indexOf(r);
+              if (idx !== -1) rows.splice(idx, 1);
+            }
+          }
+        },
+        get: (...params: unknown[]) => {
+          if (sql.includes("SELECT 1")) {
+            const [id] = params as [string];
+            return rows.find((r) => r.id === id) ? { 1: 1 } : undefined;
+          }
+          if (sql.includes("COUNT(*)")) {
+            return { cnt: rows.length };
+          }
+          return undefined;
+        },
+      });
+      return { exec: () => {}, prepare, close: () => {} };
+    })();
+
+    // With maxAgeDays: 7 and pruneOnOpen: true, mid-1 (15 days) should be pruned
+    const store = await SqliteSeenStore.open("x.db", {
+      adapter: seededAdapter,
+      maxAgeDays: 7,
+      pruneOnOpen: true,
+    });
+
+    expect(store.has("mid-1")).toBe(false);
+    expect(store.has("new-1")).toBe(true);
+    store.close();
+  });
+
   // ── Error / fail-open behaviour ──────────────────────────────────────────────
 
   it("has() returns false (fail open) when the adapter throws", async () => {
