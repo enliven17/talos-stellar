@@ -196,6 +196,14 @@ Reclamation runs through `cleanupExpiredIdempotencyKeys()` in
   rather than thrown.
 - Re-running is idempotent; a run with nothing expired is a cheap no-op `SELECT`.
 
+The same authenticated maintenance request also prunes consumed transfer nonces from
+`tls_consumed_nonces`. Each run processes at most the shared cleanup limit (default 500,
+hard-capped at 5,000) and reports the removed nonce count as `noncesDeleted`. A nonce is
+retained until its signed authorization expiry plus `NONCE_RETENTION_SECONDS` (one hour);
+nonces at the boundary or with a still-open authorization window are not deleted. Configure
+the scheduler with the existing `INTERNAL_IDEMPOTENCY_SECRET` header as documented in
+`web/.env.example`.
+
 ---
 
 ## Conflict Errors
