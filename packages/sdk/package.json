@@ -7,10 +7,10 @@
   "types": "dist/esm/index.d.ts",
   "exports": {
     ".": {
-      "import": "./dist/esm/index.js",
-      "require": "./dist/cjs/index.cjs",
       "types": "./dist/esm/index.d.ts",
-      "browser": "./dist/browser/sdk.bundle.js"
+      "browser": "./dist/browser/sdk.bundle.js",
+      "import": "./dist/esm/index.js",
+      "require": "./dist/cjs/index.cjs"
     },
     "./webhooks": {
       "types": "./dist/esm/webhooks.d.ts",
@@ -26,6 +26,11 @@
       "types": "./dist/esm/errors.d.ts",
       "import": "./dist/esm/errors.js",
       "require": "./dist/cjs/errors.cjs"
+    },
+    "./testing": {
+      "types": "./dist/esm/testing/index.d.ts",
+      "import": "./dist/esm/testing/index.js",
+      "require": "./dist/cjs/testing/index.cjs"
     }
   },
   "bin": {
@@ -46,7 +51,9 @@
     "fixtures:check": "node scripts/generate-chaos-fixtures.mjs --check",
     "dev": "tsc --watch",
     "test": "vitest run",
-    "generate:types": "openapi-typescript \"../../web/tests/fixtures/openapi.snapshot.json\" -o \"src/generated-types.ts\"",
+    "test:examples": "vitest run tests/examples.smoke.test.ts",
+    "typecheck:examples": "tsc --project tsconfig.examples.json",
+    "generate:types": "openapi-typescript \"../../web/tests/fixtures/openapi.snapshot.json\" -o \"src/generated-types.ts\" && node scripts/add-provenance-header.mjs",
     "compat:exports": "node scripts/smoke-export-map.mjs",
     "compat:edge": "node scripts/smoke-edge.mjs",
     "compat:node-esm": "node scripts/smoke-node-esm.mjs",
@@ -62,7 +69,7 @@
     "@types/node": "^26.6.5",
     "esbuild": "^0.28.2",
     "openapi-typescript": "^7.4.3",
-    "typescript": "^7.0.2",
+    "typescript": "^5.9.3",
     "vitest": "^4.1.2"
   },
   "license": "MIT",

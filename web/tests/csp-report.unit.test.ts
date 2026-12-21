@@ -41,6 +41,50 @@ function makeReportRequest(
   });
 }
 
+function makeExactByteReport(byteLength: number): string {
+  const prefix =
+    '{"csp-report":{"violated-directive":"script-src-elem","blocked-uri":"';
+  const suffix = '"}}';
+  const paddingLength = byteLength - Buffer.byteLength(prefix + suffix, "utf8");
+  if (paddingLength < 0) {
+    throw new Error("byteLength is below the report envelope size");
+  }
+  return `${prefix}${"a".repeat(paddingLength)}${suffix}`;
+}
+
+function makeStreamingReportRequest(chunks: Uint8Array[]) {
+  let pulls = 0;
+  let cancelled = false;
+
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (pulls >= chunks.length) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(chunks[pulls]);
+      pulls += 1;
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+
+  const request = new NextRequest("http://localhost/api/csp-report", {
+    method: "POST",
+    headers: {
+      "content-type": "application/csp-report",
+    },
+    body,
+    duplex: "half",
+  });
+
+  return {
+    request,
+    state: () => ({ pulls, cancelled }),
+  };
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
 });
@@ -363,6 +407,54 @@ describe("POST /api/csp-report", () => {
     const res = await POST(makeReportRequest(oversized));
 
     expect(res.status).toBe(413);
+    expect(logger.info).not.toHaveBeenCalled();
+  });
+
+  it("rejects multibyte bodies by byte length, not UTF-16 string length", async () => {
+    const body = JSON.stringify({
+      "csp-report": {
+        "violated-directive": "script-src-elem",
+        "blocked-uri": `https://evil.example/${"é".repeat(MAX_CSP_REPORT_BYTES / 2)}`,
+      },
+    });
+    expect(body.length).toBeLessThanOrEqual(MAX_CSP_REPORT_BYTES);
+    expect(Buffer.byteLength(body, "utf8")).toBeGreaterThan(
+      MAX_CSP_REPORT_BYTES,
+    );
+
+    const res = await POST(makeReportRequest(body));
+
+    expect(res.status).toBe(413);
+    expect(logger.info).not.toHaveBeenCalled();
+  });
+
+  it("accepts a body exactly at the byte limit with a 204", async () => {
+    const body = makeExactByteReport(MAX_CSP_REPORT_BYTES);
+    expect(Buffer.byteLength(body, "utf8")).toBe(MAX_CSP_REPORT_BYTES);
+
+    const res = await POST(makeReportRequest(body));
+
+    expect(res.status).toBe(204);
+    expect(logger.info).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops reading a streamed body as soon as the byte limit is exceeded", async () => {
+    const encoder = new TextEncoder();
+    const chunks = [
+      encoder.encode(
+        '{"csp-report":{"violated-directive":"script-src-elem","blocked-uri":"',
+      ),
+      encoder.encode("a".repeat(MAX_CSP_REPORT_BYTES + 1)),
+      encoder.encode('"}}'),
+    ];
+    const { request, state } = makeStreamingReportRequest(chunks);
+    expect(request.headers.get("content-length")).toBeNull();
+
+    const res = await POST(request);
+
+    expect(res.status).toBe(413);
+    expect(state().pulls).toBe(2);
+    expect(state().cancelled).toBe(true);
     expect(logger.info).not.toHaveBeenCalled();
   });
 

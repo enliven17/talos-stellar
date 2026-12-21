@@ -217,14 +217,15 @@ export function DeadLetterClient() {
         <div className="space-y-3">
           <div className="overflow-x-auto border border-border">
             <table className="w-full text-left text-xs font-mono">
+              <caption className="sr-only">Outbox dead-letter events</caption>
               <thead className="bg-surface border-b border-border text-muted">
                 <tr>
-                  <th className="px-3 py-2 font-medium">Dead-lettered</th>
-                  <th className="px-3 py-2 font-medium">Event type</th>
-                  <th className="px-3 py-2 font-medium">Aggregate</th>
-                  <th className="px-3 py-2 font-medium">Attempts</th>
-                  <th className="px-3 py-2 font-medium">Last error</th>
-                  <th className="px-3 py-2 font-medium sr-only">Actions</th>
+                  <th scope="col" className="px-3 py-2 font-medium">Dead-lettered</th>
+                  <th scope="col" className="px-3 py-2 font-medium">Event type</th>
+                  <th scope="col" className="px-3 py-2 font-medium">Aggregate</th>
+                  <th scope="col" className="px-3 py-2 font-medium">Attempts</th>
+                  <th scope="col" className="px-3 py-2 font-medium">Last error</th>
+                  <th scope="col" className="px-3 py-2 font-medium sr-only">Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -260,6 +261,11 @@ export function DeadLetterClient() {
                               type="button"
                               disabled={state?.status === "pending"}
                               onClick={() => void retry(row.id)}
+                              aria-label={
+                                state?.status === "pending"
+                                  ? `Retrying dead-letter event ${row.eventType} for ${row.aggregateType}:${row.aggregateId}`
+                                  : `Retry dead-letter event ${row.eventType} for ${row.aggregateType}:${row.aggregateId}`
+                              }
                               className="px-3 py-1 border border-border text-nav-foreground hover:bg-surface-hover disabled:opacity-50"
                               data-testid="dlq-retry"
                             >

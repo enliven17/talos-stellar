@@ -12,6 +12,7 @@ import {
   parseProposalFilters,
   type ProposalFilters,
 } from "@/lib/proposals-filters";
+import { useTranslation, type TranslateFn } from "@/lib/i18n";
 
 interface Proposal {
   id: string;
@@ -28,14 +29,14 @@ interface Proposal {
   createdAt: string;
 }
 
-function getRelativeTime(dateStr: string): string {
+function getRelativeTime(dateStr: string, t: TranslateFn): string {
   const diff = Date.now() - new Date(dateStr).getTime();
   const minutes = Math.floor(diff / 60000);
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 1) return t("proposals.time.justNow");
+  if (minutes < 60) return t("proposals.time.minutesAgo", { count: minutes });
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  return `${Math.floor(hours / 24)}d ago`;
+  if (hours < 24) return t("proposals.time.hoursAgo", { count: hours });
+  return t("proposals.time.daysAgo", { count: Math.floor(hours / 24) });
 }
 
 const STATUS_STYLE: Record<string, string> = {
@@ -68,6 +69,7 @@ export function ProposalsClient() {
     () => parseProposalFilters(new URLSearchParams(query)),
     [query],
   );
+  const { t } = useTranslation();
 
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -76,6 +78,7 @@ export function ProposalsClient() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [voting, setVoting] = useState<Record<string, boolean>>({});
+  const [voteStatus, setVoteStatus] = useState<string>("");
   // Ignore responses from a previous filter selection that arrive late.
   const requestId = useRef(0);
 
@@ -162,14 +165,15 @@ export function ProposalsClient() {
                 : p,
             ),
           );
+          setVoteStatus(`Proposal "${proposal.title}" ${decision}.`);
         } else {
-          alert(data.error || "Vote failed");
+          alert(data.error || t("proposals.voteFailed"));
         }
       } finally {
         setVoting((v) => ({ ...v, [proposal.id]: false }));
       }
     },
-    [address],
+    [address, t],
   );
 
   const pending = proposals.filter((p) => p.status === "pending").length;
@@ -183,7 +187,8 @@ export function ProposalsClient() {
             <span className="text-accent font-bold">{proposals.length}</span> loaded
           </span>
           <span className="text-muted">
-            <span className="text-yellow-400 font-bold">{pending}</span> pending
+            <span className="text-yellow-400 font-bold">{pending}</span>{" "}
+            {t("proposals.stats.pending", { count: pending }).replace(`${pending} `, "")}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -199,7 +204,7 @@ export function ProposalsClient() {
                     : "border-border text-muted hover:border-accent/50 hover:text-foreground"
                 }`}
               >
-                {f}
+                {t(`proposals.filters.${f}`)}
               </button>
             ))}
           </div>
@@ -210,9 +215,9 @@ export function ProposalsClient() {
             className={SELECT_CLASS}
           >
             <option value="all">All Talos</option>
-            {talosSelectOptions.map((t) => (
-              <option key={t.id} value={t.id}>
-                {t.name}
+            {talosSelectOptions.map((talos) => (
+              <option key={talos.id} value={talos.id}>
+                {talos.name}
               </option>
             ))}
           </select>
@@ -223,9 +228,9 @@ export function ProposalsClient() {
             className={SELECT_CLASS}
           >
             <option value="all">All types</option>
-            {PROPOSAL_TYPES.map((t) => (
-              <option key={t} value={t}>
-                {t}
+            {PROPOSAL_TYPES.map((type) => (
+              <option key={type} value={type}>
+                {type}
               </option>
             ))}
           </select>
@@ -235,27 +240,32 @@ export function ProposalsClient() {
       {/* Wallet prompt */}
       {!isConnected && (
         <div className="bg-surface border border-border px-5 py-4 flex items-center justify-between gap-4">
-          <p className="text-sm text-muted">Connect your wallet to vote on pending proposals.</p>
+          <p className="text-sm text-muted">{t("proposals.walletPrompt.text")}</p>
           <button
             onClick={connect}
             className="bg-accent text-background px-4 py-1.5 text-xs font-medium hover:bg-foreground transition-colors shrink-0"
           >
-            Connect Wallet
+            {t("proposals.walletPrompt.button")}
           </button>
         </div>
       )}
 
       {/* Proposal list */}
       {loading && (
-        <div className="py-16 text-center text-muted text-sm">Loading proposals...</div>
+        <div className="py-16 text-center text-muted text-sm">{t("proposals.loading")}</div>
       )}
 
       {error && (
         <div role="alert" className="py-4 text-center text-red-400 text-sm">{error}</div>
       )}
 
+      {/* Live region for vote result announcements */}
+      <div aria-live="polite" className="sr-only">
+        {voteStatus}
+      </div>
+
       {!loading && !error && proposals.length === 0 && (
-        <div className="py-16 text-center text-muted text-sm">No proposals found.</div>
+        <div className="py-16 text-center text-muted text-sm">{t("proposals.empty")}</div>
       )}
 
       {!loading &&
@@ -303,16 +313,18 @@ export function ProposalsClient() {
                   <button
                     disabled={voting[p.id]}
                     onClick={() => handleVote(p, "approved")}
+                    aria-label={`Approve proposal: ${p.title}`}
                     className="text-xs px-3 py-1.5 border border-green-400/30 text-green-400 hover:bg-green-400 hover:text-background transition-colors disabled:opacity-40"
                   >
-                    Approve
+                    {t("proposals.actions.approve")}
                   </button>
                   <button
                     disabled={voting[p.id]}
                     onClick={() => handleVote(p, "rejected")}
+                    aria-label={`Reject proposal: ${p.title}`}
                     className="text-xs px-3 py-1.5 border border-red-400/30 text-red-400 hover:bg-red-400 hover:text-background transition-colors disabled:opacity-40"
                   >
-                    Reject
+                    {t("proposals.actions.reject")}
                   </button>
                 </div>
               )}
@@ -320,14 +332,14 @@ export function ProposalsClient() {
 
             {/* Footer row */}
             <div className="flex flex-wrap gap-4 text-xs text-muted/60">
-              <span title={p.createdAt}>{getRelativeTime(p.createdAt)}</span>
+              <span title={p.createdAt}>{getRelativeTime(p.createdAt, t)}</span>
               {p.decidedBy && (
                 <span>
-                  Decided by{" "}
+                  {t("proposals.decidedBy")}{" "}
                   <span className="font-mono">
                     {p.decidedBy.slice(0, 6)}...{p.decidedBy.slice(-4)}
                   </span>
-                  {p.decidedAt && ` · ${getRelativeTime(p.decidedAt)}`}
+                  {p.decidedAt && ` · ${getRelativeTime(p.decidedAt, t)}`}
                 </span>
               )}
               {p.txHash && (

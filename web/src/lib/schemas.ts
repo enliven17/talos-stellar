@@ -5,6 +5,8 @@
 import { z } from "zod/v4";
 import { StrKey } from "@stellar/stellar-sdk";
 import { errorResponse } from "./api-response";
+import { RETIREMENT_REASON_MAX_LENGTH } from "./governance/lifecycle";
+import { lifecycleReasonSchema } from "./governance/payloads";
 
 export const stellarAssetCodeSchema = z
   .string()
@@ -435,11 +437,15 @@ export const regenerateKeySchema = z.object({
 // --- Retire Agent ---
 
 export const retireAgentSchema = z.object({
-  reason: z.string().min(1).max(1000),
+  // Validated (never truncated) before persistence and audit emission: non-blank,
+  // no control characters, at most RETIREMENT_REASON_MAX_LENGTH code points.
+  reason: lifecycleReasonSchema(RETIREMENT_REASON_MAX_LENGTH),
   supersededBy: z.string().nullable().optional(),
   stellarPublicKey: z.string().min(1),
   signature: z.string().min(1),
   message: z.string().min(1),
+expectedState: z.enum(["active", "paused", "retired"]).optional(),
+drainJobs: z.boolean().optional(),
 });
 
 // --- Delete Agent (Privacy Deletion) ---
@@ -467,6 +473,36 @@ export const buyTokenSchema = z.object({
   buyerPublicKey: z.string().min(1), // Stellar public key
   amount: z.number().positive(),
 });
+
+// --- Revenue Buyback ---
+
+/** Stellar amounts carry at most 7 decimal places (stroop precision). */
+export const STELLAR_MAX_DECIMALS = 7;
+
+/**
+ * Positive, finite JSON number with at most 7 decimal places.
+ * Strings, NaN, Infinity, zero and negatives are all rejected.
+ */
+const buybackAmountSchema = z
+  .number({ error: "must be a number" })
+  .refine(Number.isFinite, "must be a finite number")
+  .positive("must be greater than 0")
+  .refine(
+    (n) => Number(n.toFixed(STELLAR_MAX_DECIMALS)) === n,
+    `must have at most ${STELLAR_MAX_DECIMALS} decimal places`,
+  );
+
+export const buybackSchema = z.object({
+  usdcAmount: buybackAmountSchema,
+  mitosAmount: buybackAmountSchema,
+});
+
+/** Optional `Idempotency-Key` header for POST .../revenue/buyback. */
+export const idempotencyKeySchema = z
+  .string()
+  .trim()
+  .min(1, "Idempotency-Key must not be empty")
+  .max(255, "Idempotency-Key must be at most 255 characters");
 
 // --- Playbooks ---
 

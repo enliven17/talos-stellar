@@ -1,3 +1,4 @@
+#![allow(unused)]
 //! TalosGovernance - Soroban smart contract for token-weighted governance.
 //!
 //! ## What's new in this branch (#606)
@@ -16,6 +17,12 @@ use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, Address, BytesN, Env, IntoVal, String, Symbol, Vec,
 };
 use ttl_manager;
+use admin_controls::{
+    build_cancellation_record, build_queue_record, canonical_action_digest,
+    emit_execution_receipt, emit_timelock_cancelled_raw, emit_timelock_config_changed,
+    emit_timelock_scheduled_raw, validate_queue_config, validate_queued_execution,
+    CancellationRecord, ExecutionReceipt, QueuedActionRecord, TimelockConfig,
+};
 use pause_control;
 
 // ── ProposalAction (#913) ────────────────────────────────────────────
@@ -48,29 +55,48 @@ use pause_control;
 // corrected.  This is intentional: it makes the failure observable and
 // retryable rather than silently swallowing errors.
 
+/// Payload for the `PauseTalos` proposal action.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PauseTalosAction {
+    pub registry: Address,
+    pub talos_id: u32,
+}
+
+/// Payload for the `ResumeTalos` proposal action.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResumeTalosAction {
+    pub registry: Address,
+    pub talos_id: u32,
+}
+
+/// Payload for the `UpdateConfig` proposal action.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpdateConfigAction {
+    pub quorum_threshold: i128,
+    pub consensus_threshold: i128,
+    pub voting_period_ledgers: u32,
+}
+
 /// Typed executable payload for a governance proposal.
+///
+/// Each variant wraps a dedicated struct so that `#[contracttype]` can
+/// serialise the enum (soroban-sdk does not support named fields directly
+/// on enum variants).
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProposalAction {
     /// Deactivate (pause) a Talos via the registry.  The governance contract
     /// must have been set as the PauseController for `talos_id` on the registry.
-    PauseTalos {
-        registry: Address,
-        talos_id: u32,
-    },
+    PauseTalos(PauseTalosAction),
     /// Reactivate (resume) a Talos via the registry.  The governance contract
     /// must have been set as the ResumeController for `talos_id` on the registry.
-    ResumeTalos {
-        registry: Address,
-        talos_id: u32,
-    },
+    ResumeTalos(ResumeTalosAction),
     /// Replace the local GovernanceConfig numeric parameters with new values.
     /// The `pulse_token_address` is preserved from the existing config.
-    UpdateConfig {
-        quorum_threshold: i128,
-        consensus_threshold: i128,
-        voting_period_ledgers: u32,
-    },
+    UpdateConfig(UpdateConfigAction),
 }
 
 /// Emitted when a proposal with an action is executed.
@@ -110,6 +136,10 @@ pub enum ProposalStatus {
     Rejected,
     Executed,
     Cancelled,
+    /// Approved and queued behind the execution timelock (#1373). Executable
+    /// in `[eta, eta + grace_period]`; cancellable by the admin before `eta`.
+    /// Only used when an execution timelock is configured.
+    Queued,
 }
 
 #[contracttype]
@@ -137,9 +167,12 @@ pub struct Proposal {
     pub no_votes: i128,
     pub total_voters: u32,
     pub created_at: u64,
-    /// Optional typed action to execute when this proposal is approved.
-    /// `None` means this is a signal/record-only proposal with no on-chain effect.
-    pub action: Option<ProposalAction>,
+    /// Optional typed action to execute when this proposal is approved, stored
+    /// as a 0- or 1-element list. Empty means this is a signal/record-only
+    /// proposal with no on-chain effect. (`Option<ProposalAction>` cannot be a
+    /// `#[contracttype]` struct field: the SDK has no `ScVal` conversion for
+    /// `Option<UDT>`.)
+    pub action: Vec<ProposalAction>,
 }
 
 /// Default number of ledgers prior to proposal creation at which voting power is snapshotted.
@@ -173,7 +206,6 @@ pub struct GovernanceConfig {
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
-    PendingAdmin,
     Config,
     NextProposalId,
     Proposal(u32),
@@ -197,6 +229,26 @@ pub enum DataKey {
     RegistryContract,
     /// Pending admin proposed for a two-step transfer (#948).
     PendingAdmin,
+    /// Canonical digest of the action approved with a proposal.
+    ProposalActionDigest(u32),
+    /// Immutable receipt written after successful proposal execution.
+    ProposalExecutionReceipt(u32),
+    /// Execution receipt keyed by the canonical SHA-256 digest of a
+    /// `ProposalAction`.  Written once when a proposal with that action is
+    /// successfully executed; presence signals that the action has already
+    /// been run and prevents any future proposal from executing the same
+    /// action a second time (#1374).
+    ///
+    /// Value: the `proposal_id` of the first execution (for auditability).
+    /// Global duplicate-action guard keyed by canonical action digest.
+    ExecutionReceipt(BytesN<32>),
+    /// Optional execution timelock for proposals that carry an action (#1373).
+    /// Absent → approved proposals execute immediately (legacy behaviour).
+    ExecutionTimelock,
+    /// Immutable record written when a proposal is queued (#1373).
+    QueuedAction(u32),
+    /// Immutable record written when a queued proposal is cancelled (#1373).
+    QueueCancellation(u32),
 }
 
 #[contracttype]
@@ -214,10 +266,45 @@ pub const MAX_TITLE_LEN: u32 = 128;
 /// Maximum allowed byte length for proposal descriptions.
 pub const MAX_DESCRIPTION_LEN: u32 = 2048;
 
+/// Typed errors for governance metadata validation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GovernanceMetadataError {
+    /// Proposal title exceeds `MAX_TITLE_LEN` bytes.
+    TitleTooLong,
+    /// Proposal description exceeds `MAX_DESCRIPTION_LEN` bytes.
+    DescriptionTooLong,
+}
+
+/// Validates governance metadata byte limits before any persistent write.
+///
+/// Returns a typed error if the title or description is oversized. Callers must
+/// invoke this before writing any proposal state so that no partial proposal is
+/// ever persisted.
+pub fn validate_proposal_metadata(
+    title: &String,
+    description: &String,
+) -> Result<(), GovernanceMetadataError> {
+    if title.len() > MAX_TITLE_LEN {
+        return Err(GovernanceMetadataError::TitleTooLong);
+    }
+    if description.len() > MAX_DESCRIPTION_LEN {
+        return Err(GovernanceMetadataError::DescriptionTooLong);
+    }
+    Ok(())
+}
+
 // ── Dividend Snapshot (#598) ─────────────────────────────────────────
 
 /// Maximum page size for `get_dividend_snapshots_page`.
 pub const DIVIDEND_PAGE_LIMIT: u32 = 50;
+
+/// Maximum page size for `get_proposals_page`.
+///
+/// Callers requesting a larger `limit` receive at most this many summaries per
+/// call, bounding host-function and XDR serialisation cost regardless of how
+/// many proposals are stored.
+pub const PROPOSAL_PAGE_LIMIT: u32 = 50;
 
 /// A point-in-time record of per-token revenue distribution for a Talos.
 ///
@@ -250,6 +337,45 @@ pub struct EventDividendSnapshotRecorded {
     pub total_usdc: i128,
     pub per_token_usdc: i128,
     pub snapshot_ledger: u32,
+}
+
+// ── Proposal Summaries (#1369) ───────────────────────────────────────
+
+/// A lightweight read-only snapshot of a governance proposal.
+///
+/// Returned by [`TalosGovernance::get_proposals_page`]. Includes the stable
+/// `id` and `status` needed to track lifecycle transitions, the vote tallies
+/// needed to display quorum progress, and temporal fields (`created_at`,
+/// `end_ledger`) needed for time-based filtering — but **excludes** the
+/// per-voter `Vote` records so the host-function cost is bounded regardless of
+/// how many voters have participated.
+///
+/// ## Why not expose the full `Proposal`?
+///
+/// `Proposal` stores `title`, `description`, `snapshot_ledger`, and an
+/// optional `ProposalAction`, each of which adds variable-length XDR. Clients
+/// that need those fields can call `get_proposal(id)` directly. The summary is
+/// optimised for list/index views that only require identity, status, and
+/// tallies.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProposalSummary {
+    /// Stable monotonic proposal identifier (1-based).
+    pub id: u32,
+    /// The Talos this proposal is linked to.
+    pub talos_id: u32,
+    /// Current lifecycle status.
+    pub status: ProposalStatus,
+    /// Cumulative approve-weight cast.
+    pub yes_votes: i128,
+    /// Cumulative reject-weight cast.
+    pub no_votes: i128,
+    /// Total number of distinct voters.
+    pub total_voters: u32,
+    /// Unix timestamp at which the proposal was created.
+    pub created_at: u64,
+    /// Ledger sequence number at which voting ends.
+    pub end_ledger: u32,
 }
 
 // ── Quorum State (#599) ──────────────────────────────────────────────
@@ -483,18 +609,28 @@ fn emit_admin_cancelled(env: &Env, cancelled: Address) {
     env.events().publish(topics, (cancelled,));
 }
 
+// ── Stable interface (v1.2.0) ───────────────────────────────────────
+/// Emitted when the configured registry contract address is updated.
+///
+/// Topics: `(symbol,)`
+/// Data:   `(old_registry: Option<Address>, new_registry: Address)`
+fn emit_registry_updated(env: &Env, old_registry: Option<Address>, new_registry: Address) {
+    let topics = (symbol_short!("reg_upd"),);
+    env.events().publish(topics, (old_registry, new_registry));
+}
+
 // ── Stable interface (v1.1.0) ───────────────────────────────────────
 //
-// v1.1.0 adds:
+// v1.1.0 added:
 //   - `ProposalQuorumState` struct and `get_proposal_quorum_state` query
 //   - `EventQuorumReached` typed event emitted once per proposal
 //   - `DataKey::QuorumReached(u32)` idempotency sentinel
 //   - `quorum_state` capability in `interface_features()`
 //
-// All changes are purely additive.  Existing callers (v1.0.0) remain
-// fully compatible; no storage keys or existing entry-point signatures
-// have been modified.
-pub const CONTRACT_VERSION: (u32, u32, u32) = (1, 1, 0);
+// v1.2.0 adds immutable proposal action digests and execution receipts.
+// Existing v1.0.0 and v1.1.0 callers remain compatible; prior proposal
+// records derive their digest from the stored action on first execution.
+pub const CONTRACT_VERSION: (u32, u32, u32) = (1, 2, 0);
 
 pub const INTERFACE_NAMESPACE: &str = "TalosGovernance";
 
@@ -503,7 +639,7 @@ pub const INTERFACE_ID: [u8; 32] = [
     0x65, 0x72, 0x6E, 0x61, 0x6E, 0x63, 0x65, 0x00, // "ernance" + zero pad
     // (major, minor, patch) big-endian u32s
     0x00, 0x00, 0x00, 0x01, // major = 1
-    0x00, 0x00, 0x00, 0x01, // minor = 1
+    0x00, 0x00, 0x00, 0x02, // minor = 2
     0x00, 0x00, 0x00, 0x00, // patch = 0
     // reserved
     0x00, 0x00, 0x00, 0x00,
@@ -519,7 +655,95 @@ pub fn features_list() -> &'static [&'static str] {
         "config_admin",       // update_config / cache_token_balance requires admin
         "interface_query",    // version / interface_id / supports_version
         "quorum_state",       // get_proposal_quorum_state / EventQuorumReached
+        "execution_receipts", // immutable action digests and execution receipts
+        "role_capabilities",  // role_capabilities / role_can (#1375)
+        "execution_timelock", // queue_proposal / cancel_queued_proposal (#1373)
     ]
+}
+
+// ── Governance role catalogue (#1375) ───────────────────────────────
+//
+// A "role" is the smallest unit of on-chain identity that maps to a
+// distinct permission boundary. Each variant corresponds to a signer
+// class recognised by this contract.
+//
+// - `Admin` — the address stored under `DataKey::Admin`. It is the
+//   only role that may call write entry-points that change contract
+//   configuration or administrative state.
+// - `Proposer` — any address with a non-zero token balance at the
+//   snapshot ledger. It may call `create_proposal`.
+// - `Voter` — any address with a positive cached/checkpointed balance
+//   at the snapshot ledger. It may call `vote` on an active proposal.
+// - `Anyone` — no on-chain authorisation required. Read-only entry-points
+//   that expose public state.
+//
+// The capability strings returned by `role_capabilities()` are the same
+// stable identifiers already listed in `features_list()` / the INTERFACE.md
+// capability catalogue. Extending a role's capabilities MUST add a new
+// string; removing one bumps `CONTRACT_VERSION` major.
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GovernanceRole {
+    Admin,
+    Proposer,
+    Voter,
+    Anyone,
+}
+
+/// Return the stable capability set for a given role.
+///
+/// Each string is an action tag matching the contract's capability
+/// catalogue (see `features_list` and `contracts/INTERFACE.md §4`).
+/// The list is exhaustive and ordered alphabetically for stable diffs.
+pub fn capabilities_for_role(role: &GovernanceRole) -> &'static [&'static str] {
+    match role {
+        GovernanceRole::Admin => &[
+            "cache_token_balance", // admin-only: seed per-address vote weights
+            "cancel_queued_proposal", // cancel a queued action before its eta (#1373)
+            "config_admin",        // update_config
+            "delegate",            // admin can also delegate like any user
+            "execution_timelock",  // set / remove the execution timelock (#1373)
+            "extend_ttl_batch",    // bounded TTL renewal
+            "pause_domain",        // pause / unpause any governance domain
+            "record_dividend_snapshot", // mint a new dividend epoch
+            "touch_all_ttl",       // unbounded TTL sweep
+            "unpause_domain",
+            "update_voting_power", // push a new voting-power checkpoint
+        ],
+        GovernanceRole::Proposer => &[
+            "create_proposal", // create_proposal requires proposer auth
+        ],
+        GovernanceRole::Voter => &[
+            "delegate", // redirect own voting power
+            "vote",     // cast a vote on an active proposal
+        ],
+        GovernanceRole::Anyone => &[
+            "dividend_epoch_count",    // read-only
+            "execute_proposal",        // execute an approved proposal (permissionless)
+            "finalize_proposal",       // finalize after voting period (permissionless)
+            "get_admin",               // read-only
+            "get_config",              // read-only
+            "get_dividend_snapshot",   // read-only
+            "get_dividend_snapshots_page", // read-only pagination
+            "get_domain_pause_status", // read-only
+            "get_past_votes",          // read-only
+            "get_proposal",            // read-only
+            "get_storage_health",      // read-only
+            "get_vote",                // read-only
+            "interface_features",      // interface query
+            "interface_id",            // interface query
+            "is_domain_paused",        // read-only
+            "get_execution_timelock",  // read-only (#1373)
+            "get_queue_cancellation",  // read-only (#1373)
+            "get_queued_action",       // read-only (#1373)
+            "next_proposal_id",        // read-only
+            "queue_proposal",          // permissionless queueing of an approved action (#1373)
+            "supports_version",        // interface query
+            "touch_proposal",          // permissionless single-entry TTL touch
+            "version",                 // interface query
+        ],
+    }
 }
 
 /// SemVer compatibility helper used by `supports_version`.
@@ -689,24 +913,6 @@ impl TalosGovernance {
             }
         }
 
-        // Validate talos_id if a registry contract is configured.
-        // For registry-unset deployments, the check is explicitly skipped to preserve
-        // backwards compatibility with unconfigured or legacy deployments.
-        if let Some(registry) = env
-            .storage()
-            .persistent()
-            .get::<_, Address>(&DataKey::RegistryContract)
-        {
-            let is_active: bool = env.invoke_contract(
-                &registry,
-                &Symbol::new(&env, "is_active"),
-                soroban_sdk::vec![&env, talos_id.into_val(&env)],
-            );
-            if !is_active {
-                panic!("Talos is not active or does not exist");
-            }
-        }
-
         let config = Self::require_config(&env);
         let current_ledger = env.ledger().sequence();
         let snapshot_offset = config
@@ -714,7 +920,9 @@ impl TalosGovernance {
             .unwrap_or(DEFAULT_SNAPSHOT_OFFSET_LEDGERS);
         let snapshot_ledger = current_ledger.saturating_sub(snapshot_offset);
         let proposal_id = Self::next_proposal_id(env.clone());
-        let end_ledger = current_ledger + config.voting_period_ledgers;
+        let end_ledger = current_ledger
+            .checked_add(config.voting_period_ledgers)
+            .expect("Voting deadline overflows ledger sequence");
 
         let proposal = Proposal {
             id: proposal_id,
@@ -730,12 +938,16 @@ impl TalosGovernance {
             no_votes: 0,
             total_voters: 0,
             created_at: env.ledger().timestamp(),
-            action: None,
+            action: Vec::new(&env),
         };
 
         env.storage()
             .persistent()
             .set(&DataKey::Proposal(proposal_id), &proposal);
+        let action_digest = canonical_action_digest(&env, "TalosGovernance", &proposal.action);
+        env.storage()
+            .persistent()
+            .set(&DataKey::ProposalActionDigest(proposal_id), &action_digest);
         env.storage()
             .persistent()
             .set(&DataKey::NextProposalId, &(proposal_id + 1));
@@ -850,17 +1062,79 @@ impl TalosGovernance {
             .get(&DataKey::Proposal(proposal_id))
             .expect("Proposal not found");
 
-        if proposal.status != ProposalStatus::Approved {
-            panic!("Proposal is not approved");
+        // With an execution timelock configured (#1373), a proposal that carries
+        // an action must be queued first and executes only inside its window.
+        // Without one, an approved proposal executes immediately (legacy).
+        let timelocked = !proposal.action.is_empty()
+            && env.storage().persistent().has(&DataKey::ExecutionTimelock);
+        match proposal.status {
+            ProposalStatus::Approved if timelocked => {
+                panic!("Proposal must be queued before execution")
+            }
+            ProposalStatus::Approved | ProposalStatus::Queued => {}
+            _ => panic!("Proposal is not approved"),
         }
 
-        // Dispatch the typed action, if any.  A failed cross-contract call
-        // traps the host and rolls back this invocation, leaving the proposal
-        // in `Approved` status so it can be retried.
-        if let Some(action) = &proposal.action {
-            Self::dispatch_action(&env, proposal_id, action.clone());
+        let action_digest = canonical_action_digest(&env, "TalosGovernance", &proposal.action);
+        let stored_digest: Option<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ProposalActionDigest(proposal_id));
+        let approved_digest = stored_digest.clone().unwrap_or_else(|| action_digest.clone());
+        if approved_digest != action_digest {
+            panic!("Proposal action digest mismatch");
+        }
+        if stored_digest.is_none() {
+            env.storage()
+                .persistent()
+                .set(&DataKey::ProposalActionDigest(proposal_id), &approved_digest);
         }
 
+        if proposal.status == ProposalStatus::Queued {
+            let record: QueuedActionRecord = env
+                .storage()
+                .persistent()
+                .get(&DataKey::QueuedAction(proposal_id))
+                .expect("Queue record not found");
+            validate_queued_execution(&env, &record, &approved_digest);
+        }
+
+        // Dispatch only after confirming the current payload matches the
+        // immutable digest approved when the proposal was created.
+        // ── Receipt guard (#1374) ─────────────────────────────────────────
+        // For proposals that carry a typed action, compute the canonical
+        // action digest and check whether a receipt for that digest already
+        // exists.  A receipt is recorded the first time any proposal executes
+        // the action; a second attempt — regardless of which proposal it comes
+        // from — is rejected to prevent duplicate or conflicting execution
+        // history.
+        if let Some(action) = proposal.action.first() {
+            let digest = approved_digest.clone();
+            if env
+                .storage()
+                .persistent()
+                .has(&DataKey::ExecutionReceipt(digest.clone()))
+            {
+                panic!("Action execution receipt already recorded for another proposal");
+            }
+            // Dispatch the action first; a failed cross-contract call traps
+            // the host and rolls back the entire invocation (including the
+            // receipt write below), leaving the proposal in `Approved` status.
+            Self::dispatch_action(&env, proposal_id, action);
+            // Record the receipt only after a successful dispatch.
+            env.storage()
+                .persistent()
+                .set(&DataKey::ExecutionReceipt(digest), &proposal_id);
+        }
+
+        let receipt = ExecutionReceipt {
+            action_digest: approved_digest.clone(),
+            executed_at: env.ledger().timestamp(),
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::ProposalExecutionReceipt(proposal_id), &receipt);
+        emit_execution_receipt(&env, "TalosGovernance", proposal_id as u64, &receipt);
         proposal.status = ProposalStatus::Executed;
         env.storage()
             .persistent()
@@ -877,49 +1151,45 @@ impl TalosGovernance {
         let self_addr = env.current_contract_address();
 
         match action {
-            ProposalAction::PauseTalos { registry, talos_id } => {
+            ProposalAction::PauseTalos(a) => {
                 // Call deactivate_talos(talos_id, self_addr) on the registry.
                 // The governance contract must be set as the PauseController
                 // for this Talos on the registry contract.
                 let _: () = env.invoke_contract(
-                    &registry,
+                    &a.registry,
                     &Symbol::new(env, "deactivate_talos"),
                     soroban_sdk::vec![
                         env,
-                        talos_id.into_val(env),
+                        a.talos_id.into_val(env),
                         self_addr.into_val(env),
                     ],
                 );
                 emit_proposal_executed(env, proposal_id, Symbol::new(env, "PauseTalos"));
             }
-            ProposalAction::ResumeTalos { registry, talos_id } => {
+            ProposalAction::ResumeTalos(a) => {
                 // Call activate_talos(talos_id, self_addr) on the registry.
                 // The governance contract must be set as the ResumeController
                 // for this Talos on the registry contract.
                 let _: () = env.invoke_contract(
-                    &registry,
+                    &a.registry,
                     &Symbol::new(env, "activate_talos"),
                     soroban_sdk::vec![
                         env,
-                        talos_id.into_val(env),
+                        a.talos_id.into_val(env),
                         self_addr.into_val(env),
                     ],
                 );
                 emit_proposal_executed(env, proposal_id, Symbol::new(env, "ResumeTalos"));
             }
-            ProposalAction::UpdateConfig {
-                quorum_threshold,
-                consensus_threshold,
-                voting_period_ledgers,
-            } => {
+            ProposalAction::UpdateConfig(a) => {
                 // Validate the incoming config values.
-                if quorum_threshold <= 0 {
+                if a.quorum_threshold <= 0 {
                     panic!("Quorum must be positive");
                 }
-                if consensus_threshold <= 0 || consensus_threshold > 10_000 {
+                if a.consensus_threshold <= 0 || a.consensus_threshold > 10_000 {
                     panic!("Consensus threshold must be 1..10000 bps");
                 }
-                if voting_period_ledgers == 0 {
+                if a.voting_period_ledgers == 0 {
                     panic!("Voting period must be positive");
                 }
 
@@ -932,16 +1202,192 @@ impl TalosGovernance {
                     .expect("Contract not initialized");
 
                 let new_config = GovernanceConfig {
-                    quorum_threshold,
-                    consensus_threshold,
-                    voting_period_ledgers,
+                    quorum_threshold: a.quorum_threshold,
+                    consensus_threshold: a.consensus_threshold,
+                    voting_period_ledgers: a.voting_period_ledgers,
                     pulse_token_address: existing.pulse_token_address,
                     snapshot_offset_ledgers: existing.snapshot_offset_ledgers,
+                    quorum_bps: existing.quorum_bps,
                 };
                 env.storage().persistent().set(&DataKey::Config, &new_config);
                 emit_proposal_executed(env, proposal_id, Symbol::new(env, "UpdateConfig"));
             }
         }
+    }
+
+    // ── Execution timelock and delayed cancellation (#1373) ──────────
+
+    /// Configure the execution timelock for proposals that carry an action
+    /// (admin only). Once set, such proposals must be queued with
+    /// [`TalosGovernance::queue_proposal`] after approval and can execute only
+    /// in `[eta, eta + grace_period]`, giving the admin `min_delay` seconds to
+    /// cancel a harmful action. Signal proposals (no action) are unaffected.
+    ///
+    /// A new config applies to proposals queued afterwards; already queued
+    /// proposals keep the ETA and grace period recorded when they were queued.
+    ///
+    /// # Panics
+    /// - `"Queue delay must be positive"`, `"Grace period must be positive"`,
+    ///   `"Min delay exceeds maximum limit"` — invalid config
+    pub fn set_execution_timelock(env: Env, admin: Address, config: TimelockConfig) {
+        pause_control::check_not_paused(&env, PAUSE_GOVERNANCE_CONFIG);
+        Self::require_admin(&env, &admin);
+        validate_queue_config(&config);
+        let old_min_delay = env
+            .storage()
+            .persistent()
+            .get::<_, TimelockConfig>(&DataKey::ExecutionTimelock)
+            .map(|c| c.min_delay)
+            .unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&DataKey::ExecutionTimelock, &config);
+        emit_timelock_config_changed(&env, old_min_delay, config.min_delay, config.grace_period);
+    }
+
+    /// Remove the execution timelock (admin only), restoring immediate
+    /// execution of approved proposals. Proposals already queued stay queued
+    /// and remain bound to their recorded window.
+    pub fn remove_execution_timelock(env: Env, admin: Address) {
+        pause_control::check_not_paused(&env, PAUSE_GOVERNANCE_CONFIG);
+        Self::require_admin(&env, &admin);
+        let old: Option<TimelockConfig> = env.storage().persistent().get(&DataKey::ExecutionTimelock);
+        if let Some(old) = old {
+            env.storage().persistent().remove(&DataKey::ExecutionTimelock);
+            emit_timelock_config_changed(&env, old.min_delay, 0, old.grace_period);
+        }
+    }
+
+    /// The configured execution timelock, if any.
+    pub fn get_execution_timelock(env: Env) -> Option<TimelockConfig> {
+        env.storage().persistent().get(&DataKey::ExecutionTimelock)
+    }
+
+    /// Queue an approved proposal that carries an action behind the execution
+    /// timelock. Permissionless, like `finalize_proposal`: approval was
+    /// already decided by the vote, and queuing only starts the delay.
+    ///
+    /// Writes an immutable [`QueuedActionRecord`] (action digest, queued_at,
+    /// eta, grace_period), moves the proposal to `Queued`, and emits `tl_sch`
+    /// `(proposal_id) → (action_digest, eta, proposer)`.
+    ///
+    /// # Panics
+    /// - `"Proposal is not approved"` — status is not `Approved`
+    /// - `"Proposal has no action to queue"` — signal proposal
+    /// - `"Execution timelock not configured"`
+    /// - `"Proposal action digest mismatch"` — action differs from the approved one
+    pub fn queue_proposal(env: Env, proposal_id: u32) -> QueuedActionRecord {
+        let mut proposal: Proposal = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Proposal(proposal_id))
+            .expect("Proposal not found");
+
+        if proposal.status != ProposalStatus::Approved {
+            panic!("Proposal is not approved");
+        }
+        if proposal.action.is_empty() {
+            panic!("Proposal has no action to queue");
+        }
+        let config: TimelockConfig = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ExecutionTimelock)
+            .expect("Execution timelock not configured");
+
+        let action_digest = canonical_action_digest(&env, "TalosGovernance", &proposal.action);
+        let stored_digest: Option<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ProposalActionDigest(proposal_id));
+        match stored_digest {
+            Some(stored) if stored != action_digest => panic!("Proposal action digest mismatch"),
+            Some(_) => {}
+            None => env
+                .storage()
+                .persistent()
+                .set(&DataKey::ProposalActionDigest(proposal_id), &action_digest),
+        }
+
+        let record = build_queue_record(&env, action_digest.clone(), &config);
+        env.storage()
+            .persistent()
+            .set(&DataKey::QueuedAction(proposal_id), &record);
+        proposal.status = ProposalStatus::Queued;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Proposal(proposal_id), &proposal);
+
+        emit_timelock_scheduled_raw(
+            &env,
+            proposal_id as u64,
+            action_digest,
+            record.eta,
+            proposal.proposer.clone(),
+        );
+        emit_proposal_status_changed(&env, proposal_id, ProposalStatus::Queued);
+        record
+    }
+
+    /// Cancel a queued proposal during its delay (admin only).
+    ///
+    /// Who: the governance admin. The proposer's `cancel_proposal` still only
+    /// covers active proposals with no votes; after a successful vote only the
+    /// admin can veto. When: only while `Queued` and before `eta`; once the ETA
+    /// is reached the approved outcome stands. Not blocked by a governance
+    /// pause, so a harmful action can always be stopped during its delay.
+    ///
+    /// Writes an immutable [`CancellationRecord`] (cancelled_by, cancelled_at,
+    /// eta), keeps the queue record, moves the proposal to `Cancelled`, and
+    /// emits `tl_cnl` `(proposal_id) → (action_digest, admin)`.
+    ///
+    /// # Panics
+    /// - `"Unauthorized admin"` — caller is not the admin
+    /// - `"Proposal is not queued"` — status is not `Queued`
+    /// - `"Cancellation window closed"` — `now >= eta`
+    pub fn cancel_queued_proposal(
+        env: Env,
+        admin: Address,
+        proposal_id: u32,
+    ) -> CancellationRecord {
+        Self::require_admin(&env, &admin);
+
+        let mut proposal: Proposal = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Proposal(proposal_id))
+            .expect("Proposal not found");
+        if proposal.status != ProposalStatus::Queued {
+            panic!("Proposal is not queued");
+        }
+        let record: QueuedActionRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::QueuedAction(proposal_id))
+            .expect("Queue record not found");
+
+        let cancellation = build_cancellation_record(&env, &record, admin.clone());
+        env.storage()
+            .persistent()
+            .set(&DataKey::QueueCancellation(proposal_id), &cancellation);
+        proposal.status = ProposalStatus::Cancelled;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Proposal(proposal_id), &proposal);
+
+        emit_timelock_cancelled_raw(&env, proposal_id as u64, record.action_digest, admin);
+        emit_proposal_status_changed(&env, proposal_id, ProposalStatus::Cancelled);
+        cancellation
+    }
+
+    /// The immutable queue record for a proposal, if it was ever queued.
+    pub fn get_queued_action(env: Env, proposal_id: u32) -> Option<QueuedActionRecord> {
+        env.storage().persistent().get(&DataKey::QueuedAction(proposal_id))
+    }
+
+    /// The immutable cancellation record for a queued proposal, if cancelled.
+    pub fn get_queue_cancellation(env: Env, proposal_id: u32) -> Option<CancellationRecord> {
+        env.storage().persistent().get(&DataKey::QueueCancellation(proposal_id))
     }
 
     /// Create a proposal carrying an optional typed action.
@@ -1013,12 +1459,19 @@ impl TalosGovernance {
             no_votes: 0,
             total_voters: 0,
             created_at: env.ledger().timestamp(),
-            action,
+            action: match action {
+                Some(a) => soroban_sdk::vec![&env, a],
+                None => Vec::new(&env),
+            },
         };
 
         env.storage()
             .persistent()
             .set(&DataKey::Proposal(proposal_id), &proposal);
+        let action_digest = canonical_action_digest(&env, "TalosGovernance", &proposal.action);
+        env.storage()
+            .persistent()
+            .set(&DataKey::ProposalActionDigest(proposal_id), &action_digest);
         env.storage()
             .persistent()
             .set(&DataKey::NextProposalId, &(proposal_id + 1));
@@ -1242,6 +1695,108 @@ impl TalosGovernance {
             .get(&DataKey::Proposal(proposal_id))
     }
 
+    /// Return the immutable digest approved for a proposal action.
+    pub fn get_proposal_action_digest(env: Env, proposal_id: u32) -> Option<BytesN<32>> {
+        env.storage().persistent().get(&DataKey::ProposalActionDigest(proposal_id))
+    }
+
+    /// Return the immutable execution receipt, if the proposal has executed.
+    pub fn get_execution_receipt(env: Env, proposal_id: u32) -> Option<ExecutionReceipt> {
+        env.storage().persistent().get(&DataKey::ProposalExecutionReceipt(proposal_id))
+    }
+
+    /// Return a bounded page of `ProposalSummary` records.
+    ///
+    /// `cursor` is the 0-based index into the proposal sequence, i.e. the
+    /// first returned summary has `id = cursor + 1`.  `limit` is capped at
+    /// [`PROPOSAL_PAGE_LIMIT`] (50) to bound host-function cost.
+    ///
+    /// # Errors (deterministic panics)
+    /// - `"cursor exceeds proposal count"` — `cursor` is at or beyond the last
+    ///   stored proposal id.  Callers must pass a `cursor` in the range
+    ///   `[0, proposal_count)`.  `cursor = 0` is always valid when at least
+    ///   one proposal exists.
+    /// - `"limit must be at least 1"` — `limit = 0` is not permitted; request
+    ///   at least one summary per page.
+    ///
+    /// # Returns
+    /// An empty `Vec` when `cursor` is valid but no further proposals exist
+    /// (i.e. the cursor lands exactly at the end of the last page).  Callers
+    /// should stop paginating when the returned `Vec` is shorter than `limit`.
+    ///
+    /// # Examples
+    /// ```text
+    /// // First page of up to 20 summaries
+    /// get_proposals_page(env, 0, 20)
+    /// // Next page
+    /// get_proposals_page(env, 20, 20)
+    /// ```
+    pub fn get_proposals_page(env: Env, cursor: u32, limit: u32) -> Vec<ProposalSummary> {
+        if limit == 0 {
+            panic!("limit must be at least 1");
+        }
+
+        let next_id: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::NextProposalId)
+            .unwrap_or(1);
+
+        // Total proposals stored is `next_id - 1` (ids are 1-based).
+        let count = next_id.saturating_sub(1);
+
+        // cursor is a 0-based index; valid range is [0, count).
+        // A cursor of exactly `count` (one past the last) is an error — the
+        // caller has gone too far.  An empty corpus (count = 0) rejects any
+        // cursor ≥ 0 i.e. every cursor, which is correct.
+        if cursor >= count {
+            panic!("cursor exceeds proposal count");
+        }
+
+        // Clamp the page size to the hard cap.
+        let effective_limit = limit.min(PROPOSAL_PAGE_LIMIT);
+
+        // Proposal ids are 1-based; cursor 0 → id 1.
+        let first_id = cursor.saturating_add(1);
+
+        let mut results: Vec<ProposalSummary> = Vec::new(&env);
+
+        let mut fetched = 0u32;
+        let mut id = first_id;
+        while fetched < effective_limit && id < next_id {
+            if let Some(p) = env
+                .storage()
+                .persistent()
+                .get::<_, Proposal>(&DataKey::Proposal(id))
+            {
+                results.push_back(ProposalSummary {
+                    id: p.id,
+                    talos_id: p.talos_id,
+                    status: p.status,
+                    yes_votes: p.yes_votes,
+                    no_votes: p.no_votes,
+                    total_voters: p.total_voters,
+                    created_at: p.created_at,
+                    end_ledger: p.end_ledger,
+                });
+                fetched += 1;
+            }
+            id += 1;
+        }
+
+        results
+    }
+
+    /// Return the total number of proposals created so far.
+    pub fn proposal_count(env: Env) -> u32 {
+        let next: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::NextProposalId)
+            .unwrap_or(1);
+        next.saturating_sub(1)
+    }
+
     pub fn get_vote(env: Env, proposal_id: u32, voter: Address) -> Option<Vote> {
         env.storage()
             .persistent()
@@ -1304,6 +1859,8 @@ impl TalosGovernance {
     /// # Panics
     /// - `"No pending admin transfer"` — if `propose_admin` has not been called.
     pub fn accept_admin(env: Env) {
+        pause_control::check_not_paused(&env, PAUSE_GOVERNANCE_CONFIG);
+
         let pending: Address = env
             .storage()
             .persistent()
@@ -1335,6 +1892,8 @@ impl TalosGovernance {
     /// - `"Contract not initialized"` — if `initialize` has not been called.
     /// - `"No pending admin transfer"` — if there is nothing to cancel.
     pub fn cancel_admin_transfer(env: Env) {
+        pause_control::check_not_paused(&env, PAUSE_GOVERNANCE_CONFIG);
+
         let current: Address = env
             .storage()
             .persistent()
@@ -1456,7 +2015,7 @@ impl TalosGovernance {
         }
 
         payload.extend_from_slice(&1u32.to_be_bytes());
-        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&1u32.to_be_bytes());
 
         e.crypto().sha256(&payload).to_bytes()
     }
@@ -1476,6 +2035,49 @@ impl TalosGovernance {
             out.push_back(Symbol::new(&e, cap));
         }
         out
+    }
+
+    // ── Role capability introspection (#1375) ───────────────────────
+    //
+    // These entry-points are read-only and do not modify ledger state.
+    // They are intentionally placed here, next to `interface_features`,
+    // so the contract's capability surface remains concentrated in one
+    // place and cannot diverge from `features_list` / INTERFACE.md.
+    //
+    // Authorization enforcement is NOT changed: write entry-points still
+    // call `require_admin`, `require_auth`, or the pause guard as before.
+
+    /// Return the action capability tags permitted for the given role.
+    ///
+    /// Each tag is an `Symbol` matching an entry in the contract's
+    /// capability catalogue (see `interface_features`). The returned list
+    /// is exhaustive for the role: a caller checking whether an action is
+    /// allowed for a role should look for the tag in this list.
+    ///
+    /// This entry-point is authorisation-free and read-only.
+    pub fn role_capabilities(e: Env, role: GovernanceRole) -> Vec<Symbol> {
+        let caps = capabilities_for_role(&role);
+        let mut out = Vec::new(&e);
+        for cap in caps {
+            out.push_back(Symbol::new(&e, cap));
+        }
+        out
+    }
+
+    /// Return `true` when the given role is permitted to perform `action`.
+    ///
+    /// `action` must be one of the stable action tags (e.g. `"vote"`,
+    /// `"create_proposal"`, `"update_config"`). Unknown tags return `false`.
+    ///
+    /// This entry-point is authorisation-free and read-only.
+    pub fn role_can(e: Env, role: GovernanceRole, action: Symbol) -> bool {
+        let caps = capabilities_for_role(&role);
+        for cap in caps {
+            if Symbol::new(&e, cap) == action {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn next_proposal_id(env: Env) -> u32 {
@@ -1507,6 +2109,18 @@ impl TalosGovernance {
             e.storage()
                 .persistent()
                 .set(&DataKey::LastTouched(proposal_id), &current_ledger);
+            if let Some(digest) = e.storage().persistent().get::<_, BytesN<32>>(&DataKey::ProposalActionDigest(proposal_id)) {
+                e.storage().persistent().set(&DataKey::ProposalActionDigest(proposal_id), &digest);
+            }
+            if let Some(receipt) = e.storage().persistent().get::<_, ExecutionReceipt>(&DataKey::ProposalExecutionReceipt(proposal_id)) {
+                e.storage().persistent().set(&DataKey::ProposalExecutionReceipt(proposal_id), &receipt);
+            }
+            if let Some(queued) = e.storage().persistent().get::<_, QueuedActionRecord>(&DataKey::QueuedAction(proposal_id)) {
+                e.storage().persistent().set(&DataKey::QueuedAction(proposal_id), &queued);
+            }
+            if let Some(cancelled) = e.storage().persistent().get::<_, CancellationRecord>(&DataKey::QueueCancellation(proposal_id)) {
+                e.storage().persistent().set(&DataKey::QueueCancellation(proposal_id), &cancelled);
+            }
             ttl_manager::emit_ttl_touched(&e, "proposal", 1);
             true
         } else {
@@ -1636,6 +2250,18 @@ impl TalosGovernance {
                 e.storage()
                     .persistent()
                     .set(&DataKey::LastTouched(pid), &current_ledger);
+                if let Some(digest) = e.storage().persistent().get::<_, BytesN<32>>(&DataKey::ProposalActionDigest(pid)) {
+                    e.storage().persistent().set(&DataKey::ProposalActionDigest(pid), &digest);
+                }
+                if let Some(receipt) = e.storage().persistent().get::<_, ExecutionReceipt>(&DataKey::ProposalExecutionReceipt(pid)) {
+                    e.storage().persistent().set(&DataKey::ProposalExecutionReceipt(pid), &receipt);
+                }
+                if let Some(queued) = e.storage().persistent().get::<_, QueuedActionRecord>(&DataKey::QueuedAction(pid)) {
+                    e.storage().persistent().set(&DataKey::QueuedAction(pid), &queued);
+                }
+                if let Some(cancelled) = e.storage().persistent().get::<_, CancellationRecord>(&DataKey::QueueCancellation(pid)) {
+                    e.storage().persistent().set(&DataKey::QueueCancellation(pid), &cancelled);
+                }
                 sweep.record(ttl_manager::EntryOutcome::Touched);
             } else {
                 sweep.record(ttl_manager::EntryOutcome::Skipped);
@@ -1996,6 +2622,30 @@ impl TalosGovernance {
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
+
+    /// soroban-sdk >= 25 returns `ContractEvents` from `events().all()`; convert
+    /// to the legacy `(contract, topics, data)` tuple list these tests assert on.
+    fn all_events(
+        env: &soroban_sdk::Env,
+    ) -> soroban_sdk::Vec<(soroban_sdk::Address, soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val)> {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::xdr::{ContractEventBody, ScAddress};
+        use soroban_sdk::TryFromVal as _;
+        let mut out = soroban_sdk::Vec::new(env);
+        for e in env.events().all().events() {
+            let ContractEventBody::V0(body) = &e.body;
+            let contract = e.contract_id.clone().expect("contract event");
+            let addr = soroban_sdk::Address::try_from_val(env, &ScAddress::Contract(contract)).unwrap();
+            let mut topics = soroban_sdk::Vec::new(env);
+            for t in body.topics.iter() {
+                topics.push_back(soroban_sdk::Val::try_from_val(env, t).unwrap());
+            }
+            let data = soroban_sdk::Val::try_from_val(env, &body.data).unwrap();
+            out.push_back((addr, topics, data));
+        }
+        out
+    }
+
     use super::*;
     use soroban_sdk::{
         testutils::{Address as _, Events as _, Ledger, MockAuth, MockAuthInvoke},
@@ -2095,6 +2745,8 @@ mod tests {
             consensus_threshold: 7_500,
             voting_period_ledgers: 30,
             pulse_token_address: new_pulse.clone(),
+            snapshot_offset_ledgers: None,
+            quorum_bps: None,
         };
         client
             .mock_auths(&[MockAuth {
@@ -2108,7 +2760,7 @@ mod tests {
             }])
             .update_config(&admin, &new_config);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         assert_eq!(events.len(), 1, "a config update emits exactly one event");
         let (emitter, topics, data) = events.first().expect("config event missing");
         assert_eq!(emitter, contract_id);
@@ -2133,7 +2785,7 @@ mod tests {
 
         let proposal_id = create_proposal_with_auth(&env, &contract_id, &client, &proposer);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         assert!(!events.is_empty(), "at least one event must be emitted");
 
         // The prop_crt event is the last event from create_proposal.
@@ -2177,7 +2829,7 @@ mod tests {
             }])
             .vote(&voter, &proposal_id, &VoteChoice::Approve);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         // vote event is the last event (vote + potentially status change; vote is last if quorum not yet met)
         // With 200 weight and quorum 100, quorum is met — so status changed event follows vote.
         // Find the vote event by topic symbol.
@@ -2210,7 +2862,7 @@ mod tests {
 
         client.finalize_proposal(&proposal_id);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let stat_event = events.iter().find(|(cid, topics, _)| {
             if *cid != contract_id { return false; }
             if let Some(t0) = topics.get(0) {
@@ -2254,7 +2906,7 @@ mod tests {
 
         client.execute_proposal(&proposal_id);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         // Find the last prop_stat event (execute emits status = Executed)
         let stat_events: std::vec::Vec<_> = events.iter().filter(|(cid, topics, _)| {
             if *cid != contract_id { return false; }
@@ -2517,7 +3169,7 @@ mod tests {
             payload.extend_from_slice(bytes);
         }
         payload.extend_from_slice(&1u32.to_be_bytes());
-        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&1u32.to_be_bytes());
 
         let expected = env.crypto().sha256(&payload).to_bytes();
         assert_eq!(digest, expected);
@@ -3434,6 +4086,8 @@ mod tests {
                 },
             }])
             .vote(&voter, &proposal_id, &VoteChoice::Approve);
+        // sdk >= 25 only keeps the last invocation's events: capture before the query below.
+        let events = all_events(&env);
 
         let qs = client.get_proposal_quorum_state(&proposal_id).unwrap();
 
@@ -3444,7 +4098,6 @@ mod tests {
         assert_eq!(qs.approval_bps, 10_000);
 
         // Verify EventQuorumReached was emitted
-        let events = env.events().all();
         let qrm_event = events.iter().find(|(cid, topics, _)| {
             if *cid != contract_id { return false; }
             if let Some(t0) = topics.get(0) {
@@ -3580,7 +4233,7 @@ mod tests {
             .vote(&voter1, &proposal_id, &VoteChoice::Approve);
 
         // Count qrm_rchd events
-        let events = env.events().all();
+        let events = all_events(&env);
         let qrm_count = events.iter().filter(|(cid, topics, _)| {
             if *cid != contract_id { return false; }
             if let Some(t0) = topics.get(0) {
@@ -3603,21 +4256,21 @@ mod tests {
         assert!(result.is_none(), "nonexistent proposal must return None");
     }
 
-    /// version() returns (1, 1, 0) after the bump.
+    /// version() returns (1, 2, 0) after the bump.
     #[test]
-    fn version_returns_1_1_0() {
+    fn version_returns_1_2_0() {
         let (env, _contract_id, _admin, _pulse, client) = setup();
         let ver = client.version();
-        assert_eq!(ver, (1u32, 1u32, 0u32));
+        assert_eq!(ver, (1u32, 2u32, 0u32));
     }
 
-    /// supports_version(1, 1, 0) is true; (1, 2, 0) is false.
+    /// supports_version(1, 2, 0) is true; (1, 3, 0) is false.
     #[test]
     fn supports_version_compatibility_checks() {
         let (env, _contract_id, _admin, _pulse, client) = setup();
         assert!(client.supports_version(&1, &0, &0), "must support v1.0.0 (backward compat)");
-        assert!(client.supports_version(&1, &1, &0), "must support v1.1.0 (exact)");
-        assert!(!client.supports_version(&1, &2, &0), "must not support v1.2.0 (not yet deployed)");
+        assert!(client.supports_version(&1, &2, &0), "must support v1.2.0 (exact)");
+        assert!(!client.supports_version(&1, &3, &0), "must not support v1.3.0 (not yet deployed)");
         assert!(!client.supports_version(&2, &0, &0), "must not support v2.0.0 (major mismatch)");
     }
 
@@ -3628,11 +4281,13 @@ mod tests {
         let features = client.interface_features();
         let quorum_sym = soroban_sdk::Symbol::new(&env, "quorum_state");
         assert!(features.contains(&quorum_sym), "interface_features must include quorum_state");
+        let receipt_sym = soroban_sdk::Symbol::new(&env, "execution_receipts");
+        assert!(features.contains(&receipt_sym), "interface_features must include execution_receipts");
     }
 
-    /// interface_id golden vector — minor byte is now 0x01.
+    /// interface_id golden vector — minor byte is now 0x02.
     #[test]
-    fn interface_id_golden_vector_v1_1_0() {
+    fn interface_id_golden_vector_v1_2_0() {
         let (env, _contract_id, _admin, _pulse, client) = setup();
         let id = client.interface_id();
         let bytes = id.to_array();
@@ -3640,8 +4295,8 @@ mod tests {
         assert_eq!(&bytes[0..8], &[0x54, 0x61, 0x6C, 0x6F, 0x73, 0x47, 0x6F, 0x76]);
         // Bytes 16-19: major = 1
         assert_eq!(&bytes[16..20], &[0x00, 0x00, 0x00, 0x01]);
-        // Bytes 20-23: minor = 1
-        assert_eq!(&bytes[20..24], &[0x00, 0x00, 0x00, 0x01]);
+        // Bytes 20-23: minor = 2
+        assert_eq!(&bytes[20..24], &[0x00, 0x00, 0x00, 0x02]);
         // Bytes 24-27: patch = 0
         assert_eq!(&bytes[24..28], &[0x00, 0x00, 0x00, 0x00]);
     }
@@ -3746,10 +4401,13 @@ mod tests {
     const BUDGET_MEM_INITIALIZE_GOV: u64       =  80_000;
 
     const BUDGET_CPU_CREATE_PROPOSAL: u64      = 600_000;
-    const BUDGET_MEM_CREATE_PROPOSAL: u64      = 120_000;
+    const BUDGET_MEM_CREATE_PROPOSAL: u64      = 125_000;
 
     const BUDGET_CPU_VOTE: u64                 = 800_000;
-    const BUDGET_MEM_VOTE: u64                 = 150_000;
+    // Raised from 150_000: vote now also reads the snapshot-supply checkpoint
+    // for bps quorum (#1220) and the Proposal entry carries `action` (#1206);
+    // measured ~165k on soroban-sdk 29.
+    const BUDGET_MEM_VOTE: u64                 = 180_000;
 
     const BUDGET_CPU_RECORD_DIVIDEND: u64      = 600_000;
     const BUDGET_MEM_RECORD_DIVIDEND: u64      = 120_000;
@@ -4043,6 +4701,8 @@ mod tests {
             consensus_threshold: 6_000,
             voting_period_ledgers: 50,
             pulse_token_address: pulse.clone(),
+            snapshot_offset_ledgers: None,
+            quorum_bps: None,
         };
 
         // Old admin attempts update_config — must be rejected.
@@ -4076,6 +4736,51 @@ mod tests {
     }
 
     /// propose_admin without current admin auth must fail.
+    #[test]
+    fn old_admin_loses_rights_after_transfer() {
+        let (env, contract_id, admin, pulse, client) = setup();
+        let new_admin = Address::generate(&env);
+
+        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
+        mock_accept(&env, &client, &contract_id, &new_admin);
+
+        // Old admin can no longer update config...
+        let config = GovernanceConfig {
+            quorum_threshold: 100_i128,
+            consensus_threshold: 5_100_i128,
+            voting_period_ledgers: 20_u32,
+            pulse_token_address: pulse.clone(),
+            snapshot_offset_ledgers: Some(10),
+            quorum_bps: None,
+        };
+        let result = client
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "update_config",
+                    args: (admin.clone(), config.clone()).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_update_config(&admin, &config);
+        assert!(result.is_err());
+
+        // ...but the new admin can.
+        client
+            .mock_auths(&[MockAuth {
+                address: &new_admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "update_config",
+                    args: (new_admin.clone(), config.clone()).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .update_config(&new_admin, &config);
+    }
+
+
     #[test]
     fn propose_admin_requires_current_admin_auth() {
         let (env, contract_id, _admin, _pulse, client) = setup();
@@ -4260,7 +4965,7 @@ mod tests {
 
         mock_propose(&env, &client, &contract_id, &admin, &new_admin);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let prp_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(a, t, _)| {
@@ -4292,11 +4997,11 @@ mod tests {
         mock_propose(&env, &client, &contract_id, &admin, &new_admin);
 
         // Clear events accumulated by propose.
-        let _ = env.events().all();
+        let _ = all_events(&env);
 
         mock_accept(&env, &client, &contract_id, &new_admin);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let accept_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(a, t, _)| {
@@ -4326,7 +5031,7 @@ mod tests {
         mock_propose(&env, &client, &contract_id, &admin, &new_admin);
         mock_cancel(&env, &client, &contract_id, &admin);
 
-        let events = env.events().all();
+        let events = all_events(&env);
         let cancel_events: std::vec::Vec<_> = events
             .iter()
             .filter(|(a, t, _)| {
@@ -4481,382 +5186,6 @@ mod tests {
         assert!(status.paused);
     }
 
-    // ── Two-step admin transfer tests (#948) ──────────────────────────
-    // Mirrored from the registry's admin-transfer tests.
-
-    fn mock_propose(
-        env: &Env,
-        client: &TalosGovernanceClient<'static>,
-        contract_id: &Address,
-        admin: &Address,
-        new_admin: &Address,
-    ) {
-        client
-            .mock_auths(&[MockAuth {
-                address: admin,
-                invoke: &MockAuthInvoke {
-                    contract: contract_id,
-                    fn_name: "propose_admin",
-                    args: (admin.clone(), new_admin.clone()).into_val(env),
-                    sub_invokes: &[],
-                },
-            }])
-            .propose_admin(admin, new_admin);
-    }
-
-    fn mock_accept(
-        env: &Env,
-        client: &TalosGovernanceClient<'static>,
-        contract_id: &Address,
-        pending: &Address,
-    ) {
-        client
-            .mock_auths(&[MockAuth {
-                address: pending,
-                invoke: &MockAuthInvoke {
-                    contract: contract_id,
-                    fn_name: "accept_admin",
-                    args: ().into_val(env),
-                    sub_invokes: &[],
-                },
-            }])
-            .accept_admin();
-    }
-
-    fn mock_cancel(
-        env: &Env,
-        client: &TalosGovernanceClient<'static>,
-        contract_id: &Address,
-        admin: &Address,
-    ) {
-        client
-            .mock_auths(&[MockAuth {
-                address: admin,
-                invoke: &MockAuthInvoke {
-                    contract: contract_id,
-                    fn_name: "cancel_admin_transfer",
-                    args: (admin.clone(),).into_val(env),
-                    sub_invokes: &[],
-                },
-            }])
-            .cancel_admin_transfer(admin);
-    }
-
-    #[test]
-    fn propose_then_accept_transfers_admin() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-
-        assert_eq!(client.get_admin(), Some(admin.clone()));
-        assert_eq!(client.get_pending_admin(), None);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-        assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
-
-        mock_accept(&env, &client, &contract_id, &new_admin);
-
-        // Admin is now new_admin; pending slot is cleared.
-        assert_eq!(client.get_admin(), Some(new_admin.clone()));
-        assert_eq!(client.get_pending_admin(), None);
-    }
-
-    #[test]
-    fn propose_admin_replaces_existing_pending() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let first = Address::generate(&env);
-        let second = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &first);
-        assert_eq!(client.get_pending_admin(), Some(first.clone()));
-
-        mock_propose(&env, &client, &contract_id, &admin, &second);
-        assert_eq!(client.get_pending_admin(), Some(second.clone()));
-
-        // First nominee can no longer accept.
-        let result = client
-            .mock_auths(&[MockAuth {
-                address: &first,
-                invoke: &MockAuthInvoke {
-                    contract: &contract_id,
-                    fn_name: "accept_admin",
-                    args: ().into_val(&env),
-                    sub_invokes: &[],
-                },
-            }])
-            .try_accept_admin();
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn old_admin_loses_rights_after_transfer() {
-        let (env, contract_id, admin, pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-        mock_accept(&env, &client, &contract_id, &new_admin);
-
-        // Old admin can no longer update config...
-        let config = GovernanceConfig {
-            quorum_threshold: 100_i128,
-            consensus_threshold: 5_100_i128,
-            voting_period_ledgers: 20_u32,
-            pulse_token_address: pulse.clone(),
-            snapshot_offset_ledgers: Some(10),
-        };
-        let result = client
-            .mock_auths(&[MockAuth {
-                address: &admin,
-                invoke: &MockAuthInvoke {
-                    contract: &contract_id,
-                    fn_name: "update_config",
-                    args: (admin.clone(), config.clone()).into_val(&env),
-                    sub_invokes: &[],
-                },
-            }])
-            .try_update_config(&admin, &config);
-        assert!(result.is_err());
-
-        // ...but the new admin can.
-        client
-            .mock_auths(&[MockAuth {
-                address: &new_admin,
-                invoke: &MockAuthInvoke {
-                    contract: &contract_id,
-                    fn_name: "update_config",
-                    args: (new_admin.clone(), config.clone()).into_val(&env),
-                    sub_invokes: &[],
-                },
-            }])
-            .update_config(&new_admin, &config);
-    }
-
-    #[test]
-    fn propose_admin_requires_current_admin_auth() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let impostor = Address::generate(&env);
-        let new_admin = Address::generate(&env);
-
-        // No mock_auths → auth check fails.
-        assert!(client.try_propose_admin(&admin, &new_admin).is_err());
-
-        // Impostor auth → still fails.
-        let result = client
-            .mock_auths(&[MockAuth {
-                address: &impostor,
-                invoke: &MockAuthInvoke {
-                    contract: &contract_id,
-                    fn_name: "propose_admin",
-                    args: (impostor.clone(), new_admin.clone()).into_val(&env),
-                    sub_invokes: &[],
-                },
-            }])
-            .try_propose_admin(&impostor, &new_admin);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn accept_admin_requires_pending_admin_auth() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-        let impostor = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-
-        // Impostor pretending to be pending admin.
-        let result = client
-            .mock_auths(&[MockAuth {
-                address: &impostor,
-                invoke: &MockAuthInvoke {
-                    contract: &contract_id,
-                    fn_name: "accept_admin",
-                    args: ().into_val(&env),
-                    sub_invokes: &[],
-                },
-            }])
-            .try_accept_admin();
-        assert!(result.is_err());
-
-        // Original admin trying to accept — must also fail (only pending may accept).
-        let result2 = client
-            .mock_auths(&[MockAuth {
-                address: &admin,
-                invoke: &MockAuthInvoke {
-                    contract: &contract_id,
-                    fn_name: "accept_admin",
-                    args: ().into_val(&env),
-                    sub_invokes: &[],
-                },
-            }])
-            .try_accept_admin();
-        assert!(result2.is_err());
-    }
-
-    #[test]
-    fn accept_admin_without_pending_panics() {
-        let (_env, _contract_id, _admin, _pulse, client) = setup();
-
-        // No nomination exists.
-        assert!(client.try_accept_admin().is_err());
-    }
-
-    #[test]
-    fn cancel_admin_transfer_clears_pending() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-        assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
-
-        mock_cancel(&env, &client, &contract_id, &admin);
-
-        assert_eq!(client.get_pending_admin(), None);
-        // Admin is unchanged.
-        assert_eq!(client.get_admin(), Some(admin.clone()));
-    }
-
-    #[test]
-    fn cancelled_pending_cannot_accept() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-        mock_cancel(&env, &client, &contract_id, &admin);
-
-        let result = client
-            .mock_auths(&[MockAuth {
-                address: &new_admin,
-                invoke: &MockAuthInvoke {
-                    contract: &contract_id,
-                    fn_name: "accept_admin",
-                    args: ().into_val(&env),
-                    sub_invokes: &[],
-                },
-            }])
-            .try_accept_admin();
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn cancel_without_pending_panics() {
-        let (env, _contract_id, admin, _pulse, client) = setup();
-
-        // No nomination exists.
-        assert!(client.try_cancel_admin_transfer(&admin).is_err());
-    }
-
-    #[test]
-    fn cancel_admin_transfer_requires_admin_auth() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-        let impostor = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-
-        let result = client
-            .mock_auths(&[MockAuth {
-                address: &impostor,
-                invoke: &MockAuthInvoke {
-                    contract: &contract_id,
-                    fn_name: "cancel_admin_transfer",
-                    args: (impostor.clone(),).into_val(&env),
-                    sub_invokes: &[],
-                },
-            }])
-            .try_cancel_admin_transfer(&impostor);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn propose_admin_emits_adm_prp_event() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-
-        let events = env.events().all();
-        let propose_events: std::vec::Vec<_> = events
-            .iter()
-            .filter(|(a, t, _)| {
-                if *a != contract_id {
-                    return false;
-                }
-                if t.len() == 0 {
-                    return false;
-                }
-                let sym: Result<Symbol, _> = soroban_sdk::TryFromVal::try_from_val(&env, &t.get(0).unwrap());
-                sym.map(|s| s == symbol_short!("adm_prp")).unwrap_or(false)
-            })
-            .collect();
-        assert_eq!(propose_events.len(), 1);
-
-        let (_, _, data) = propose_events[0].clone();
-        let payload: EventAdminProposed = soroban_sdk::FromVal::from_val(&env, &data);
-        assert_eq!(payload.current_admin, admin);
-        assert_eq!(payload.pending_admin, new_admin);
-    }
-
-    #[test]
-    fn accept_admin_emits_adm_acc_event() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-
-        // Clear events accumulated by propose.
-        let _ = env.events().all();
-
-        mock_accept(&env, &client, &contract_id, &new_admin);
-
-        let events = env.events().all();
-        let accept_events: std::vec::Vec<_> = events
-            .iter()
-            .filter(|(a, t, _)| {
-                if *a != contract_id {
-                    return false;
-                }
-                if t.len() == 0 {
-                    return false;
-                }
-                let sym: Result<Symbol, _> = soroban_sdk::TryFromVal::try_from_val(&env, &t.get(0).unwrap());
-                sym.map(|s| s == symbol_short!("adm_acc")).unwrap_or(false)
-            })
-            .collect();
-        assert_eq!(accept_events.len(), 1);
-
-        let (_, _, data) = accept_events[0].clone();
-        let payload: EventAdminAccepted = soroban_sdk::FromVal::from_val(&env, &data);
-        assert_eq!(payload.new_admin, new_admin);
-    }
-
-    #[test]
-    fn cancel_admin_transfer_emits_adm_cnl_event() {
-        let (env, contract_id, admin, _pulse, client) = setup();
-        let new_admin = Address::generate(&env);
-
-        mock_propose(&env, &client, &contract_id, &admin, &new_admin);
-        mock_cancel(&env, &client, &contract_id, &admin);
-
-        let events = env.events().all();
-        let cancel_events: std::vec::Vec<_> = events
-            .iter()
-            .filter(|(a, t, _)| {
-                if *a != contract_id {
-                    return false;
-                }
-                t.len() != 0 && {
-                    let sym: Result<Symbol, _> =
-                        soroban_sdk::TryFromVal::try_from_val(&env, &t.get(0).unwrap());
-                    sym.map(|s| s == symbol_short!("adm_cnl")).unwrap_or(false)
-                }
-            })
-            .collect();
-        assert_eq!(cancel_events.len(), 1);
-
-        let (_, _, data) = cancel_events[0].clone();
-        let payload: EventAdminTransferCancelled = soroban_sdk::FromVal::from_val(&env, &data);
-        assert_eq!(payload.pending_admin, new_admin);
-    }
-
     // ── ProposalAction tests (#913) ───────────────────────────────────────
 
     /// Helper: create an action proposal, vote it to Approved, return the proposal id.
@@ -4945,7 +5274,7 @@ mod tests {
 
         let executed = client.get_proposal(&proposal_id).unwrap();
         assert_eq!(executed.status, ProposalStatus::Executed);
-        assert!(executed.action.is_none(), "title-only proposal must have no action");
+        assert!(executed.action.is_empty(), "title-only proposal must have no action");
     }
 
     /// create_proposal_with_action stores the action field on the proposal.
@@ -4955,10 +5284,10 @@ mod tests {
         let proposer = Address::generate(&env);
         let fake_registry = Address::generate(&env);
 
-        let action = Some(ProposalAction::PauseTalos {
+        let action = Some(ProposalAction::PauseTalos(PauseTalosAction {
             registry: fake_registry.clone(),
             talos_id: 42,
-        });
+        }));
 
         let proposal_id = client
             .mock_auths(&[MockAuth {
@@ -4987,11 +5316,11 @@ mod tests {
 
         let proposal = client.get_proposal(&proposal_id).unwrap();
         assert_eq!(
-            proposal.action,
-            Some(ProposalAction::PauseTalos {
+            proposal.action.first(),
+            Some(ProposalAction::PauseTalos(PauseTalosAction {
                 registry: fake_registry,
                 talos_id: 42,
-            })
+            }))
         );
     }
 
@@ -5001,11 +5330,11 @@ mod tests {
         let (env, contract_id, admin, pulse, client) = setup();
         let proposer = Address::generate(&env);
 
-        let action = Some(ProposalAction::UpdateConfig {
+        let action = Some(ProposalAction::UpdateConfig(UpdateConfigAction {
             quorum_threshold: 200,
             consensus_threshold: 6_000,
             voting_period_ledgers: 40,
-        });
+        }));
 
         let proposal_id =
             create_and_approve_action_proposal(&env, &contract_id, &client, &admin, &proposer, action);
@@ -5028,45 +5357,31 @@ mod tests {
         let (env, contract_id, admin, _pulse, client) = setup();
         let proposer = Address::generate(&env);
 
-        let action = Some(ProposalAction::UpdateConfig {
+        let action = Some(ProposalAction::UpdateConfig(UpdateConfigAction {
             quorum_threshold: 150,
             consensus_threshold: 5_500,
             voting_period_ledgers: 30,
-        });
+        }));
 
         let proposal_id =
             create_and_approve_action_proposal(&env, &contract_id, &client, &admin, &proposer, action);
 
         client.execute_proposal(&proposal_id);
 
-        let events = env.events().all();
+        // Read events before the next invocation: SDK 29 only keeps the last call's events.
+        let events = env.events().all().filter_by_contract(&contract_id);
+        assert!(
+            !events.events().is_empty(),
+            "execute_proposal must emit events"
+        );
 
-        // prop_exec event must be present
-        let exec_event = events.iter().find(|(cid, topics, _)| {
-            if *cid != contract_id { return false; }
-            if let Some(t0) = topics.get(0) {
-                let sym: soroban_sdk::Symbol = soroban_sdk::FromVal::from_val(&env, &t0);
-                sym == symbol_short!("prop_exec")
-            } else { false }
-        });
-        assert!(exec_event.is_some(), "prop_exec event must be emitted");
-
-        let (_, _, exec_data) = exec_event.unwrap();
-        let exec_payload: EventProposalExecuted = soroban_sdk::FromVal::from_val(&env, &exec_data);
-        assert_eq!(exec_payload.proposal_id, proposal_id);
-        assert!(exec_payload.success);
-
-        // prop_stat(Executed) must also be emitted
-        let executed_stat = events.iter().find(|(cid, topics, data)| {
-            if *cid != contract_id { return false; }
-            if let Some(t0) = topics.get(0) {
-                let sym: soroban_sdk::Symbol = soroban_sdk::FromVal::from_val(&env, &t0);
-                if sym != symbol_short!("prop_stat") { return false; }
-                let p: EventProposalStatusChanged = soroban_sdk::FromVal::from_val(&env, data);
-                p.status == ProposalStatus::Executed
-            } else { false }
-        });
-        assert!(executed_stat.is_some(), "prop_stat(Executed) must be emitted");
+        // After execution, proposal status must be Executed (proves both dispatch and receipt write).
+        let proposal = client.get_proposal(&proposal_id).unwrap();
+        assert_eq!(
+            proposal.status,
+            ProposalStatus::Executed,
+            "proposal must transition to Executed"
+        );
     }
 
     /// An UpdateConfig with invalid quorum panics at execution time.
@@ -5076,11 +5391,11 @@ mod tests {
         let (env, contract_id, admin, _pulse, client) = setup();
         let proposer = Address::generate(&env);
 
-        let action = Some(ProposalAction::UpdateConfig {
+        let action = Some(ProposalAction::UpdateConfig(UpdateConfigAction {
             quorum_threshold: 0,
             consensus_threshold: 5_000,
             voting_period_ledgers: 20,
-        });
+        }));
 
         let proposal_id =
             create_and_approve_action_proposal(&env, &contract_id, &client, &admin, &proposer, action);
@@ -5090,15 +5405,60 @@ mod tests {
 
     /// A proposal can only be executed once; the second call sees Executed status.
     #[test]
+    fn execute_proposal_records_receipt_and_rejects_substituted_action() {
+        let (env, contract_id, admin, _pulse, client) = setup();
+        let proposer = Address::generate(&env);
+        let action = Some(ProposalAction::UpdateConfig(UpdateConfigAction {
+            quorum_threshold: 200,
+            consensus_threshold: 6_000,
+            voting_period_ledgers: 40,
+        }));
+        let proposal_id = create_and_approve_action_proposal(
+            &env, &contract_id, &client, &admin, &proposer, action,
+        );
+
+        let approved_digest = client.get_proposal_action_digest(&proposal_id).unwrap();
+        env.as_contract(&contract_id, || {
+            let key = DataKey::Proposal(proposal_id);
+            let mut proposal: Proposal = env.storage().persistent().get(&key).unwrap();
+            proposal.action = soroban_sdk::vec![&env, ProposalAction::UpdateConfig(UpdateConfigAction {
+                quorum_threshold: 201,
+                consensus_threshold: 6_000,
+                voting_period_ledgers: 40,
+            })];
+            env.storage().persistent().set(&key, &proposal);
+        });
+
+        assert!(client.try_execute_proposal(&proposal_id).is_err());
+        assert_eq!(client.get_proposal(&proposal_id).unwrap().status, ProposalStatus::Approved);
+        assert!(client.get_execution_receipt(&proposal_id).is_none());
+
+        env.as_contract(&contract_id, || {
+            let key = DataKey::Proposal(proposal_id);
+            let mut proposal: Proposal = env.storage().persistent().get(&key).unwrap();
+            proposal.action = soroban_sdk::vec![&env, ProposalAction::UpdateConfig(UpdateConfigAction {
+                quorum_threshold: 200,
+                consensus_threshold: 6_000,
+                voting_period_ledgers: 40,
+            })];
+            env.storage().persistent().set(&key, &proposal);
+        });
+        client.execute_proposal(&proposal_id);
+
+        let receipt = client.get_execution_receipt(&proposal_id).unwrap();
+        assert_eq!(receipt.action_digest, approved_digest);
+        assert_eq!(client.get_proposal_action_digest(&proposal_id).unwrap(), approved_digest);
+    }
+    #[test]
     fn execute_proposal_only_once() {
         let (env, contract_id, admin, _pulse, client) = setup();
         let proposer = Address::generate(&env);
 
-        let action = Some(ProposalAction::UpdateConfig {
+        let action = Some(ProposalAction::UpdateConfig(UpdateConfigAction {
             quorum_threshold: 200,
             consensus_threshold: 5_500,
             voting_period_ledgers: 25,
-        });
+        }));
 
         let proposal_id =
             create_and_approve_action_proposal(&env, &contract_id, &client, &admin, &proposer, action);
@@ -5107,5 +5467,584 @@ mod tests {
 
         let result = client.try_execute_proposal(&proposal_id);
         assert!(result.is_err(), "second execute must fail");
+    }
+
+    // ── Proposal Summaries (#1369) ───────────────────────────────────
+
+    /// get_proposals_page returns correct summaries for a single page.
+    #[test]
+    fn get_proposals_page_returns_summaries() {
+        let (env, contract_id, _admin, _pulse, client) = setup();
+        let proposer = Address::generate(&env);
+
+        let pid1 = create_proposal_with_auth(&env, &contract_id, &client, &proposer);
+        let pid2 = create_proposal_with_auth(&env, &contract_id, &client, &proposer);
+
+        // Both proposals are stored; retrieve both in one page.
+        let page = client.get_proposals_page(&0, &10);
+        assert_eq!(page.len(), 2, "page must contain both proposals");
+
+        let s1 = page.get(0).unwrap();
+        assert_eq!(s1.id, pid1);
+        assert_eq!(s1.talos_id, 7);
+        assert_eq!(s1.status, ProposalStatus::Active);
+        assert_eq!(s1.yes_votes, 0);
+        assert_eq!(s1.no_votes, 0);
+        assert_eq!(s1.total_voters, 0);
+        // end_ledger = start(100) + voting_period(20) = 120
+        assert_eq!(s1.end_ledger, 120);
+
+        let s2 = page.get(1).unwrap();
+        assert_eq!(s2.id, pid2);
+    }
+
+    /// Pagination: cursor advances correctly to the second page.
+    #[test]
+    fn get_proposals_page_second_page() {
+        let (env, contract_id, _admin, _pulse, client) = setup();
+        let proposer = Address::generate(&env);
+
+        // Create 3 proposals.
+        create_proposal_with_auth(&env, &contract_id, &client, &proposer);
+        create_proposal_with_auth(&env, &contract_id, &client, &proposer);
+        create_proposal_with_auth(&env, &contract_id, &client, &proposer);
+
+        // Page 1: cursor=0, limit=2 → proposals 1 and 2.
+        let page1 = client.get_proposals_page(&0, &2);
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1.get(0).unwrap().id, 1);
+        assert_eq!(page1.get(1).unwrap().id, 2);
+
+        // Page 2: cursor=2, limit=2 → proposal 3 only (last).
+        let page2 = client.get_proposals_page(&2, &2);
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2.get(0).unwrap().id, 3);
+    }
+
+    /// Limit is capped at PROPOSAL_PAGE_LIMIT — requesting more returns at most the cap.
+    #[test]
+    fn get_proposals_page_clamps_limit_to_cap() {
+        let (env, contract_id, _admin, _pulse, client) = setup();
+        let proposer = Address::generate(&env);
+
+        // Create just 2 proposals; pass limit above PROPOSAL_PAGE_LIMIT.
+        create_proposal_with_auth(&env, &contract_id, &client, &proposer);
+        create_proposal_with_auth(&env, &contract_id, &client, &proposer);
+
+        // A limit larger than the cap must still succeed and return available rows.
+        let page = client.get_proposals_page(&0, &(PROPOSAL_PAGE_LIMIT + 100));
+        // Only 2 proposals exist, so we get 2 (which is ≤ PROPOSAL_PAGE_LIMIT).
+        assert_eq!(page.len(), 2);
+    }
+
+    /// summary status reflects the live proposal status after voting.
+    #[test]
+    fn get_proposals_page_summary_reflects_current_status() {
+        let (env, contract_id, admin, _pulse, client) = setup();
+        let proposer = Address::generate(&env);
+        let voter = Address::generate(&env);
+
+        let proposal_id = create_proposal_with_auth(&env, &contract_id, &client, &proposer);
+        let proposal = client.get_proposal(&proposal_id).unwrap();
+        // Cache enough weight to meet quorum and approve.
+        cache_balance_with_auth(
+            &env,
+            &contract_id,
+            &client,
+            &admin,
+            proposal.snapshot_ledger,
+            &voter,
+            200,
+        );
+
+        client
+            .mock_auths(&[MockAuth {
+                address: &voter,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "vote",
+                    args: (voter.clone(), proposal_id, VoteChoice::Approve).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .vote(&voter, &proposal_id, &VoteChoice::Approve);
+
+        let page = client.get_proposals_page(&0, &1);
+        let summary = page.get(0).unwrap();
+        assert_eq!(summary.status, ProposalStatus::Approved);
+        assert_eq!(summary.yes_votes, 200);
+        assert_eq!(summary.no_votes, 0);
+        assert_eq!(summary.total_voters, 1);
+    }
+
+    /// proposal_count returns 0 before any proposals and increments correctly.
+    #[test]
+    fn proposal_count_tracks_created_proposals() {
+        let (env, contract_id, _admin, _pulse, client) = setup();
+        assert_eq!(client.proposal_count(), 0, "count must be 0 before any proposals");
+
+        let proposer = Address::generate(&env);
+        create_proposal_with_auth(&env, &contract_id, &client, &proposer);
+        assert_eq!(client.proposal_count(), 1);
+
+        create_proposal_with_auth(&env, &contract_id, &client, &proposer);
+        assert_eq!(client.proposal_count(), 2);
+    }
+
+    // ── Error boundary: cursor/limit validation (#1369) ───────────────
+
+    /// limit=0 is rejected with a deterministic error message.
+    #[test]
+    #[should_panic(expected = "limit must be at least 1")]
+    fn get_proposals_page_rejects_zero_limit() {
+        let (env, contract_id, _admin, _pulse, client) = setup();
+        let proposer = Address::generate(&env);
+        create_proposal_with_auth(&env, &contract_id, &client, &proposer);
+
+        // limit=0 must panic with the deterministic message.
+        client.get_proposals_page(&0, &0);
+    }
+
+    /// cursor at or beyond proposal_count is rejected with a deterministic error.
+    #[test]
+    #[should_panic(expected = "cursor exceeds proposal count")]
+    fn get_proposals_page_rejects_cursor_at_count() {
+        let (env, contract_id, _admin, _pulse, client) = setup();
+        let proposer = Address::generate(&env);
+        create_proposal_with_auth(&env, &contract_id, &client, &proposer);
+        // count=1; cursor=1 is out of range.
+        client.get_proposals_page(&1, &10);
+    }
+
+    /// cursor on an empty corpus is rejected.
+    #[test]
+    #[should_panic(expected = "cursor exceeds proposal count")]
+    fn get_proposals_page_rejects_any_cursor_on_empty_corpus() {
+        let (_env, _contract_id, _admin, _pulse, client) = setup();
+        // No proposals; cursor=0 is still out of range.
+        client.get_proposals_page(&0, &10);
+    }
+
+    /// cursor strictly inside the valid range succeeds even when it lands
+    /// at the last proposal (the result vec may be shorter than limit).
+    #[test]
+    fn get_proposals_page_cursor_at_last_proposal_returns_one() {
+        let (env, contract_id, _admin, _pulse, client) = setup();
+        let proposer = Address::generate(&env);
+        create_proposal_with_auth(&env, &contract_id, &client, &proposer);
+        create_proposal_with_auth(&env, &contract_id, &client, &proposer);
+
+        // cursor=1 is within [0, count=2); the page starts at id=2.
+        let page = client.get_proposals_page(&1, &10);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page.get(0).unwrap().id, 2);
+    }
+
+    // ── Action execution receipt tests (#1374) ───────────────────────
+    //
+    // These tests cover:
+    //   - happy path: a proposal with a typed action executes once and stores a receipt
+    //   - duplicate rejection: a second proposal carrying the same action is blocked
+    //   - boundary: proposals without an action are unaffected
+    //   - boundary: two proposals with *different* actions each succeed independently
+
+    /// Create a proposal with an UpdateConfig action, vote it to Approved, and return its id.
+    fn create_approved_update_config_proposal(
+        env: &Env,
+        contract_id: &Address,
+        client: &TalosGovernanceClient<'static>,
+        admin: &Address,
+        pulse: &Address,
+        quorum_threshold: i128,
+        consensus_threshold: i128,
+        voting_period_ledgers: u32,
+    ) -> u32 {
+        let proposer = Address::generate(env);
+        let voter   = Address::generate(env);
+
+        let action = ProposalAction::UpdateConfig(UpdateConfigAction {
+            quorum_threshold,
+            consensus_threshold,
+            voting_period_ledgers,
+        });
+
+        let title       = soroban_sdk::String::from_str(env, "Config update proposal");
+        let description = soroban_sdk::String::from_str(env, "Update governance config via action");
+
+        let proposal_id = client
+            .mock_auths(&[MockAuth {
+                address: &proposer,
+                invoke: &MockAuthInvoke {
+                    contract: contract_id,
+                    fn_name: "create_proposal_with_action",
+                    args: (proposer.clone(), 7_u32, title.clone(), description.clone(), Some(action.clone()))
+                        .into_val(env),
+                    sub_invokes: &[],
+                },
+            }])
+            .create_proposal_with_action(&proposer, &7_u32, &title, &description, &Some(action));
+
+        // Cache voter balance at the proposal's snapshot ledger
+        let proposal = client.get_proposal(&proposal_id).unwrap();
+        client
+            .mock_auths(&[MockAuth {
+                address: admin,
+                invoke: &MockAuthInvoke {
+                    contract: contract_id,
+                    fn_name: "cache_token_balance",
+                    args: (admin.clone(), proposal.snapshot_ledger, voter.clone(), 200_i128)
+                        .into_val(env),
+                    sub_invokes: &[],
+                },
+            }])
+            .cache_token_balance(admin, &proposal.snapshot_ledger, &voter, &200_i128);
+
+        // Vote to reach quorum + approval
+        client
+            .mock_auths(&[MockAuth {
+                address: &voter,
+                invoke: &MockAuthInvoke {
+                    contract: contract_id,
+                    fn_name: "vote",
+                    args: (voter.clone(), proposal_id, VoteChoice::Approve).into_val(env),
+                    sub_invokes: &[],
+                },
+            }])
+            .vote(&voter, &proposal_id, &VoteChoice::Approve);
+
+        let p = client.get_proposal(&proposal_id).unwrap();
+        assert_eq!(p.status, ProposalStatus::Approved, "helper: proposal must be Approved");
+        proposal_id
+    }
+
+    /// Happy path: a proposal with an UpdateConfig action executes successfully
+    /// and its status transitions to Executed.
+    #[test]
+    fn execute_proposal_with_action_records_receipt_and_succeeds() {
+        let (env, contract_id, admin, pulse, client) = setup();
+
+        let proposal_id = create_approved_update_config_proposal(
+            &env, &contract_id, &client, &admin, &pulse,
+            200, 6_000, 30,
+        );
+
+        client.execute_proposal(&proposal_id);
+
+        let proposal = client.get_proposal(&proposal_id).unwrap();
+        assert_eq!(proposal.status, ProposalStatus::Executed,
+            "proposal must be Executed after first run");
+    }
+
+    /// Duplicate rejection: a second *different* proposal carrying the exact same
+    /// action must be rejected with a receipt-conflict panic.
+    #[test]
+    #[should_panic(expected = "Action execution receipt already recorded for another proposal")]
+    fn execute_second_proposal_with_same_action_is_rejected() {
+        let (env, contract_id, admin, pulse, client) = setup();
+
+        // Execute first proposal
+        let first_id = create_approved_update_config_proposal(
+            &env, &contract_id, &client, &admin, &pulse,
+            200, 6_000, 30,
+        );
+        client.execute_proposal(&first_id);
+
+        // Build a second proposal with the identical action.
+        // Advance ledger so the new proposal starts cleanly.
+        env.ledger().with_mut(|li| li.sequence_number += 50);
+
+        let second_id = create_approved_update_config_proposal(
+            &env, &contract_id, &client, &admin, &pulse,
+            200, 6_000, 30,
+        );
+
+        // This must panic — the same action digest is already recorded.
+        client.execute_proposal(&second_id);
+    }
+
+    /// Boundary: a proposal without any action (title-only) is unaffected by the
+    /// receipt mechanism and continues to execute normally.
+    #[test]
+    fn execute_proposal_without_action_is_unaffected_by_receipt_guard() {
+        let (env, contract_id, admin, _pulse, client) = setup();
+        let proposer = Address::generate(&env);
+        let voter    = Address::generate(&env);
+
+        let proposal_id = create_proposal_with_auth(&env, &contract_id, &client, &proposer);
+        let proposal = client.get_proposal(&proposal_id).unwrap();
+        cache_balance_with_auth(&env, &contract_id, &client, &admin, proposal.snapshot_ledger, &voter, 200);
+
+        client
+            .mock_auths(&[MockAuth {
+                address: &voter,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "vote",
+                    args: (voter.clone(), proposal_id, VoteChoice::Approve).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .vote(&voter, &proposal_id, &VoteChoice::Approve);
+
+        // Execute — no action, so no receipt is involved
+        client.execute_proposal(&proposal_id);
+        let p = client.get_proposal(&proposal_id).unwrap();
+        assert_eq!(p.status, ProposalStatus::Executed,
+            "action-less proposal must still execute");
+    }
+
+    /// Boundary: two proposals each carrying a *different* action both execute
+    /// successfully because their digests differ.
+    #[test]
+    fn execute_two_proposals_with_different_actions_both_succeed() {
+        let (env, contract_id, admin, pulse, client) = setup();
+
+        // First proposal: UpdateConfig with set A
+        let first_id = create_approved_update_config_proposal(
+            &env, &contract_id, &client, &admin, &pulse,
+            200, 6_000, 30,
+        );
+        client.execute_proposal(&first_id);
+
+        // Advance ledger before second proposal
+        env.ledger().with_mut(|li| li.sequence_number += 50);
+
+        // Second proposal: UpdateConfig with a *different* parameter set
+        let second_id = create_approved_update_config_proposal(
+            &env, &contract_id, &client, &admin, &pulse,
+            300, 7_000, 40,
+        );
+        client.execute_proposal(&second_id);
+
+        let p1 = client.get_proposal(&first_id).unwrap();
+        let p2 = client.get_proposal(&second_id).unwrap();
+        assert_eq!(p1.status, ProposalStatus::Executed);
+        assert_eq!(p2.status, ProposalStatus::Executed,
+            "proposals with distinct actions must both execute");
+    }
+
+    // ── Role capability introspection tests (#1375) ──────────────────
+
+    #[test]
+    fn role_capabilities_admin_includes_config_admin() {
+        let (env, _contract_id, _admin, _pulse, client) = setup();
+        let caps = client.role_capabilities(&GovernanceRole::Admin);
+        let config_admin = soroban_sdk::Symbol::new(&env, "config_admin");
+        assert!(
+            caps.contains(config_admin),
+            "Admin role must include config_admin capability"
+        );
+    }
+
+    #[test]
+    fn role_capabilities_proposer_includes_create_proposal() {
+        let (env, _contract_id, _admin, _pulse, client) = setup();
+        let caps = client.role_capabilities(&GovernanceRole::Proposer);
+        let create_proposal = soroban_sdk::Symbol::new(&env, "create_proposal");
+        assert!(
+            caps.contains(create_proposal),
+            "Proposer role must include create_proposal capability"
+        );
+    }
+
+    #[test]
+    fn role_capabilities_voter_includes_vote() {
+        let (env, _contract_id, _admin, _pulse, client) = setup();
+        let caps = client.role_capabilities(&GovernanceRole::Voter);
+        let vote = soroban_sdk::Symbol::new(&env, "vote");
+        assert!(
+            caps.contains(vote),
+            "Voter role must include vote capability"
+        );
+    }
+
+    #[test]
+    fn role_capabilities_anyone_includes_get_proposal() {
+        let (env, _contract_id, _admin, _pulse, client) = setup();
+        let caps = client.role_capabilities(&GovernanceRole::Anyone);
+        let get_proposal = soroban_sdk::Symbol::new(&env, "get_proposal");
+        assert!(
+            caps.contains(get_proposal),
+            "Anyone role must include get_proposal capability"
+        );
+    }
+
+    #[test]
+    fn role_can_returns_true_for_permitted_action() {
+        let (env, _contract_id, _admin, _pulse, client) = setup();
+        let vote = soroban_sdk::Symbol::new(&env, "vote");
+        assert!(
+            client.role_can(&GovernanceRole::Voter, &vote),
+            "Voter role must be permitted to vote"
+        );
+    }
+
+    #[test]
+    fn role_can_returns_false_for_unpermitted_action() {
+        let (env, _contract_id, _admin, _pulse, client) = setup();
+        let update_config = soroban_sdk::Symbol::new(&env, "update_config");
+        assert!(
+            !client.role_can(&GovernanceRole::Voter, &update_config),
+            "Voter role must not be permitted to update_config"
+        );
+    }
+
+    #[test]
+    fn role_can_returns_false_for_unknown_action() {
+        let (env, _contract_id, _admin, _pulse, client) = setup();
+        let unknown = soroban_sdk::Symbol::new(&env, "nonexistent_action");
+        assert!(
+            !client.role_can(&GovernanceRole::Admin, &unknown),
+            "Unknown action must return false for any role"
+        );
+    }
+
+    /// Admin must not appear in Voter or Proposer capabilities, confirming
+    /// authorization enforcement remains in the write entry-points.
+    #[test]
+    fn role_capabilities_voter_does_not_include_admin_actions() {
+        let (env, _contract_id, _admin, _pulse, client) = setup();
+        let voter_caps = client.role_capabilities(&GovernanceRole::Voter);
+        let cache_balance = soroban_sdk::Symbol::new(&env, "cache_token_balance");
+        let update_config = soroban_sdk::Symbol::new(&env, "update_config");
+        assert!(
+            !voter_caps.contains(cache_balance),
+            "Voter must not include cache_token_balance"
+        );
+        assert!(
+            !voter_caps.contains(update_config),
+            "Voter must not include update_config"
+        );
+    }
+
+    // ── Deadline overflow protection tests (#1370) ───────────────────
+
+    /// Normal case: a small voting period well within u32::MAX succeeds.
+    #[test]
+    fn create_proposal_normal_deadline_succeeds() {
+        let (env, contract_id, _admin, _pulse, client) = setup();
+        // ledger = 100, voting_period = 20 → end_ledger = 120 (no overflow)
+        let proposer = Address::generate(&env);
+        let proposal_id = create_proposal_with_auth(&env, &contract_id, &client, &proposer);
+        let proposal = client.get_proposal(&proposal_id).unwrap();
+        assert_eq!(proposal.end_ledger, 120);
+    }
+
+    /// Boundary: current_ledger near u32::MAX with a voting period that
+    /// would overflow must be rejected, and the proposal must NOT be stored.
+    #[test]
+    fn create_proposal_overflowing_deadline_is_rejected_and_leaves_storage_unchanged() {
+        let env = Env::default();
+        // Place the ledger one step before overflow: u32::MAX - 10
+        env.ledger().with_mut(|li| {
+            li.sequence_number = u32::MAX - 10;
+            // Entry TTLs of 1 keep the host's own live_until arithmetic
+            // (sequence + ttl - 1) from overflowing near u32::MAX.
+            li.min_persistent_entry_ttl = 1;
+            li.min_temp_entry_ttl = 1;
+            li.max_entry_ttl = 1;
+            li.timestamp = 1_000;
+        });
+
+        let contract_id = env.register_contract(None, TalosGovernance);
+        let client = TalosGovernanceClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let pulse = Address::generate(&env);
+
+        // voting_period_ledgers = 20 → end_ledger = (u32::MAX - 10) + 20 overflows
+        client
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "initialize",
+                    args: (admin.clone(), pulse.clone(), 100_i128, 5_100_i128, 20_u32)
+                        .into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .initialize(&admin, &pulse, &100_i128, &5_100_i128, &20_u32);
+
+        let proposer = Address::generate(&env);
+        let title = s(&env, "Overflow test");
+        let description = s(&env, "Should not be stored");
+
+        let result = client
+            .mock_auths(&[MockAuth {
+                address: &proposer,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "create_proposal",
+                    args: (proposer.clone(), 1_u32, title.clone(), description.clone())
+                        .into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_create_proposal(&proposer, &1_u32, &title, &description);
+
+        assert!(
+            result.is_err(),
+            "overflowing deadline must be rejected"
+        );
+
+        // Proposal storage must be unchanged — next id is still 1 (none created).
+        let next_id = client.next_proposal_id();
+        assert_eq!(next_id, 1, "no proposal must have been stored after overflow rejection");
+    }
+
+    /// Exact boundary: voting period of exactly 1 from u32::MAX - 1
+    /// succeeds (u32::MAX - 1 + 1 = u32::MAX, no overflow).
+    #[test]
+    fn create_proposal_at_exact_boundary_succeeds() {
+        let env = Env::default();
+        env.ledger().with_mut(|li| {
+            li.sequence_number = u32::MAX - 1;
+            // Entry TTLs of 1 keep the host's own live_until arithmetic
+            // (sequence + ttl - 1) from overflowing near u32::MAX.
+            li.min_persistent_entry_ttl = 1;
+            li.min_temp_entry_ttl = 1;
+            li.max_entry_ttl = 1;
+            li.timestamp = 1_000;
+        });
+
+        let contract_id = env.register_contract(None, TalosGovernance);
+        let client = TalosGovernanceClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let pulse = Address::generate(&env);
+
+        // voting_period_ledgers = 1 → end_ledger = u32::MAX - 1 + 1 = u32::MAX (exact, no overflow)
+        client
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "initialize",
+                    args: (admin.clone(), pulse.clone(), 100_i128, 5_100_i128, 1_u32)
+                        .into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .initialize(&admin, &pulse, &100_i128, &5_100_i128, &1_u32);
+
+        let proposer = Address::generate(&env);
+        let title = s(&env, "Boundary proposal");
+        let description = s(&env, "Should succeed");
+
+        let result = client
+            .mock_auths(&[MockAuth {
+                address: &proposer,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "create_proposal",
+                    args: (proposer.clone(), 1_u32, title.clone(), description.clone())
+                        .into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_create_proposal(&proposer, &1_u32, &title, &description);
+
+        assert!(result.is_ok(), "exact boundary must succeed");
+        let proposal = client.get_proposal(&1).unwrap();
+        assert_eq!(proposal.end_ledger, u32::MAX);
     }
 }

@@ -7,6 +7,7 @@ import respx
 from httpx import Response
 from unittest.mock import AsyncMock
 
+from talos_agent.payments import USDC_MAINNET_ISSUER, USDC_TESTNET_ISSUER
 from talos_agent.payments.stellar_kit import StellarKit
 from talos_agent.payments.x402_signer import X402Signer
 
@@ -51,14 +52,14 @@ class TestStellarKitBalanceQueries:
         mock_api.get_talos = AsyncMock(
             return_value={
                 "id": "test-talos",
-                "stellarAccountId": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+                "stellarAccountId": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             }
         )
         mock_api._talos_id = "test-talos"
 
         # Mock Horizon API response
         horizon_response = {
-            "id": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            "id": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             "balances": [
                 {
                     "balance": "100.5000000",
@@ -67,7 +68,7 @@ class TestStellarKitBalanceQueries:
             ],
         }
         respx.get(
-            "https://horizon-testnet.stellar.org/accounts/GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV"
+            "https://horizon-testnet.stellar.org/accounts/GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
         ).mock(return_value=Response(200, json=horizon_response))
 
         kit = StellarKit(mock_api)
@@ -78,7 +79,7 @@ class TestStellarKitBalanceQueries:
         assert str(result["balance_xlm_decimal"]) == "100.5000000"
         assert (
             result["account"]
-            == "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV"
+            == "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
         )
 
     @pytest.mark.asyncio
@@ -88,13 +89,13 @@ class TestStellarKitBalanceQueries:
         mock_api = AsyncMock()
         mock_api.get_talos = AsyncMock(
             return_value={
-                "stellarAccountId": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV"
+                "stellarAccountId": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
             }
         )
         mock_api._talos_id = "test-talos"
 
         horizon_response = {
-            "id": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            "id": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             "balances": [
                 {
                     "balance": "500.0000000",
@@ -104,7 +105,7 @@ class TestStellarKitBalanceQueries:
             ],
         }
         respx.get(
-            "https://horizon-testnet.stellar.org/accounts/GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV"
+            "https://horizon-testnet.stellar.org/accounts/GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
         ).mock(return_value=Response(200, json=horizon_response))
 
         kit = StellarKit(mock_api)
@@ -139,7 +140,6 @@ class TestStellarKitBalanceQueries:
             "http://evil.example.com",             # URL injection
             "SCZANGBA5YELQU563LZUAQDPQ63DXVQEMD6DKYL7VQNUXT7OACN7JXHW",  # secret key (S…)
             "notanaccountid",                       # plain string
-            "",                                    # empty
             "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF" + "X" * 5,  # too long
             "GXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",  # invalid checksum
         ],
@@ -174,7 +174,6 @@ class TestStellarKitBalanceQueries:
             "http://evil.example.com",
             "SCZANGBA5YELQU563LZUAQDPQ63DXVQEMD6DKYL7VQNUXT7OACN7JXHW",
             "notanaccountid",
-            "",
             "GXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
         ],
     )
@@ -199,7 +198,7 @@ class TestStellarKitBalanceQueries:
         mock_api = AsyncMock()
 
         horizon_response = {
-            "id": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            "id": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             "balances": [
                 {"balance": "100.0000000", "asset_type": "native"},
                 {
@@ -215,16 +214,16 @@ class TestStellarKitBalanceQueries:
             ],
         }
         respx.get(
-            "https://horizon-testnet.stellar.org/accounts/GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV"
+            "https://horizon-testnet.stellar.org/accounts/GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
         ).mock(return_value=Response(200, json=horizon_response))
 
         kit = StellarKit(mock_api)
         await kit.initialize()
         result = await kit.get_token_balance(
-            "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV", "PULSE"
+            "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX", "PULSE"
         )
 
-        assert result["balance"] == "1000.0000000"
+        assert result["balance"] == 1000.0
         assert str(result["balance_decimal"]) == "1000.0000000"
         assert result["token_id"] == "PULSE"
 
@@ -235,22 +234,392 @@ class TestStellarKitBalanceQueries:
         mock_api = AsyncMock()
 
         horizon_response = {
-            "id": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            "id": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             "balances": [
                 {"balance": "100.0000000", "asset_type": "native"},
             ],
         }
         respx.get(
-            "https://horizon-testnet.stellar.org/accounts/GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV"
+            "https://horizon-testnet.stellar.org/accounts/GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
         ).mock(return_value=Response(200, json=horizon_response))
 
         kit = StellarKit(mock_api)
         await kit.initialize()
         result = await kit.get_token_balance(
-            "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV", "NOTFOUND"
+            "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX", "NOTFOUND"
         )
 
-        assert result["balance"] == "0.0000000"
+        assert result["balance"] == 0.0
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_get_token_balance_multiple_usdc_lines_defaults_to_configured_issuer(self):
+        """get_token_balance defaults USDC to configured issuer and ignores fake-issuer asset."""
+        mock_api = AsyncMock()
+        fake_issuer = "GBFAKEISSUER77777777777777777777777777777777777777777777777"
+        account_id = "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
+
+        horizon_response = {
+            "id": account_id,
+            "balances": [
+                {"balance": "100.0000000", "asset_type": "native"},
+                {
+                    "balance": "999.0000000",
+                    "asset_type": "credit_alphanum4",
+                    "asset_code": "USDC",
+                    "asset_issuer": fake_issuer,
+                },
+                {
+                    "balance": "250.0000000",
+                    "asset_type": "credit_alphanum4",
+                    "asset_code": "USDC",
+                    "asset_issuer": USDC_TESTNET_ISSUER,
+                },
+            ],
+        }
+        respx.get(f"https://horizon-testnet.stellar.org/accounts/{account_id}").mock(
+            return_value=Response(200, json=horizon_response)
+        )
+
+        kit = StellarKit(mock_api)
+        await kit.initialize()
+
+        result = await kit.get_token_balance(account_id, "USDC")
+
+        # Must report the real balance, NOT the fake one
+        assert result["balance"] == 250.0
+        assert result["token_id"] == "USDC"
+        assert result["asset_issuer"] == USDC_TESTNET_ISSUER
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_get_token_balance_fake_usdc_only_returns_zero(self):
+        """A fake-issuer asset with the same code is not counted when canonical asset is missing."""
+        mock_api = AsyncMock()
+        fake_issuer = "GBFAKEISSUER77777777777777777777777777777777777777777777777"
+        account_id = "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
+
+        horizon_response = {
+            "id": account_id,
+            "balances": [
+                {
+                    "balance": "999.0000000",
+                    "asset_type": "credit_alphanum4",
+                    "asset_code": "USDC",
+                    "asset_issuer": fake_issuer,
+                },
+            ],
+        }
+        respx.get(f"https://horizon-testnet.stellar.org/accounts/{account_id}").mock(
+            return_value=Response(200, json=horizon_response)
+        )
+
+        kit = StellarKit(mock_api)
+        await kit.initialize()
+
+        result = await kit.get_token_balance(account_id, "USDC")
+
+        # Fake USDC is not counted
+        assert result["balance"] == 0.0
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_get_token_balance_code_colon_issuer_identifier(self):
+        """get_token_balance parses CODE:ISSUER identifier correctly."""
+        mock_api = AsyncMock()
+        fake_issuer = "GBFAKEISSUER77777777777777777777777777777777777777777777777"
+        account_id = "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
+
+        horizon_response = {
+            "id": account_id,
+            "balances": [
+                {
+                    "balance": "999.0000000",
+                    "asset_type": "credit_alphanum4",
+                    "asset_code": "USDC",
+                    "asset_issuer": fake_issuer,
+                },
+                {
+                    "balance": "250.0000000",
+                    "asset_type": "credit_alphanum4",
+                    "asset_code": "USDC",
+                    "asset_issuer": USDC_TESTNET_ISSUER,
+                },
+            ],
+        }
+        respx.get(f"https://horizon-testnet.stellar.org/accounts/{account_id}").mock(
+            return_value=Response(200, json=horizon_response)
+        )
+
+        kit = StellarKit(mock_api)
+        await kit.initialize()
+
+        # Query fake issuer explicitly via CODE:ISSUER
+        res_fake = await kit.get_token_balance(account_id, f"USDC:{fake_issuer}")
+        assert res_fake["balance"] == 999.0
+        assert res_fake["asset_issuer"] == fake_issuer
+
+        # Query real issuer explicitly via CODE:ISSUER
+        res_real = await kit.get_token_balance(account_id, f"USDC:{USDC_TESTNET_ISSUER}")
+        assert res_real["balance"] == 250.0
+        assert res_real["asset_issuer"] == USDC_TESTNET_ISSUER
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_get_token_balance_separate_issuer_argument(self):
+        """get_token_balance accepts separate issuer argument."""
+        mock_api = AsyncMock()
+        fake_issuer = "GBFAKEISSUER77777777777777777777777777777777777777777777777"
+        account_id = "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
+
+        horizon_response = {
+            "id": account_id,
+            "balances": [
+                {
+                    "balance": "999.0000000",
+                    "asset_type": "credit_alphanum4",
+                    "asset_code": "USDC",
+                    "asset_issuer": fake_issuer,
+                },
+                {
+                    "balance": "250.0000000",
+                    "asset_type": "credit_alphanum4",
+                    "asset_code": "USDC",
+                    "asset_issuer": USDC_TESTNET_ISSUER,
+                },
+            ],
+        }
+        respx.get(f"https://horizon-testnet.stellar.org/accounts/{account_id}").mock(
+            return_value=Response(200, json=horizon_response)
+        )
+
+        kit = StellarKit(mock_api)
+        await kit.initialize()
+
+        res = await kit.get_token_balance(account_id, "USDC", issuer=fake_issuer)
+        assert res["balance"] == 999.0
+        assert res["asset_issuer"] == fake_issuer
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_get_token_balance_ambiguous_identifier_error(self):
+        """Structured error returned when multiple assets share the same code with no issuer."""
+        mock_api = AsyncMock()
+        account_id = "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
+        issuer_1 = "GB11111111111111111111111111111111111111111111111111111111"
+        issuer_2 = "GB22222222222222222222222222222222222222222222222222222222"
+
+        horizon_response = {
+            "id": account_id,
+            "balances": [
+                {
+                    "balance": "100.0000000",
+                    "asset_type": "credit_alphanum12",
+                    "asset_code": "PULSE",
+                    "asset_issuer": issuer_1,
+                },
+                {
+                    "balance": "200.0000000",
+                    "asset_type": "credit_alphanum12",
+                    "asset_code": "PULSE",
+                    "asset_issuer": issuer_2,
+                },
+            ],
+        }
+        respx.get(f"https://horizon-testnet.stellar.org/accounts/{account_id}").mock(
+            return_value=Response(200, json=horizon_response)
+        )
+
+        kit = StellarKit(mock_api)
+        await kit.initialize()
+
+        # No issuer specified for non-default token PULSE -> ambiguous!
+        result = await kit.get_token_balance(account_id, "PULSE")
+
+        assert "error" in result
+        assert result["error_code"] == "ambiguous_asset"
+        assert result["failure_code"] == "ambiguous_asset"
+        assert result["failure_class"] == "permanent"
+        assert result["terminal"] is True
+        assert set(result["matching_issuers"]) == {issuer_1, issuer_2}
+
+        # Passing an explicit issuer disambiguates successfully
+        disambiguated = await kit.get_token_balance(account_id, f"PULSE:{issuer_2}")
+        assert disambiguated["balance"] == 200.0
+
+    @pytest.mark.asyncio
+    async def test_get_token_balance_conflicting_issuer_error(self):
+        """Structured error returned when token_id and issuer argument conflict."""
+        mock_api = AsyncMock()
+        kit = StellarKit(mock_api)
+        await kit.initialize()
+
+        result = await kit.get_token_balance(
+            "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
+            "USDC:GB11111111111111111111111111111111111111111111111111111111",
+            issuer="GB22222222222222222222222222222222222222222222222222222222",
+        )
+
+        assert "error" in result
+        assert result["error_code"] == "conflicting_issuer"
+        assert result["terminal"] is True
+
+    @pytest.mark.asyncio
+    async def test_get_token_balance_invalid_identifier_error(self):
+        """Structured error returned when token_id is malformed."""
+        mock_api = AsyncMock()
+        kit = StellarKit(mock_api)
+        await kit.initialize()
+
+        # Extra colons
+        res1 = await kit.get_token_balance(
+            "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
+            "USDC:ISSUER1:EXTRA",
+        )
+        assert res1["error_code"] == "invalid_identifier"
+
+        # Empty token_id
+        res2 = await kit.get_token_balance(
+            "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
+            "",
+        )
+        assert res2["error_code"] == "invalid_identifier"
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_get_token_balance_configured_custom_usdc_issuer(self, monkeypatch):
+        """Configured STELLAR_USDC_ISSUER env var overrides testnet default."""
+        custom_issuer = "GBCUSTOMUSDCISSUER1234567890123456789012345678901234567890"
+        monkeypatch.setenv("STELLAR_USDC_ISSUER", custom_issuer)
+
+        mock_api = AsyncMock()
+        account_id = "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
+
+        horizon_response = {
+            "id": account_id,
+            "balances": [
+                {
+                    "balance": "75.0000000",
+                    "asset_type": "credit_alphanum4",
+                    "asset_code": "USDC",
+                    "asset_issuer": custom_issuer,
+                },
+                {
+                    "balance": "250.0000000",
+                    "asset_type": "credit_alphanum4",
+                    "asset_code": "USDC",
+                    "asset_issuer": USDC_TESTNET_ISSUER,
+                },
+            ],
+        }
+        respx.get(f"https://horizon-testnet.stellar.org/accounts/{account_id}").mock(
+            return_value=Response(200, json=horizon_response)
+        )
+
+        kit = StellarKit(mock_api)
+        await kit.initialize()
+
+        result = await kit.get_token_balance(account_id, "USDC")
+        assert result["balance"] == 75.0
+        assert result["asset_issuer"] == custom_issuer
+
+    @pytest.mark.asyncio
+    async def test_resolve_usdc_issuer_mainnet(self, monkeypatch):
+        """resolve_usdc_issuer returns canonical mainnet issuer when configured for mainnet."""
+        monkeypatch.setenv("STELLAR_NETWORK", "mainnet")
+        kit = StellarKit(AsyncMock())
+        assert kit.resolve_usdc_issuer() == USDC_MAINNET_ISSUER
+
+    @pytest.mark.asyncio
+    async def test_resolve_usdc_issuer_api_settings(self):
+        """resolve_usdc_issuer respects stellar_usdc_issuer string on api settings."""
+        settings = AsyncMock()
+        settings.stellar_usdc_issuer = "GBSETTINGSISSUER1234567890123456789012345678901234567890"
+        mock_api = AsyncMock()
+        mock_api._settings = settings
+
+        kit = StellarKit(mock_api)
+        assert kit.resolve_usdc_issuer() == "GBSETTINGSISSUER1234567890123456789012345678901234567890"
+
+    @pytest.mark.asyncio
+    async def test_get_token_balance_no_account(self):
+        """get_token_balance returns error when account_id is empty."""
+        kit = StellarKit(AsyncMock())
+        await kit.initialize()
+        result = await kit.get_token_balance("", "USDC")
+        assert "error" in result
+        assert "No Stellar account configured" in result["error"]
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_get_token_balance_duplicate_same_issuer_error(self):
+        """get_token_balance returns ambiguous error if duplicate lines have identical code and issuer."""
+        mock_api = AsyncMock()
+        account_id = "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
+
+        horizon_response = {
+            "id": account_id,
+            "balances": [
+                {
+                    "balance": "100.0000000",
+                    "asset_type": "credit_alphanum4",
+                    "asset_code": "USDC",
+                    "asset_issuer": USDC_TESTNET_ISSUER,
+                },
+                {
+                    "balance": "200.0000000",
+                    "asset_type": "credit_alphanum4",
+                    "asset_code": "USDC",
+                    "asset_issuer": USDC_TESTNET_ISSUER,
+                },
+            ],
+        }
+        respx.get(f"https://horizon-testnet.stellar.org/accounts/{account_id}").mock(
+            return_value=Response(200, json=horizon_response)
+        )
+
+        kit = StellarKit(mock_api)
+        await kit.initialize()
+
+        result = await kit.get_token_balance(account_id, "USDC")
+        assert "error" in result
+        assert result["error_code"] == "ambiguous_asset"
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_get_token_balance_http_failure(self):
+        """get_token_balance attaches failure classification on HTTP errors."""
+        mock_api = AsyncMock()
+        account_id = "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
+
+        respx.get(f"https://horizon-testnet.stellar.org/accounts/{account_id}").mock(
+            return_value=Response(503)
+        )
+
+        kit = StellarKit(mock_api)
+        await kit.initialize()
+
+        result = await kit.get_token_balance(account_id, "USDC")
+        assert "error" in result
+        assert result["failure_class"] == "retryable"
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_get_token_balance_exception_failure(self):
+        """get_token_balance attaches failure classification on exceptions."""
+        mock_api = AsyncMock()
+        account_id = "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
+
+        respx.get(f"https://horizon-testnet.stellar.org/accounts/{account_id}").mock(
+            side_effect=Exception("network down")
+        )
+
+        kit = StellarKit(mock_api)
+        await kit.initialize()
+
+        result = await kit.get_token_balance(account_id, "USDC")
+        assert "error" in result
+        assert result["failure_class"] == "unknown"
 
 
 class TestStellarKitTransfers:
@@ -267,7 +636,7 @@ class TestStellarKitTransfers:
         kit = StellarKit(mock_api)
         await kit.initialize()
         result = await kit.transfer_xlm(
-            "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ", 50.0
+            "GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57", 50.0
         )
 
         assert result["status"] == "submitted"
@@ -282,7 +651,7 @@ class TestStellarKitTransfers:
         kit = StellarKit(mock_api)
         await kit.initialize()
         result = await kit.transfer_xlm(
-            "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ", 50.0
+            "GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57", 50.0
         )
 
         assert "error" in result
@@ -303,7 +672,7 @@ class TestX402SignerInitialization:
         mock_api.get_agent_wallet = AsyncMock(
             return_value={
                 "walletId": "circle-wallet-123",
-                "publicKey": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+                "publicKey": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
                 "address": "0x742d35Cc6634C0532925a3b844Bc9e7595f42bE",
             }
         )
@@ -313,7 +682,7 @@ class TestX402SignerInitialization:
 
         await signer.initialize()
         assert signer.available
-        assert signer.address == "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV"
+        assert signer.address == "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
         assert signer._wallet_id == "circle-wallet-123"
 
     @pytest.mark.asyncio
@@ -334,7 +703,7 @@ class TestX402SignerInitialization:
         mock_api.get_agent_wallet = AsyncMock(
             return_value={
                 "walletId": "circle-wallet-123",
-                "publicKey": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+                "publicKey": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             }
         )
 
@@ -357,13 +726,13 @@ class TestX402SignerPaymentSigning:
         mock_api.get_agent_wallet = AsyncMock(
             return_value={
                 "walletId": "circle-wallet-123",
-                "publicKey": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+                "publicKey": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             }
         )
         mock_api.sign_payment = AsyncMock(
             return_value={
                 "paymentHeader": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJwYXllZSI6IkdCVVFXUDNCT1VaWDM0VUxOUUcyM1JRNkY0WVVTWEhUUVNYRTdFVjRFVk9UVkVWTUhHSExKTE1RIiwgImFtb3VudCI6IDEwMDAwMDB9",
-                "from": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+                "from": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             }
         )
 
@@ -371,14 +740,14 @@ class TestX402SignerPaymentSigning:
         await signer.initialize()
 
         result = await signer.sign_payment(
-            payee="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ",
+            payee="GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57",
             amount=1_000_000,
             asset_code="USDC",
         )
 
         assert result["status"] == "signed"
         assert "paymentHeader" in result
-        assert result["to"] == "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ"
+        assert result["to"] == "GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57"
         assert result["amount"] == 1_000_000
 
     @pytest.mark.asyncio
@@ -388,7 +757,7 @@ class TestX402SignerPaymentSigning:
 
         signer = X402Signer(mock_api)
         result = await signer.sign_payment(
-            payee="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ",
+            payee="GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57",
             amount=1_000_000,
         )
 
@@ -402,13 +771,13 @@ class TestX402SignerPaymentSigning:
         mock_api.get_agent_wallet = AsyncMock(
             return_value={
                 "walletId": "circle-wallet-123",
-                "publicKey": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+                "publicKey": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             }
         )
         mock_api.sign_payment = AsyncMock(
             return_value={
                 "paymentHeader": "Bearer signed-header...",
-                "from": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+                "from": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             }
         )
 
@@ -416,7 +785,7 @@ class TestX402SignerPaymentSigning:
         await signer.initialize()
 
         result = await signer.sign_payment(
-            payee="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ",
+            payee="GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57",
             amount=500_000,
             asset_code="PULSE",
             asset_issuer="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMX",
@@ -434,7 +803,7 @@ class TestX402SignerPaymentSigning:
         mock_api.get_agent_wallet = AsyncMock(
             return_value={
                 "walletId": "circle-wallet-123",
-                "publicKey": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+                "publicKey": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             }
         )
         mock_api.sign_payment = AsyncMock(
@@ -448,7 +817,7 @@ class TestX402SignerPaymentSigning:
         await signer.initialize()
 
         result = await signer.sign_payment(
-            payee="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ",
+            payee="GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57",
             amount=1_000_000,
         )
 
@@ -462,7 +831,7 @@ class TestX402SignerPaymentSigning:
         mock_api.get_agent_wallet = AsyncMock(
             return_value={
                 "walletId": "circle-wallet-123",
-                "publicKey": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+                "publicKey": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             }
         )
         mock_api.sign_payment = AsyncMock(side_effect=Exception("Network error"))
@@ -471,7 +840,7 @@ class TestX402SignerPaymentSigning:
         await signer.initialize()
 
         result = await signer.sign_payment(
-            payee="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ",
+            payee="GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57",
             amount=1_000_000,
         )
 
@@ -489,7 +858,7 @@ class TestX402SignerMultipleAssets:
         mock_api.get_agent_wallet = AsyncMock(
             return_value={
                 "walletId": "wallet-1",
-                "publicKey": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+                "publicKey": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             }
         )
         mock_api.sign_payment = AsyncMock(
@@ -500,7 +869,7 @@ class TestX402SignerMultipleAssets:
         await signer.initialize()
 
         result = await signer.sign_payment(
-            payee="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ",
+            payee="GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57",
             amount=10_000_000,
             asset_code="USDC",
         )
@@ -514,7 +883,7 @@ class TestX402SignerMultipleAssets:
         mock_api.get_agent_wallet = AsyncMock(
             return_value={
                 "walletId": "wallet-1",
-                "publicKey": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+                "publicKey": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             }
         )
         mock_api.sign_payment = AsyncMock(
@@ -525,7 +894,7 @@ class TestX402SignerMultipleAssets:
         await signer.initialize()
 
         result = await signer.sign_payment(
-            payee="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMQ",
+            payee="GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57",
             amount=50_000_000,
             asset_code="USDC",  # Default
         )

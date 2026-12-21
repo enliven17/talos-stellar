@@ -142,7 +142,9 @@ describe("local test-data reset (positive)", () => {
     expect(tables).toContain("tls_commerce_jobs");
     expect(tables).toContain("tls_playbook_purchases");
     expect(tables).toContain("tls_consumed_nonces");
-    expect(tables.every((table) => table.startsWith("tls_"))).toBe(true);
+    // Marketplace tables (#1161) predate the tls_ prefix convention; anything else must use it.
+    const unprefixed = new Set(["capabilities", "item_capabilities", "marketplace_items"]);
+    expect(tables.every((table) => table.startsWith("tls_") || unprefixed.has(table))).toBe(true);
     expect(new Set(tables).size).toBe(tables.length);
     // Sorted, so statement and logs are stable across runs.
     expect([...tables].sort()).toEqual(tables);

@@ -2,7 +2,8 @@
 
 Only ``http`` and ``https`` schemes are allowed. Hostnames are resolved via
 DNS and rejected when they point at loopback, link-local, private, or
-cloud-metadata ranges.
+cloud-metadata ranges. IPv4 addresses embedded in IPv6 (IPv4-mapped, 6to4,
+and the well-known NAT64 prefix) are checked against the same IPv4 ranges.
 
 Usage::
 
@@ -46,7 +47,7 @@ _BLOCKED_NETWORKS: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = [
     # Unique local (ULA)
     ipaddress.IPv6Network("fc00::/7"),
     # Cloud-provider metadata endpoints
-    ipaddress.IPv4Network("100.64.0.0/10"),   # CGNAT / AWS metadata
+    ipaddress.IPv4Network("100.64.0.0/10"),  # CGNAT / AWS metadata
 ]
 
 _ALLOWED_SCHEMES = {"http", "https"}
@@ -72,14 +73,36 @@ class BlockedURLError(ValueError):
 # Internal helpers
 # ---------------------------------------------------------------------------
 
+
 def _is_blocked_ip(addr: str) -> bool:
-    """Return True if *addr* falls within a blocked network range."""
+    """Return True if *addr*, including any embedded IPv4 address, is blocked."""
     try:
         ip = ipaddress.ip_address(addr)
     except ValueError:
         # Not a valid IP — treat as blocked to be safe.
         return True
-    return any(ip in net for net in _BLOCKED_NETWORKS)
+
+    if any(ip in net for net in _BLOCKED_NETWORKS):
+        return True
+
+    if not isinstance(ip, ipaddress.IPv6Address):
+        return False
+
+    # IPv4-mapped addresses preserve IPv4 in the low 32 bits.
+    embedded_ipv4 = ip.ipv4_mapped
+
+    # 6to4 stores IPv4 in bits 16..47 (RFC 3056).
+    if ip in ipaddress.IPv6Network("2002::/16"):
+        embedded_ipv4 = ipaddress.IPv4Address(int(ip) >> 80 & 0xFFFFFFFF)
+    # The well-known NAT64 prefix stores IPv4 in the low 32 bits (RFC 6052).
+    elif ip in ipaddress.IPv6Network("64:ff9b::/96"):
+        embedded_ipv4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+
+    return embedded_ipv4 is not None and any(
+        embedded_ipv4 in net
+        for net in _BLOCKED_NETWORKS
+        if isinstance(net, ipaddress.IPv4Network)
+    )
 
 
 def _resolve_addresses(hostname: str) -> list[str]:
@@ -99,6 +122,7 @@ def _resolve_addresses(hostname: str) -> list[str]:
 # Public API
 # ---------------------------------------------------------------------------
 
+
 def is_public_url_sync(url: str) -> tuple[bool, Optional[str]]:
     """Synchronous variant of :func:`is_public_url`.
 
@@ -108,6 +132,7 @@ def is_public_url_sync(url: str) -> tuple[bool, Optional[str]]:
     # ── 1. Parse URL ────────────────────────────────────────────────────────
     try:
         from urllib.parse import urlparse
+
         parsed = urlparse(url)
     except Exception as exc:
         return False, f"URL parse error: {exc}"
@@ -115,7 +140,10 @@ def is_public_url_sync(url: str) -> tuple[bool, Optional[str]]:
     # ── 2. Scheme check ─────────────────────────────────────────────────────
     scheme = (parsed.scheme or "").lower()
     if scheme not in _ALLOWED_SCHEMES:
-        return False, f"Scheme '{scheme}' is not allowed; only http and https are permitted"
+        return (
+            False,
+            f"Scheme '{scheme}' is not allowed; only http and https are permitted",
+        )
 
     hostname = parsed.hostname or ""
     if not hostname:

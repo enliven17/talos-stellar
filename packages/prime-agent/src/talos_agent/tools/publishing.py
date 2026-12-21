@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from rich.console import Console
 
+from talos_agent.redact import LOG_TEXT_MAX_CHARS, redact_text
 from talos_agent.tools import context as _context
 from talos_agent.tools.registry import tool
 
@@ -25,7 +26,24 @@ def _deps():
     return _context.resolve(globals())
 
 
-_TIMEOUT = 90  # seconds
+# Default timeout in seconds; overridden at runtime by the
+# ``publish_timeout_seconds`` setting (env ``TALOS_PUBLISH_TIMEOUT``).
+_DEFAULT_TIMEOUT = 90
+_TIMEOUT = _DEFAULT_TIMEOUT  # kept for callers that import the old name
+
+# Resolved at build_all_tools() time from Settings.publish_timeout_seconds.
+_publish_timeout: float = _DEFAULT_TIMEOUT
+
+
+def set_publish_timeout(timeout: float) -> None:
+    """Set the publishing tool timeout, validated via http.validate_tool_timeout."""
+    from talos_agent.http import validate_tool_timeout
+
+    global _publish_timeout
+    _publish_timeout = validate_tool_timeout(timeout)
+
+
+_MAX_ERROR_CHARS = LOG_TEXT_MAX_CHARS
 
 
 def _publish_safe(fn: Callable) -> Callable:
@@ -41,7 +59,10 @@ def _publish_safe(fn: Callable) -> Callable:
         except asyncio.TimeoutError:
             return {"error": f"Publishing action timed out after {timeout:g}s"}
         except Exception as e:
-            return {"error": f"{type(e).__name__}: {e}"}
+            redacted_msg = redact_text(str(e))
+            if len(redacted_msg) > _MAX_ERROR_CHARS:
+                redacted_msg = redacted_msg[: _MAX_ERROR_CHARS - 1] + "…"
+            return {"error": f"{type(e).__name__}: {redacted_msg}"}
 
     return wrapper
 

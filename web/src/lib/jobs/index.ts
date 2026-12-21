@@ -8,16 +8,51 @@
  *
  * See web/JOBS.md for configuration, operational signals, and rollback.
  */
-export { enqueue, getJob, listJobs, release, requestCancel, requeue } from "./store";
+export {
+  CancellationConflictError,
+  enqueue,
+  executeBulkRetry,
+  extendLease,
+  getJob,
+  getJobAttempts,
+  getJobRevision,
+  heartbeat,
+  listJobs,
+  previewBulkRetry,
+  recordAttempt,
+  release,
+  requestCancel,
+  requeue,
+  StaleLeaseError,
+  verifyLease,
+  withLeaseFence,
+} from "./store";
+export type { ExtendLeaseOptions } from "./store";
 export { registerHandler } from "./registry";
 export { runOnce } from "./runner";
+export type { RunOnceOptions } from "./runner";
 export { jobsConfig, JOBS_ENABLED } from "./config";
+export { boundError, boundResult, truncateError, truncateResult } from "./metrics";
 export type {
+  BulkRetryCandidate,
+  BulkRetryExcluded,
+  BulkRetryExecutionResult,
+  BulkRetryFilter,
+  BulkRetryPreview,
+  BulkRetryReason,
+  BulkRetrySelection,
+  BulkRetrySkipReason,
+  BulkRetrySkippedItem,
   EnqueueOptions,
+  ExtendLeaseResult,
+  HeartbeatResult,
+  JobAttemptRecord,
   JobContext,
   JobHandler,
   JobRecord,
   JobStatus,
+  LeaseExtensionRejectionReason,
+  LeaseFence,
   RetryClass,
   RunOnceSummary,
 } from "./types";

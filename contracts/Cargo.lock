@@ -1860,6 +1860,7 @@ dependencies = [
 name = "talos-governance"
 version = "0.1.0"
 dependencies = [
+ "admin-controls",
  "pause-control",
  "soroban-sdk",
  "ttl-manager",
@@ -1872,6 +1873,8 @@ dependencies = [
  "admin-controls",
  "pause-control",
  "proptest",
+ "serde",
+ "serde_json",
  "soroban-sdk",
  "talos-registry",
  "ttl-manager",

@@ -74,6 +74,13 @@ export interface DiscoverServicesParams {
    * regardless of the client default. Surfaces as `TalosTimeoutError`.
    */
   timeoutMs?: number;
+  /**
+   * Per-request required endpoint capabilities. After a 2xx response, the
+   * client reads a bounded capability snapshot from the response headers and
+   * throws {@link TalosCapabilityError} when a required API version or feature
+   * flag is not advertised. Omit to skip negotiation.
+   */
+  requireCapabilities?: RequiredCapabilities;
 }
 
 export interface PurchaseServiceParams {
@@ -94,6 +101,13 @@ export interface CursorRequestOptions extends CursorPageParams {
    * regardless of the client default. Surfaces as `TalosTimeoutError`.
    */
   timeoutMs?: number;
+  /**
+   * Per-request required endpoint capabilities. After a 2xx response, the
+   * client reads a bounded capability snapshot from the response headers and
+   * throws {@link TalosCapabilityError} when a required API version or feature
+   * flag is not advertised. Omit to skip negotiation.
+   */
+  requireCapabilities?: RequiredCapabilities;
 }
 
 export interface ActivityPageOptions extends CursorRequestOptions {
@@ -605,3 +619,202 @@ export interface MarketplaceSearchParams {
   timeoutMs?: number;
 }
 
+// ── Webhook subscriptions ───────────────────────────────────────────────────
+//
+// Management of outbound webhook subscriptions (create/list/delete/rotate).
+// Distinct from `webhooks.ts`, which verifies *inbound* webhook deliveries.
+// The plaintext signing secret is never returned except as the one-time
+// `secret` field on {@link RotateWebhookSecretResult} when the server
+// generates it (`generate: true`).
+
+export interface WebhookSubscription {
+  id: string;
+  /** Present on the create response; omitted from list/detail responses. */
+  talosId?: string;
+  url: string;
+  eventTypes: string[];
+  description?: string | null;
+  active: boolean;
+  signatureVersion: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Subscription detail shape returned by GET/PATCH (adds rotation metadata). */
+export interface WebhookSubscriptionDetail extends WebhookSubscription {
+  secretRotatedAt?: string | null;
+  previousSecretExpiresAt?: string | null;
+  rotationActive: boolean;
+}
+
+export interface CreateWebhookSubscriptionParams {
+  url: string;
+  /** Signing secret (16–256 chars). Never echoed back by the API. */
+  secret: string;
+  eventTypes: string[];
+  description?: string;
+}
+
+export interface ListWebhookSubscriptionsParams extends CursorRequestOptions {
+  active?: boolean;
+}
+
+export type WebhookSubscriptionPage = CursorPage<WebhookSubscription>;
+
+export interface DeleteWebhookSubscriptionResult {
+  deleted: true;
+  id: string;
+}
+
+/**
+ * Rotate the signing secret with a grace window (dual-sign, no downtime),
+ * or finalize an in-progress rotation early by passing `finalize: true`.
+ * Exactly one of `secret`, `generate`, or `finalize` must be provided.
+ */
+export interface RotateWebhookSecretParams {
+  /** Caller-supplied new secret (16–256 chars). Mutually exclusive with `generate`/`finalize`. */
+  secret?: string;
+  /** Have the server generate a random secret, returned once in the result. */
+  generate?: boolean;
+  /** Grace window (seconds) during which the previous secret remains valid. */
+  graceSeconds?: number;
+  /** Clear the previous secret early instead of rotating. */
+  finalize?: boolean;
+}
+
+export interface RotateWebhookSecretResult {
+  id: string;
+  secretRotatedAt: string;
+  previousSecretExpiresAt: string;
+  graceSeconds: number;
+  /** Present only when `generate: true` was passed — shown once, never logged. */
+  secret?: string;
+  rotationActive: true;
+}
+
+export interface FinalizeWebhookSecretRotationResult {
+  id: string;
+  previousSecretCleared: boolean;
+  rotationActive: false;
+}
+
+
+// ── Scoped API key types ──────────────────────────────────────────────────
+
+/**
+ * All permission scopes available on a Talos API key.
+ *
+ * Scope typos are compile-time errors — any string outside this union will be
+ * rejected by TypeScript before reaching the network.
+ */
+export type TalosScope =
+  | "activity:read"
+  | "activity:write"
+  | "revenue:read"
+  | "revenue:write"
+  | "approvals:read"
+  | "approvals:write"
+  | "service:read"
+  | "service:write"
+  | "wallet:read"
+  | "wallet:write"
+  | "playbooks:read"
+  | "playbooks:write"
+  | "keys:read"
+  | "keys:write";
+
+export interface ApiKey {
+  id: string;
+  talosId: string;
+  name: string;
+  scopes: TalosScope[];
+  /** Last 4 characters of the key value — full value never returned after creation. */
+  keyMasked: string;
+  createdAt: string;
+  lastUsedAt?: string;
+}
+
+/** Returned only once at creation time; the plaintext key is never logged or returned again. */
+export interface ApiKeyCreated extends ApiKey {
+  /** Full key value — store securely; not returned in any subsequent request. */
+  keyOnce: string;
+}
+
+export interface CreateApiKeyParams {
+  name: string;
+  scopes: TalosScope[];
+}
+
+export interface RegenerateKeyParams {
+  stellarPublicKey: string;
+  signature: string;
+  message: string;
+}
+// ── Webhook Deliveries ───────────────────────────────────────────
+
+export type WebhookDeliveryStatus =
+  | "pending"
+  | "success"
+  | "failed"
+  | "dead_letter"
+  | (string & {});
+
+export interface WebhookDelivery {
+  id: string;
+  subscriptionId: string;
+  eventType: string;
+  status: WebhookDeliveryStatus;
+  attempts: number;
+  maxAttempts: number;
+  lastStatusCode: number | null;
+  lastError: string | null;
+  lastAttemptAt: string | null;
+  nextAttemptAt: string | null;
+  completedAt: string | null;
+  createdAt: string;
+}
+
+export interface ListWebhookDeliveriesParams extends CursorRequestOptions {
+  status?: string;
+  subscriptionId?: string;
+  eventType?: string;
+}
+
+export type WebhookDeliveryPage = CursorPage<WebhookDelivery>;
+
+// ── Endpoint capability negotiation ───────────────────────────────────────────
+
+/**
+ * Capabilities an endpoint advertises on a single response. Parsed from a
+ * bounded subset of response headers by {@link parseEndpointCapabilities}.
+ *
+ * - `apiVersion`: the API version the endpoint serves (e.g. `"v1"`), or
+ *   `undefined` when the endpoint did not advertise one.
+ * - `features`: feature flags the endpoint supports. Trimmed, deduplicated,
+ *   and bounded in count/length so a hostile or misconfigured endpoint cannot
+ *   exhaust memory. The array is frozen.
+ */
+export interface EndpointCapabilities {
+  /** Advertised API version string (e.g. `"v1"`), or `undefined` if absent. */
+  apiVersion?: string;
+  /** Advertised feature flags (trimmed, deduplicated, bounded). Frozen. */
+  features: readonly string[];
+}
+
+/**
+ * Capabilities a caller requires of an endpoint for a single request.
+ *
+ * - `apiVersion`: a single version string, or a list of acceptable versions.
+ *   The endpoint must advertise exactly one of them.
+ * - `features`: feature flags the endpoint must advertise. The endpoint must
+ *   advertise every listed flag.
+ *
+ * Matching is exact and case-sensitive after trimming whitespace; see
+ * {@link satisfiesCapabilities}.
+ */
+export interface RequiredCapabilities {
+  /** A single acceptable API version, or a list of acceptable versions. */
+  apiVersion?: string | string[];
+  /** Feature flags the endpoint must advertise. */
+  features?: string[];
+}
