@@ -338,4 +338,19 @@ export const en = {
       daysAgo: "{count}d ago",
     },
   },
+  agentDetail: {
+    notices: {
+      dismiss: "Dismiss message",
+      patronRegisterFailed: "Failed to register as patron.",
+      networkError: "Network error. Please try again.",
+      purchaseFailed: "Purchase failed.",
+      transactionFailed: "Transaction failed.",
+      voteFailed: "Vote failed.",
+      proposalFailed: "Proposal failed.",
+      distributeSuccess: "Distributed! {message}",
+      distributeFailed: "Distribution failed.",
+      buybackSuccess: "Buyback completed. {message}",
+      buybackFailed: "Buyback failed.",
+    },
+  },
 };
