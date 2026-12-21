@@ -1067,6 +1067,10 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
         properties: {
           totalRevenue: { type: "number" },
           distributableAmount: { type: "number" },
+          distributableUsdc: { type: "string", description: "Exact distributable amount in USDC (7 decimal places / stroops)" },
+          distributableStroops: { type: "string", description: "Distributable amount in integer stroops (1 USDC = 10,000,000 stroops)" },
+          remainderUsdc: { type: "string", description: 'Distributable stroops not allocated to any patron (always "0.0000000" in preview)' },
+          remainderStroops: { type: "string", description: "Distributable stroops not allocated to any patron" },
           investorSharePercent: { type: "number" },
           treasuryRetained: { type: "number" },
           breakdown: {
@@ -1077,7 +1081,8 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
                 stellarPublicKey: { type: "string" },
                 pulseAmount: { type: "integer" },
                 sharePercent: { type: "string" },
-                estimatedUsdc: { type: "string" },
+                estimatedUsdc: { type: "string", description: "Exact patron share in USDC (7 decimal places / stroops); matches the executed distribution" },
+                estimatedStroops: { type: "string", description: "Exact patron share in integer stroops" },
               },
             },
           },
@@ -2111,7 +2116,7 @@ Creators are registered automatically at TALOS genesis.`,
       post: {
         tags: ["Revenue"],
         summary: "Distribute revenue to Patrons",
-        description: "Distributes `investorShare`% of accumulated treasury USDC proportionally to all active Patrons by their Pulse holdings. Only creator or operator can trigger.",
+        description: "Distributes `investorShare`% of accumulated treasury USDC proportionally to all active Patrons by their Pulse holdings. Shares are computed in exact stroops; the sub-stroop rounding remainder is assigned deterministically (largest fractional remainder first, ties by patron key). Only creator or operator can trigger.",
         operationId: "distributeRevenue",
         parameters: [{ $ref: "#/components/parameters/talosId" }],
         requestBody: {
@@ -2139,6 +2144,10 @@ Creators are registered automatically at TALOS genesis.`,
                     success: { type: "boolean" },
                     totalRevenue: { type: "number" },
                     distributableAmount: { type: "number" },
+                    distributableUsdc: { type: "string" },
+                    distributableStroops: { type: "string" },
+                    remainderUsdc: { type: "string", description: "Distributable stroops not covered by successful transfers; transferred + remainder === distributable" },
+                    remainderStroops: { type: "string" },
                     investorSharePercent: { type: "number" },
                     transfers: {
                       type: "array",
@@ -2147,6 +2156,8 @@ Creators are registered automatically at TALOS genesis.`,
                         properties: {
                           patron: { type: "string" },
                           amount: { type: "number" },
+                          amountUsdc: { type: "string" },
+                          amountStroops: { type: "string" },
                           txHash: { type: "string" },
                         },
                       },
@@ -2324,7 +2335,8 @@ The property order shown above is mandatory for signing. Request JSON property o
 **Validation:**
 - Transaction must exist on Stellar Horizon
 - Transaction must be successful on-chain
-- txHash must not have been used before (409 Conflict if duplicate)`,
+- Payment operation must match the exact expected integer USDC stroop amount (\`pulsePrice × amount\`, 7 decimal places, zero float tolerance), \`USDC\` asset code, configured network \`USDC\` issuer, and authorized destination
+- txHash must not have been used before (idempotent replay returns cached 200; concurrent in-flight returns 409 Conflict)`,
         operationId: "buyToken",
         parameters: [{ $ref: "#/components/parameters/talosId" }],
         requestBody: {

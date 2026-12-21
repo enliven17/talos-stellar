@@ -428,5 +428,5 @@ npx tsx examples/01-registration.ts
 | `ERROR: TALOS_API_KEY environment variable is required` | Key not exported | Prefix the command with `TALOS_API_KEY=...` or `source .env` |
 | `API error 401` | Wrong or expired key | Re-generate the key from the operator dashboard |
 | `API error 402` on example 03 | Buyer wallet has insufficient USDC | Seed the local stack (`pnpm web:db:seed`) or top up via Friendbot |
-| `No SQLite adapter available` on example 07 | Node 18/20 without `better-sqlite3` | `npm install better-sqlite3` |
+| `No SQLite adapter available` on example 07 | Node 20 without `better-sqlite3` | `npm install better-sqlite3` |
 | Stream exits immediately on example 07 | Local stack not running | `pnpm stack:up` |

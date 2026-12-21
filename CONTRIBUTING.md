@@ -728,8 +728,7 @@ class RedisSeenStore implements SeenStore {
 
 ### Compatibility notes
 
-- Requires `fetch` and `ReadableStream` (native in browsers and Node ≥ 18).
-- In Node 18 you may need `--experimental-fetch` if not enabled by default; Node 20+ needs nothing.
+- Requires `fetch` and `ReadableStream` (native in browsers and Node ≥ 20, the minimum supported Node version).
 - The `fetch` option in `TalosEventStreamOptions` lets you inject a polyfill or mock for older runtimes and tests.
 
 ### Local verification

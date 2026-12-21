@@ -353,7 +353,7 @@ export interface paths {
         put?: never;
         /**
          * Distribute revenue to Patrons
-         * @description Distributes `investorShare`% of accumulated treasury USDC proportionally to all active Patrons by their Pulse holdings. Only creator or operator can trigger.
+         * @description Distributes `investorShare`% of accumulated treasury USDC proportionally to all active Patrons by their Pulse holdings. Shares are computed in exact stroops; the sub-stroop rounding remainder is assigned deterministically (largest fractional remainder first, ties by patron key). Only creator or operator can trigger.
          */
         post: operations["distributeRevenue"];
         delete?: never;
@@ -456,7 +456,8 @@ export interface paths {
          *     **Validation:**
          *     - Transaction must exist on Stellar Horizon
          *     - Transaction must be successful on-chain
-         *     - txHash must not have been used before (409 Conflict if duplicate)
+         *     - Payment operation must match the exact expected integer USDC stroop amount (`pulsePrice × amount`, 7 decimal places, zero float tolerance), `USDC` asset code, configured network `USDC` issuer, and authorized destination
+         *     - txHash must not have been used before (idempotent replay returns cached 200; concurrent in-flight returns 409 Conflict)
          */
         post: operations["buyToken"];
         delete?: never;
@@ -1968,13 +1969,24 @@ export interface components {
         DistributePreview: {
             totalRevenue?: number;
             distributableAmount?: number;
+            /** @description Exact distributable amount in USDC (7 decimal places / stroops) */
+            distributableUsdc?: string;
+            /** @description Distributable amount in integer stroops (1 USDC = 10,000,000 stroops) */
+            distributableStroops?: string;
+            /** @description Distributable stroops not allocated to any patron (always "0.0000000" in preview) */
+            remainderUsdc?: string;
+            /** @description Distributable stroops not allocated to any patron */
+            remainderStroops?: string;
             investorSharePercent?: number;
             treasuryRetained?: number;
             breakdown?: {
                 stellarPublicKey?: string;
                 pulseAmount?: number;
                 sharePercent?: string;
+                /** @description Exact patron share in USDC (7 decimal places / stroops); matches the executed distribution */
                 estimatedUsdc?: string;
+                /** @description Exact patron share in integer stroops */
+                estimatedStroops?: string;
             }[];
         };
         /** @description Versioned provider reputation score with confidence, decay, and bounded counterparty influence. `scoreVersion` is pinned so consumers can detect formula breaks. */
@@ -3160,10 +3172,17 @@ export interface operations {
                         success?: boolean;
                         totalRevenue?: number;
                         distributableAmount?: number;
+                        distributableUsdc?: string;
+                        distributableStroops?: string;
+                        /** @description Distributable stroops not covered by successful transfers; transferred + remainder === distributable */
+                        remainderUsdc?: string;
+                        remainderStroops?: string;
                         investorSharePercent?: number;
                         transfers?: {
                             patron?: string;
                             amount?: number;
+                            amountUsdc?: string;
+                            amountStroops?: string;
                             txHash?: string;
                         }[];
                         errors?: {
