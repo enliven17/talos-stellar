@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "pause_control",
     "talos_registry",
     "talos_dividends",
     "talos_name_service",

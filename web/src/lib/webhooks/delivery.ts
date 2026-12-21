@@ -17,6 +17,7 @@ import { db } from "@/db";
 import { eq, and, lt, or, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { logger } from "@/lib/logger";
+import { redactSensitiveText } from "@/lib/redact";
 import {
   tlsWebhookSubscriptions,
   tlsWebhookDeliveries,
@@ -283,8 +284,7 @@ export async function attemptDelivery(
     responseBody = await readBoundedResponseBody(response, MAX_RESPONSE_BYTES).catch(() => null);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    // Redact sensitive info from errors
-    error = message.replace(/secret|token|key|auth|password/i, "[REDACTED]");
+    error = redactSensitiveText(message);
   }
 
   const durationMs = Date.now() - startTime;
