@@ -199,7 +199,7 @@
       "breakpoints": true
     },
     {
-      "idx": 24,
+      "idx": 28,
       "version": "7",
       "when": 1766092800000,
       "tag": "0025_playbook_purchase_replay_protection",

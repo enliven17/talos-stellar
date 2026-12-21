@@ -9,6 +9,7 @@ import {
   verifyX402Payment,
   settleX402Payment,
 } from "@/lib/stellar-x402";
+import { logger } from "@/lib/logger";
 
 function isUniqueViolation(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
@@ -23,8 +24,6 @@ function getUniqueConstraintDetail(err: unknown): string {
   const cause = (e.cause ?? {}) as Record<string, unknown>;
   return String(e.constraint ?? cause.constraint ?? e.detail ?? cause.detail ?? "");
 }
-import { verifyX402Payment, settleX402Payment } from "@/lib/stellar-x402";
-import { logger } from "@/lib/logger";
 
 // POST /api/playbooks/:id/purchase — Purchase a playbook via Stellar x402 payment
 async function _POST(
