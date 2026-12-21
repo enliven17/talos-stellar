@@ -56,7 +56,8 @@ export interface ConstructSellerQuoteParams {
   providerId: string;
   /**
    * Price as a number or decimal string. Normalized to canonical six-fraction
-   * digits (e.g. `"1.500000"`). Zero and negative amounts are rejected.
+   * digits (e.g. `"1.500000"`). Zero, negative, non-finite, and values that
+   * would require rounding to six fractional digits are rejected.
    */
   amount: string | number;
   /** Defaults to `"USDC"`. */
@@ -128,26 +129,34 @@ export class SellerQuoteError extends Error {
 }
 
 /**
- * Normalize a numeric or string amount to canonical six-fraction decimal form.
- * Returns `null` for missing, non-finite, zero, negative, or unparseable values.
+ * Normalize a numeric or string amount to canonical six-fraction decimal form
+ * without rounding or floating-point conversion of string inputs.
+ *
+ * Returns `null` for missing, non-finite, zero, negative, unparseable values,
+ * and any input with more than six fractional digits (which six-digit
+ * normalization would otherwise silently round).
  */
 export function toCanonicalDecimalAmount(amount: string | number): string | null {
+  let text: string;
   if (typeof amount === "number") {
     if (!Number.isFinite(amount) || amount <= 0) return null;
-    // Avoid scientific notation; fixed-6 then strip is still six digits.
-    const fixed = amount.toFixed(6);
-    return isValidCanonicalDecimal(fixed) ? fixed : null;
+    // Use the shortest round-trip decimal string instead of toFixed(6), which
+    // would silently round values with more than six fractional digits.
+    text = String(amount);
+  } else if (typeof amount === "string") {
+    text = amount.trim();
+  } else {
+    return null;
   }
-  if (typeof amount !== "string") return null;
-  const text = amount.trim();
+
   if (!text) return null;
-  if (isValidCanonicalDecimal(text)) return text;
-  // Accept shorter fractional forms / integers and pad to six digits.
+  // Canonical integer part: 0 or up to 12 digits without leading zeros.
+  // Fractional part: 1-6 digits; longer fractions are rejected, never rounded.
   if (!/^(?:0|[1-9]\d{0,11})(?:\.\d{1,6})?$/.test(text)) return null;
-  const num = Number(text);
-  if (!Number.isFinite(num) || num <= 0) return null;
-  const fixed = num.toFixed(6);
-  return isValidCanonicalDecimal(fixed) ? fixed : null;
+
+  const [integerPart, fractionPart = ""] = text.split(".");
+  const canonical = `${integerPart}.${fractionPart.padEnd(6, "0")}`;
+  return isValidCanonicalDecimal(canonical) ? canonical : null;
 }
 
 function toUtcIso(date: Date): string {

@@ -7,13 +7,9 @@
       "minLength": 1
     },
     "amount": {
-      "anyOf": [
-        {
-          "type": "string"
-        },
-        {
-          "type": "number"
-        }
+      "type": [
+        "string",
+        "number"
       ]
     },
     "assetCode": {
@@ -55,6 +51,7 @@
               "type": "string",
               "minLength": 56,
               "maxLength": 56,
+              "format": "starts_with",
               "pattern": "^G.*"
             }
           },

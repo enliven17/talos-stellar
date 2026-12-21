@@ -29,7 +29,7 @@ _VALID_ACCOUNT_ID = "GDWAO2OUSICHFZFL4KAYOLRJO627IQZOWFJS3HO4NTWNJ6VETSAJ7QKX"
 def _make_api_client(talos_id: str = "test-talos") -> MagicMock:
     api = MagicMock()
     api._talos_id = talos_id
-    api.get_talos = AsyncMock(return_value={"stellarAccountId": "GABC123"})
+    api.get_talos = AsyncMock(return_value={"stellarAccountId": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"})
     return api
 
 
@@ -42,7 +42,7 @@ def _make_balance_response(balance_xlm: str = "100.0") -> httpx.Response:
                 {"asset_type": "native", "balance": balance_xlm},
             ]
         },
-        request=httpx.Request("GET", "https://horizon-testnet.stellar.org/accounts/GABC123"),
+        request=httpx.Request("GET", "https://horizon-testnet.stellar.org/accounts/GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"),
     )
 
 
@@ -63,7 +63,7 @@ def _make_token_response(
                 },
             ]
         },
-        request=httpx.Request("GET", "https://horizon-testnet.stellar.org/accounts/GABC123"),
+        request=httpx.Request("GET", "https://horizon-testnet.stellar.org/accounts/GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"),
     )
 
 
@@ -215,8 +215,8 @@ async def test_repeated_token_balance_calls_reuse_single_client():
         ]
 
         for _ in range(2):
-            result = await kit.get_token_balance("GABC123", "USDC")
-            assert result["balance"] == pytest.approx(50.0)
+            result = await kit.get_token_balance("GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX", "USDC")
+            assert float(result["balance"]) == pytest.approx(50.0)
 
     assert kit._client is not None
     await kit.close()
@@ -271,7 +271,7 @@ async def test_single_client_construction_across_multiple_balance_calls():
     with patch("talos_agent.payments.stellar_kit.request_with_retry") as mock_retry:
         mock_retry.return_value = _make_balance_response()
         for _ in range(5):
-            await kit.get_balance("GABC123")
+            await kit.get_balance("GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX")
 
     # No additional clients created during the 5 balance calls
     assert construction_count == init_constructions

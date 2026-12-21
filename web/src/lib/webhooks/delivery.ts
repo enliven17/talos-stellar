@@ -17,6 +17,7 @@ import { db } from "@/db";
 import { eq, and, lt, or, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { logger } from "@/lib/logger";
+import { redactSensitiveText } from "@/lib/redact";
 import {
   tlsWebhookSubscriptions,
   tlsWebhookDeliveries,
@@ -32,6 +33,8 @@ import {
   DELIVERY_TIMEOUT_MS,
   MAX_PAYLOAD_BYTES,
   MAX_RESPONSE_BYTES,
+  WEBHOOK_KEY_ID_HEADER,
+  WEBHOOK_SIGNATURE_HEADER,
 } from "./config";
 import { isWebhookDeliveryEnabled } from "./config";
 import { safeFetch } from "@/lib/security/ssrf";
@@ -222,6 +225,12 @@ export async function attemptDelivery(
     return null;
   }
 
+  // Re-check at attempt time: a destination may lose verification after the delivery was enqueued.
+  if (!isSubscriptionDestinationVerified(subscription)) {
+    await markDeliveryFailed(deliveryId, "destination_unverified", claimed.fencingToken);
+    return null;
+  }
+
   // For retries, we reconstruct the event payload from the stored payload
   // hash prefix. The full event payload is not persisted in the delivery
   // record (by design — no sensitive data in the delivery history).
@@ -273,8 +282,7 @@ export async function attemptDelivery(
     responseBody = await readBoundedResponseBody(response, MAX_RESPONSE_BYTES).catch(() => null);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    // Redact sensitive info from errors
-    error = message.replace(/secret|token|key|auth|password/i, "[REDACTED]");
+    error = redactSensitiveText(message);
   }
 
   const durationMs = Date.now() - startTime;

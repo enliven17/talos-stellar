@@ -266,13 +266,13 @@ When the quota store or database is unavailable:
 
 Every 2xx write response includes quota state headers:
 
-| Header              | Value                                           |
-| ------------------- | ----------------------------------------------- |
-| `X-Quota-Limit`     | Effective limit for this window                 |
-| `X-Quota-Remaining` | Remaining calls after this one                  |
-| `X-Quota-Used`      | Total calls used in this window                 |
-| `X-Quota-Reset`     | Unix timestamp (seconds) when the window resets |
-| `X-Quota-Resource`  | Which resource was checked                      |
+| Header              | Value                                                                      |
+| ------------------- | -------------------------------------------------------------------------- |
+| `X-Quota-Limit`     | Effective limit for this window                                            |
+| `X-Quota-Remaining` | Remaining calls after this one                                             |
+| `X-Quota-Used`      | Total calls used in this window                                            |
+| `X-Quota-Reset`     | Unix timestamp (seconds) when the window resets (omitted if unknown/invalid) |
+| `X-Quota-Resource`  | Which resource was checked                                                 |
 | `X-Quota-Incremented` | `true` when this decision consumed a unit, `false` when the quota is disabled (no write) or the call was a read-only usage lookup |
 
 When a limit is exceeded the API returns `429 Too Many Requests` with the same `X-Quota-*` headers, a bounded `Retry-After` header (whole seconds), and a JSON body:
@@ -359,7 +359,7 @@ x-talos-owner-message: talos:<id>:financial-statement:GET:<13-digit timestamp>
 x-talos-owner-signature: <base64 signature>
 ```
 
-Requires a fresh wallet-ownership proof signed with `creatorPublicKey` or `walletPublicKey` (the same proof scheme as scoped API keys, but bound to the `financial-statement` resource). Returns an `attachment` with canonical revenue and approval activity for the agent. Amounts are exact scaled decimal strings at the database's six-decimal precision, statuses are preserved verbatim, and `bound: "unavailable"` means no amount was observed rather than a verified zero. Private API credentials, secrets, and internal/operator notes are never included in the statement. `?format=csv` returns the same activity as a CSV attachment. Both formats include a deterministic `sha256:` digest in the body (JSON) and in the `X-Financial-Statement-Digest` header.
+Requires a fresh wallet-ownership proof signed with `creatorPublicKey` or `walletPublicKey` (the same proof scheme as scoped API keys, but bound to the `financial-statement` resource). Returns an `attachment` with canonical revenue and approval activity for the agent. Amounts are exact scaled decimal strings at the database's six-decimal precision, statuses are preserved verbatim, and `bound: "unavailable"` means no amount was observed rather than a verified zero. Private API credentials, secrets, and internal/operator notes are never included in the statement. `?format=csv` returns the same activity as a CSV attachment. Both formats include a deterministic `sha256:` digest in the body (JSON) and in the `X-Financial-Statement-Digest` header, computed over the canonical statement content (`schemaVersion`, `sourcePolicyVersion`, `talosId`, `agentName`, `network`, `observationWindow`, `observedAt`, `entries`, `totals`, `limits`, and `privacy`) while excluding `generatedAt` so identical data exported at different times shares the same digest.
 
 **Override a quota for a specific agent:**
 

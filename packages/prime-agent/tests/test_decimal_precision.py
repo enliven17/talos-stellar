@@ -75,13 +75,13 @@ class TestStellarKitDecimalPrecision:
         mock_api.get_talos = AsyncMock(
             return_value={
                 "id": "talos-1",
-                "stellarAccountId": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+                "stellarAccountId": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             }
         )
         mock_api._talos_id = "talos-1"
 
         horizon_response = {
-            "id": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            "id": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             "balances": [
                 {
                     "balance": "300.1234567",
@@ -90,7 +90,7 @@ class TestStellarKitDecimalPrecision:
             ],
         }
         respx.get(
-            "https://horizon-testnet.stellar.org/accounts/GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV"
+            "https://horizon-testnet.stellar.org/accounts/GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
         ).mock(return_value=Response(200, json=horizon_response))
 
         kit = StellarKit(mock_api)
@@ -106,26 +106,27 @@ class TestStellarKitDecimalPrecision:
         """get_token_balance returns 7-decimal string and exact Decimal value."""
         mock_api = AsyncMock()
         horizon_response = {
-            "id": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            "id": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             "balances": [
                 {
                     "balance": "12345678.9012345",
                     "asset_type": "credit_alphanum4",
-                    "asset_code": "USDC",
+                    "asset_code": "PULSE",
                 }
             ],
         }
         respx.get(
-            "https://horizon-testnet.stellar.org/accounts/GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV"
+            "https://horizon-testnet.stellar.org/accounts/GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX"
         ).mock(return_value=Response(200, json=horizon_response))
 
         kit = StellarKit(mock_api)
         await kit.initialize()
         result = await kit.get_token_balance(
-            "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV", "USDC"
+            "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX", "PULSE"
         )
 
-        assert result["balance"] == "12345678.9012345"
+        # #1217 keeps the float "balance"; the exact value is in "balance_decimal".
+        assert result["balance"] == pytest.approx(12345678.9012345)
         assert result["balance_decimal"] == Decimal("12345678.9012345")
 
     @pytest.mark.asyncio

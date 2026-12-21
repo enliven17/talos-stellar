@@ -48,7 +48,7 @@ def _make_api_client() -> AsyncMock:
     api.create_approval = AsyncMock(return_value={"id": "appr-001"})
     api.submit_commerce = AsyncMock(return_value={"status": "ok"})
     api.register_service = AsyncMock(return_value={"status": "ok"})
-    api.log_activity = AsyncMock(return_value={"id": "act-001"})
+    api.report_activity = AsyncMock(return_value={"id": "act-001"})
     api.report_revenue = AsyncMock(return_value={"status": "ok"})
     api.update_status = AsyncMock(return_value=None)
     api.submit_job_result = AsyncMock(return_value={"status": "ok"})
@@ -56,10 +56,26 @@ def _make_api_client() -> AsyncMock:
     api.claim_job = AsyncMock(return_value={"fencingToken": 42})
     api.release_job = AsyncMock(return_value={"status": "ok"})
     api.heartbeat_job = AsyncMock(return_value={"status": "ok"})
+    api.sign_payment = AsyncMock(return_value={"signed": True})
+    api.publish_playbook = AsyncMock(return_value={"id": "pb-001"})
+    api.distribute_dividends = AsyncMock(return_value={"status": "ok"})
     # Read methods
     api.get_talos = AsyncMock(return_value={"id": "test-talos"})
+    api.get_talos_me = AsyncMock(return_value={"id": "test-talos"})
     api.get_approvals = AsyncMock(return_value=[])
+    api.get_approvals_page = AsyncMock(return_value=MagicMock(items=[], next_cursor=None))
+    api.get_all_approvals = AsyncMock(return_value=[])
+    api.get_approval = AsyncMock(return_value=None)
+    api.get_agent_wallet = AsyncMock(return_value=None)
+    api.get_service = AsyncMock(return_value=MagicMock(status_code=402))
+    api.get_commerce_payment_status = AsyncMock(return_value={"status": "confirmed"})
+    api.discover_services_page = AsyncMock(return_value=MagicMock(items=[], next_cursor=None))
+    api.discover_all_services = AsyncMock(return_value=[])
+    api.discover_services = AsyncMock(return_value=[])
     api.get_pending_jobs = AsyncMock(return_value=[])
+    api.get_job_result = AsyncMock(return_value=None)
+    api.get_distribution_preview = AsyncMock(return_value={"total": 0})
+    api.close = AsyncMock(return_value=None)
     return api
 
 
@@ -163,7 +179,7 @@ class TestWrapAPIClient:
             ("create_approval", {"talos_id": "t1", "type_": "tx", "title": "T"}),
             ("submit_commerce", {"talos_id": "t1", "payment_header": "x", "payload": {}}),
             ("register_service", {"talos_id": "t1", "service_name": "s", "description": "d", "price": 1.0}),
-            ("log_activity", {"talos_id": "t1", "type_": "post", "content": "hi", "channel": "X"}),
+            ("report_activity", {"talos_id": "t1", "type_": "post", "content": "hi", "channel": "X"}),
             ("report_revenue", {"talos_id": "t1", "amount": 1.0, "source": "s"}),
             ("update_status", {"talos_id": "t1", "online": True}),
             ("submit_job_result", {"job_id": "j1", "result": {}}),
@@ -171,6 +187,9 @@ class TestWrapAPIClient:
             ("claim_job", {"job_id": "j1", "ttl_seconds": 30}),
             ("release_job", {"job_id": "j1", "fencing_token": 1}),
             ("heartbeat_job", {"job_id": "j1", "fencing_token": 1}),
+            ("sign_payment", {"payee": "GABC", "amount": 100}),
+            ("publish_playbook", {"title": "T", "category": "c", "channel": "x", "description": "d", "price": 1.0}),
+            ("distribute_dividends", {"talos_id": "t1", "requester_public_key": "GKEY"}),
         ]
 
         for method, kwargs in write_calls:
@@ -185,6 +204,23 @@ class TestWrapAPIClient:
         assert len(recorder.effects) == len(write_calls)
 
     @pytest.mark.asyncio
+    async def test_write_method_accepts_positional_and_keyword_args(self):
+        """Interceptor must not fail when called with positional args."""
+        api = _make_api_client()
+        recorder = DryRunRecorder()
+        proxy = wrap_api_client(api, recorder)
+
+        result = await proxy.report_activity("t1", type_="post", content="hi", channel="X")
+
+        api.report_activity.assert_not_called()
+        assert result["status"] == "dry_run"
+        effect = recorder.effects[0]
+        assert effect.method == "report_activity"
+        # positional arg is preserved in the recorded payload
+        assert effect.redacted_args["args"] == ["t1"]
+        assert effect.redacted_args["channel"] == "X"
+
+    @pytest.mark.asyncio
     async def test_read_method_is_forwarded(self):
         """Read methods (get_*) must be forwarded to the real client."""
         api = _make_api_client()
@@ -197,6 +233,51 @@ class TestWrapAPIClient:
         assert result == []
         # No effects recorded for reads
         assert len(recorder.effects) == 0
+
+    @pytest.mark.asyncio
+    async def test_unclassified_public_coroutine_fails_closed(self):
+        """A new/unknown public coroutine must not be forwarded silently."""
+        class _FutureClient:
+            async def get_talos(self):
+                return {"id": "ok"}
+
+            async def do_new_side_effect(self):
+                return {"status": "oops"}
+
+        proxy = wrap_api_client(_FutureClient(), DryRunRecorder())
+
+        # classified read still works
+        assert await proxy.get_talos() == {"id": "ok"}
+
+        with pytest.raises(DryRunConflictError, match="unclassified TalosAPIClient coroutine"):
+            await proxy.do_new_side_effect()
+
+    def test_classification_covers_all_public_api_client_coroutines(self):
+        """Every public coroutine on TalosAPIClient must be classified."""
+        import inspect
+
+        from talos_agent.api_client import TalosAPIClient
+        from talos_agent.dry_run import _API_CLASSIFIED_METHODS, _API_READ_METHODS, _API_WRITE_METHODS
+
+        public_coroutines = {
+            name
+            for name, fn in inspect.getmembers(TalosAPIClient, predicate=inspect.iscoroutinefunction)
+            if not name.startswith("_")
+        }
+
+        missing = public_coroutines - _API_CLASSIFIED_METHODS
+        extra = _API_CLASSIFIED_METHODS - public_coroutines
+
+        assert missing == set(), f"unclassified public coroutines: {sorted(missing)}"
+        assert extra == set(), f"classification mentions non-coroutine/missing methods: {sorted(extra)}"
+        assert _API_READ_METHODS.isdisjoint(_API_WRITE_METHODS)
+
+        # Guard the specific regression from #1748.
+        assert "report_activity" in _API_WRITE_METHODS
+        assert "sign_payment" in _API_WRITE_METHODS
+        assert "publish_playbook" in _API_WRITE_METHODS
+        assert "distribute_dividends" in _API_WRITE_METHODS
+        assert "log_activity" not in _API_CLASSIFIED_METHODS
 
     @pytest.mark.asyncio
     async def test_multiple_write_calls_each_recorded(self):
@@ -367,7 +448,7 @@ class TestDryRunCycleSimulation:
         assert post_result.status == "dry_run"
 
         transfer_result = await proxy_api.request_transfer(
-            to_account="GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+            to_account="GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
             amount=5,
         )
         assert transfer_result["status"] == "dry_run"

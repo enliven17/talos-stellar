@@ -49,7 +49,9 @@ This page documents errors exposed by the contract sources in this workspace. Nu
 | 17 | `InconsistentShareData` | Rounding dust calculation conflicts with existing epoch claim data. |
 | 18 | `NoPendingAdmin` | No pending administrator nomination exists to accept or cancel. |
 | 19 | `IncompatibleRegistry` | The new registry contract does not expose the expected TalosRegistry interface. |
-| 20 | `IdempotencyConflict` | An idempotency key was reused with conflicting epoch parameters. |
+| 20 | `InvalidEntitlementDigest` | A manifest-backed claim did not match its committed entitlement digest. |
+| 21 | `FundingMismatch` | A manifest and epoch record disagree about the funded amount. |
+| 22 | `IdempotencyConflict` | An idempotency key was reused with conflicting epoch parameters. |
 
 ### TalosGovernance (`GovernanceError`)
 
@@ -101,8 +103,8 @@ These are returned by the `storage_migration` library used by the registry, not 
 | Registry | `Already initialized` | Initialization already completed. |
 | Registry | `Protocol fee cannot exceed 100%` | Fee exceeds 10,000 basis points. |
 | Registry | `Timelock enabled: action must be scheduled` | Direct admin call used while timelock is enabled. |
-| Registry | `Grace period must be positive`; `Min delay exceeds maximum limit` | Timelock configuration is outside bounds. |
-| Registry | `Delay less than minimum required delay`; `Timelock delay not met`; `Proposal expired`; `Proposal not active` | Schedule timing or proposal lifecycle check failed. |
+| Registry, Name service | `Grace period must be positive`; `Grace period exceeds maximum limit`; `Min delay exceeds maximum limit` | Timelock configuration is outside bounds. Grace period and min delay are each capped at 30 days. |
+| Registry, Name service | `Delay less than minimum required delay`; `Delay exceeds maximum limit`; `Timelock delay not met`; `Proposal expired`; `Proposal not active` | Schedule timing or proposal lifecycle check failed. Scheduling delay is capped at 30 days. |
 | Registry | `Caller is not admin or guardian`; `Domain locked by admin; guardians cannot modify`; `Duration exceeds admin maximum`; `Guardian pause duration out of bounds` | Caller or requested pause duration is not permitted. |
 | Registry | `Guardian limit reached` | Maximum guardian count reached. |
 | Registry | `Protocol wallet mismatch`; `Amount must be non-negative` | Wallet does not match configuration, or amount is negative. |

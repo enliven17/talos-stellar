@@ -106,6 +106,25 @@ describe("i18n translator & interpolation", () => {
     expect(interpolate("Missing {param}", {})).toBe("Missing {param}");
   });
 
+  it("ignores inherited properties when interpolating parameters", () => {
+    expect(
+      interpolate("Values: {constructor}, {toString}, {hasOwnProperty}", {}),
+    ).toBe("Values: {constructor}, {toString}, {hasOwnProperty}");
+
+    const paramsWithProto = Object.assign(
+      Object.create({ inherited: "from-proto" }) as Record<string, string | number>,
+      { own: "from-own" },
+    );
+    expect(interpolate("{own} / {inherited}", paramsWithProto)).toBe(
+      "from-own / {inherited}",
+    );
+
+    // Own properties shadowing Object.prototype keys still interpolate
+    expect(interpolate("Role: {constructor}", { constructor: "Builder" })).toBe(
+      "Role: Builder",
+    );
+  });
+
   it("flattens nested message catalogues into dot-notation keys", () => {
     const raw = {
       nav: {
@@ -183,7 +202,6 @@ describe("i18n translator & interpolation", () => {
       const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
       const translate = createTranslator("en");
-      // @ts-expect-error Testing non-existent key runtime behavior
       const missingResult = translate("nonexistent.key.test");
 
       expect(missingResult).toBe("nonexistent.key.test");

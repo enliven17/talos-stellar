@@ -20,7 +20,7 @@ describe("agent avatar hash", () => {
 
   it("produces stable known values for fixed names", () => {
     // Stability guard: these values must not change across refactors.
-    expect(hash("alice", 0)).toBeTypeof("number");
+    expect(hash("alice", 0)).toBeTypeOf("number");
     expect(hash("alice", 0)).toEqual(hash("alice", 0));
     expect(hash("alice", 0)).not.toEqual(hash("alice", 1));
     expect(hash("alice", 0)).not.toEqual(hash("bob", 0));
