@@ -179,6 +179,11 @@ The expiry instant is *derived*, not stored: a terminal row is never written aga
 column would duplicate that completion timestamp — the same parallel-source-of-truth problem
 the persistence model already avoids.
 
+Configuration values read from the environment (`IDEMPOTENCY_KEY_RETENTION_MS`,
+`IDEMPOTENCY_CLEANUP_BATCH_SIZE`) are parsed strictly as positive integers. A malformed
+value (for example `10abc`, `1e3`, `0`, or a negative number) falls back to the documented
+default and logs a warning that never includes the raw environment value.
+
 Reclamation runs through `cleanupExpiredIdempotencyKeys()` in
 `web/src/lib/idempotency/store.ts`, triggered by `POST /api/internal/idempotency/cleanup`:
 
