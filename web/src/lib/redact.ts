@@ -77,6 +77,16 @@ export function redactSensitiveQueryFields(input: string): string {
   }
 }
 
+/**
+ * Redact sensitive terms and query fields from arbitrary error text.
+ */
+export function redactSensitiveText(input: string): string {
+  return redactSensitiveQueryFields(input).replace(
+    /secret|token|key|auth|password/gi,
+    REDACTED,
+  );
+}
+
 function applyQueryRedaction(url: URL): URL {
   if (![...url.searchParams.keys()].length) {
     return url;

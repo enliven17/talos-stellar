@@ -44,6 +44,16 @@
 //! | `tl_cnl`   | `(symbol, proposal_id: u64)`    | `(action: AdminAction, canceller: Address)`    |
 //! | `tl_cfg`   | `(symbol,)`                     | `(old_min_delay: u64, new_min_delay: u64, grace_period: u64)` |
 //!
+//! ### Shared pause and guardian events
+//!
+//! | Symbol       | Topics                       | Data                      |
+//! |--------------|------------------------------|---------------------------|
+//! | `dom_paus`   | `(symbol, actor: Address)`   | `(domain_id: u32, duration: u64)` |
+//! | `dom_resm`   | `(symbol, actor: Address)`   | `(domain_id: u32,)`       |
+//! | `dom_expd`   | `(symbol,)`                  | `(domain_id: u32,)`       |
+//! | `guard_add`  | `(symbol,)`                  | `(guardian: Address,)`    |
+//! | `guard_rem`  | `(symbol,)`                  | `(guardian: Address,)`    |
+//!
 //! ### TalosNameService events
 //!
 //! | Symbol     | Topics                          | Data                                           |
@@ -181,6 +191,53 @@ pub struct TimelockConfigChangedEvent {
     pub old_min_delay: u64,
     pub new_min_delay: u64,
     pub grace_period: u64,
+}
+
+// ── Shared pause and guardian typed event structs ───────────────────
+
+/// `dom_paus` — emitted when a domain is paused.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainPausedEvent {
+    // topics
+    pub actor: Address,
+    // data
+    pub domain_id: u32,
+    pub duration: u64,
+}
+
+/// `dom_resm` — emitted when a domain is explicitly unpaused.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainUnpausedEvent {
+    // topics
+    pub actor: Address,
+    // data
+    pub domain_id: u32,
+}
+
+/// `dom_expd` — emitted when an elapsed domain pause expires.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainExpiredEvent {
+    // data
+    pub domain_id: u32,
+}
+
+/// `guard_add` — emitted when a guardian is registered.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianAddedEvent {
+    // data
+    pub guardian: Address,
+}
+
+/// `guard_rem` — emitted when a guardian is deregistered.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianRemovedEvent {
+    // data
+    pub guardian: Address,
 }
 
 // ── TalosNameService typed event structs ───────────────────────────
@@ -408,6 +465,30 @@ pub fn timelock_config_changed_fixture(
     }
 }
 
+pub fn domain_paused_fixture(actor: Address, domain_id: u32, duration: u64) -> DomainPausedEvent {
+    DomainPausedEvent {
+        actor,
+        domain_id,
+        duration,
+    }
+}
+
+pub fn domain_unpaused_fixture(actor: Address, domain_id: u32) -> DomainUnpausedEvent {
+    DomainUnpausedEvent { actor, domain_id }
+}
+
+pub fn domain_expired_fixture(domain_id: u32) -> DomainExpiredEvent {
+    DomainExpiredEvent { domain_id }
+}
+
+pub fn guardian_added_fixture(guardian: Address) -> GuardianAddedEvent {
+    GuardianAddedEvent { guardian }
+}
+
+pub fn guardian_removed_fixture(guardian: Address) -> GuardianRemovedEvent {
+    GuardianRemovedEvent { guardian }
+}
+
 pub fn name_registered_fixture(
     env: &Env,
     talos_id: u32,
@@ -609,6 +690,9 @@ mod tests {
     use talos_name_service::{AdminAction as NsAction, TalosNameService, TalosNameServiceClient};
     use talos_governance::{TalosGovernance, TalosGovernanceClient};
 
+    #[soroban_sdk::contract]
+    struct MockSharedEventContract;
+
     // ── helpers ──────────────────────────────────────────────────────
 
     fn s(env: &Env, value: &str) -> soroban_sdk::String {
@@ -722,6 +806,140 @@ mod tests {
             }
         }
         None
+    }
+
+    // ── Shared pause and guardian event round-trip tests ─────────────
+
+    #[test]
+    fn fixture_domain_pause_unpause_and_expiry_round_trip() {
+        use soroban_sdk::testutils::Ledger as _;
+
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000);
+        let contract_id = env.register_contract(None, MockSharedEventContract);
+        let actor = Address::generate(&env);
+        let domain_id = 42;
+        let duration = 60;
+
+        env.as_contract(&contract_id, || {
+            pause_control::pause_domain(&env, domain_id, &actor, duration);
+        });
+        let (topics, data) = find_event(&env, &contract_id, symbol_short!("dom_paus"))
+            .expect("dom_paus event not found");
+        assert_eq!(topics.len(), 2);
+        let decoded_actor: Address =
+            TryFromVal::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
+        let (decoded_domain, decoded_duration): (u32, u64) =
+            TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(
+            domain_paused_fixture(actor.clone(), domain_id, duration),
+            DomainPausedEvent {
+                actor: decoded_actor,
+                domain_id: decoded_domain,
+                duration: decoded_duration,
+            }
+        );
+
+        env.as_contract(&contract_id, || {
+            pause_control::unpause_domain(&env, domain_id, &actor);
+        });
+        let (topics, data) = find_event(&env, &contract_id, symbol_short!("dom_resm"))
+            .expect("dom_resm event not found");
+        assert_eq!(topics.len(), 2);
+        let decoded_actor: Address =
+            TryFromVal::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
+        let (decoded_domain,): (u32,) = TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(
+            domain_unpaused_fixture(actor.clone(), domain_id),
+            DomainUnpausedEvent {
+                actor: decoded_actor,
+                domain_id: decoded_domain,
+            }
+        );
+
+        env.as_contract(&contract_id, || {
+            pause_control::pause_domain(&env, domain_id, &actor, duration);
+        });
+        env.ledger().set_timestamp(1_060);
+        env.as_contract(&contract_id, || {
+            assert!(pause_control::expire_if_elapsed(&env, domain_id));
+        });
+        let (topics, data) = find_event(&env, &contract_id, symbol_short!("dom_expd"))
+            .expect("dom_expd event not found");
+        assert_eq!(topics.len(), 1);
+        let (decoded_domain,): (u32,) = TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(
+            domain_expired_fixture(domain_id),
+            DomainExpiredEvent {
+                domain_id: decoded_domain,
+            }
+        );
+    }
+
+    #[test]
+    fn fixture_domain_pause_before_expiry_does_not_emit_expiry_event() {
+        use soroban_sdk::testutils::Ledger as _;
+
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000);
+        let contract_id = env.register_contract(None, MockSharedEventContract);
+        let actor = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            pause_control::pause_domain(&env, 7, &actor, 60);
+        });
+        env.ledger().set_timestamp(1_059);
+        env.as_contract(&contract_id, || {
+            assert!(!pause_control::expire_if_elapsed(&env, 7));
+        });
+
+        assert!(find_event(&env, &contract_id, symbol_short!("dom_expd")).is_none());
+    }
+
+    #[test]
+    fn fixture_guardian_add_remove_round_trip() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, MockSharedEventContract);
+        let guardian = Address::generate(&env);
+        let mut guardians = soroban_sdk::Vec::new(&env);
+
+        env.as_contract(&contract_id, || {
+            assert!(admin_controls::add_guardian(
+                &env,
+                &mut guardians,
+                guardian.clone(),
+            ));
+        });
+        let (topics, data) = find_event(&env, &contract_id, symbol_short!("guard_add"))
+            .expect("guard_add event not found");
+        assert_eq!(topics.len(), 1);
+        let (decoded_guardian,): (Address,) = TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(
+            guardian_added_fixture(guardian.clone()),
+            GuardianAddedEvent {
+                guardian: decoded_guardian,
+            }
+        );
+
+        env.as_contract(&contract_id, || {
+            assert!(admin_controls::remove_guardian(
+                &env,
+                &mut guardians,
+                guardian.clone(),
+            ));
+        });
+        let (topics, data) = find_event(&env, &contract_id, symbol_short!("guard_rem"))
+            .expect("guard_rem event not found");
+        assert_eq!(topics.len(), 1);
+        let (decoded_guardian,): (Address,) = TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(
+            guardian_removed_fixture(guardian),
+            GuardianRemovedEvent {
+                guardian: decoded_guardian,
+            }
+        );
     }
 
     // ─────────────────────────────────────────────────────────────────
