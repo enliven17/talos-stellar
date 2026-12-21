@@ -121,12 +121,17 @@ export interface Approval {
 export interface DistPreview {
   totalRevenue: number;
   distributableAmount: number;
+  distributableUsdc?: string;
+  distributableStroops?: string;
+  remainderUsdc?: string;
+  remainderStroops?: string;
   investorSharePercent: number;
   breakdown: {
     stellarPublicKey: string;
     pulseAmount: number;
     sharePercent: string;
     estimatedUsdc: string;
+    estimatedStroops?: string;
   }[];
   observedAt?: string | null;
 }

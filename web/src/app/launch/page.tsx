@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, useCallback, useRef } from "react";
-import { useRouter } from "next/navigation";
 import { WalletGate, useWallet } from "@/components/wallet-gate";
 import { useStellarWallet } from "@/components/providers";
 import {
@@ -20,6 +19,7 @@ import {
   LAUNCH_FORM_DEFAULTS,
   buildCreateTalosPayload,
 } from "@/lib/schemas";
+import { useLaunchExitGuard } from "./use-launch-exit-guard";
 import {
   StepProduct,
   StepPatron,
@@ -60,10 +60,9 @@ export default function LaunchPage() {
 }
 
 export function LaunchForm() {
-  const { t } = useTranslation();
+  const { t, locale } = useTranslation();
   const { address } = useWallet();
   const { signTransaction } = useStellarWallet();
-  const router = useRouter();
   const [step, setStep] = useState(0);
   const [submittedSteps, setSubmittedSteps] = useState<Record<number, boolean>>({});
   const isStepSubmitted = !!submittedSteps[step];
@@ -81,6 +80,19 @@ export function LaunchForm() {
     onChainId: number | null;
     agentName: string;
   } | null>(null);
+  // Sticky copy flag for the exit guard — unlike `copied`, it never resets.
+  const [apiKeyCopied, setApiKeyCopied] = useState(false);
+
+  // Leaving /launch mid-deployment or before the one-time API key is copied
+  // loses wallet-signed work or an unrecoverable credential, so confirm first.
+  const { guardedNavigate } = useLaunchExitGuard({
+    state: {
+      submitting,
+      apiKeyIssued: genesisResult !== null,
+      apiKeyCopied,
+    },
+    locale,
+  });
 
   const update = useCallback(
     (key: keyof LaunchFormState, value: string | string[]) =>
@@ -480,6 +492,8 @@ export function LaunchForm() {
                 .writeText(genesisResult.apiKey)
                 .then(() => {
                   setCopied(true);
+                  // Copying the key is what dismisses the exit guard.
+                  setApiKeyCopied(true);
                   setTimeout(() => setCopied(false), 2000);
                 });
             }}
@@ -494,7 +508,7 @@ export function LaunchForm() {
           </button>
           <button
             onClick={() =>
-              router.push(`/agents/${genesisResult.talosId}`)
+              guardedNavigate(`/agents/${genesisResult.talosId}`)
             }
             data-testid="view-launched-talos-button"
             className="px-8 py-2.5 text-sm bg-accent text-background font-medium hover:bg-foreground transition-colors"
