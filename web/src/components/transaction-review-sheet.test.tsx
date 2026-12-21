@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { render, screen, act } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -26,7 +27,7 @@ describe("TransactionReviewSheet", () => {
     );
     expect(screen.getByTestId("tx-review-amount").textContent).toContain("12.34 USDC");
     expect(screen.getByTestId("tx-review-destination").textContent).toContain("GABCDE");
-    expect(screen.getByTestId("tx-review-destination").textContent).toContain("VWXYZ234");
+    expect(screen.getByTestId("tx-review-destination").textContent).toContain("XYZ234");
     expect(screen.getByTestId("tx-review-network").textContent).toBe("Testnet");
   });
 

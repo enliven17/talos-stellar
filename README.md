@@ -119,10 +119,10 @@ cd packages/prime-agent && uv run talos-agent start
 
 # Soroban contracts: tests + WASM build
 cd contracts
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 cargo test
-cargo test --target wasm32-unknown-unknown
-cargo build --target wasm32-unknown-unknown --release
+cargo test --target wasm32v1-none
+cargo build --target wasm32v1-none --release
 ```
 
 ## One-command testnet bootstrap
@@ -283,14 +283,22 @@ curl -sS -X POST https://talos-stellar.vercel.app/api/ops/backup \
 Cypher envelope:
 
 ```
-"ENC::" + base64(salt[16] | nonce[12] | AES-256-GCM(ct) | gcmTag[16])
-KDF: PBKDF2-HMAC-SHA256, 200 000 iterations, 32-byte derived key
+v2 (default):
+  "ENC::" + base64(version[1=0x02] | kdfId[1=0x01] | iterations[4 uint32 BE] |
+                   salt[16] | nonce[12] | AES-256-GCM(ct, aad=header[0..34]) | gcmTag[16])
+v1 (legacy prime-agent, still decrypted):
+  "ENC::" + base64(version[1=0x01] | salt[16] | nonce[12] | AES-256-GCM(ct) | gcmTag[16])
+legacy unversioned (pre-v2 web, still decrypted):
+  "ENC::" + base64(salt[16] | nonce[12] | AES-256-GCM(ct) | gcmTag[16])
+KDF: PBKDF2-HMAC-SHA256 (kdfId=1), 200 000 default iterations (v2 bounded to 100 000..2 000 000), 32-byte derived key
 ```
 
-Format is shared with `packages/prime-agent/src/talos_agent/crypto.py` so a
-file encrypted by the agent CLI can be inspected by either side against a
-fixed test vector. See [`docs/DR_RUNBOOK.md`](docs/DR_RUNBOOK.md) for RPO /
-RTO targets, runbooks, and rollback procedures.
+Format is shared with `packages/prime-agent/src/talos_agent/crypto.py` and
+`web/src/lib/backup-crypto.ts` (verified by cross-language v1/v2 test vectors in
+`web/tests/fixtures/backup-restore/crypto-test-vectors.json`) so a file encrypted
+by either side can be inspected and decrypted by the other. See
+[`docs/DR_RUNBOOK.md`](docs/DR_RUNBOOK.md) for RPO / RTO targets, runbooks, and
+rollback procedures.
 
 ## Health check
 

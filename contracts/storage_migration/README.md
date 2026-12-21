@@ -28,7 +28,10 @@ See [`talos_registry`](../talos_registry/src/lib.rs) (`schema_version`,
 - **Concurrency guard.** `begin_migration` takes a lock that `complete_migration`
   or `abort_migration` must release. A second `begin_migration` call while a
   step is uncommitted is rejected with `MigrationInProgress` rather than
-  silently racing.
+  silently racing. The pending `from`/`to` step is retained while locked;
+  `abort_migration` panics if no lock is held, otherwise releases the lock
+  without changing the schema version and emits `sch_abt` with
+  `(from_version, to_version)` as event data.
 - **History log.** Every applied step and rollback is appended to an
   append-only on-chain log (`migration_history_len` / `migration_record_at`)
   with a timestamp, and emits an event (`sch_mig` / `sch_rbk`). This gives

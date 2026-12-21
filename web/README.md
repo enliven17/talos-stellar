@@ -21,6 +21,18 @@ This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-
 
 Pass `limit` (1-100) and the returned `nextCursor` to continue from the next transaction. Results are ordered by timestamp descending with deterministic source and id tie-breakers. Cursors are opaque and malformed cursors return `400`.
 
+## Launch exit guard
+
+The `/launch` flow runs wallet-signed steps (Soroban registry registration, agent identity registration, database save) and then shows the agent API key exactly once on the genesis screen. Losing that screen mid-deployment or before the key is copied loses the work or the credential.
+
+The page therefore installs an exit guard while `submitting` is true or while the genesis API key is displayed but uncopied:
+
+- `beforeunload` blocks tab closes and reloads; the listener is removed as soon as the guard turns off.
+- In-app navigation away from `/launch` (header links, any other `<a>` including Next.js `<Link>`, and the genesis screen's "View TALOS" push) asks a confirmation dialog first.
+- Copying the API key clears the uncopied-key reason; the guard stays inactive on every wizard step before submission.
+
+Guard decisions live in `src/lib/launch-exit-guard.ts`, the confirmation copy in the i18n catalogue under the `launch.exitGuard.*` keys (`src/lib/i18n/messages/en.ts`, fail-closed to English like every other message), and the DOM wiring in `src/app/launch/use-launch-exit-guard.ts`. Focused tests: `tests/launch-exit-guard.unit.test.ts`.
+
 ## Payment route coverage
 
 Run the focused token-purchase and revenue-distribution route suites and enforce per-route V8 coverage thresholds locally:
@@ -176,6 +188,13 @@ All public REST endpoints are available at both unversioned (`/api/...`) and ver
 
 The `X-API-Version` response header indicates the effective API version serving the request. When a version is deprecated, the `Deprecation: true` header is added to every response for that version — including `429` rate-limit rejections, so a retried request still carries the signal. `Sunset` is optional metadata set alongside `Deprecation` only when a removal date has been decided; omitting it does not suppress `Deprecation`.
 
+Unversioned requests without an `Accept-Version` header use the default version (v1). A supported path version takes precedence over `Accept-Version`. An explicit request for an unknown version is rejected with a structured error instead of falling back to the default:
+
+- Unknown path version (for example `/api/v2/...`): `404` with code `UNSUPPORTED_API_VERSION`.
+- Unknown `Accept-Version` header (for example `Accept-Version: 2` on an unversioned path): `400` with code `UNSUPPORTED_API_VERSION`.
+
+Both errors use the standard error envelope (`code`, `message`, `requestId`) and name the supported versions in `message` and `supportedVersions`.
+
 ### Adding a new API version
 
 1. Add the version entry to `SUPPORTED_VERSIONS` in `src/lib/api-versioning.ts`.
@@ -266,13 +285,13 @@ When the quota store or database is unavailable:
 
 Every 2xx write response includes quota state headers:
 
-| Header              | Value                                           |
-| ------------------- | ----------------------------------------------- |
-| `X-Quota-Limit`     | Effective limit for this window                 |
-| `X-Quota-Remaining` | Remaining calls after this one                  |
-| `X-Quota-Used`      | Total calls used in this window                 |
-| `X-Quota-Reset`     | Unix timestamp (seconds) when the window resets |
-| `X-Quota-Resource`  | Which resource was checked                      |
+| Header              | Value                                                                      |
+| ------------------- | -------------------------------------------------------------------------- |
+| `X-Quota-Limit`     | Effective limit for this window                                            |
+| `X-Quota-Remaining` | Remaining calls after this one                                             |
+| `X-Quota-Used`      | Total calls used in this window                                            |
+| `X-Quota-Reset`     | Unix timestamp (seconds) when the window resets (omitted if unknown/invalid) |
+| `X-Quota-Resource`  | Which resource was checked                                                 |
 | `X-Quota-Incremented` | `true` when this decision consumed a unit, `false` when the quota is disabled (no write) or the call was a read-only usage lookup |
 
 When a limit is exceeded the API returns `429 Too Many Requests` with the same `X-Quota-*` headers, a bounded `Retry-After` header (whole seconds), and a JSON body:
@@ -359,7 +378,7 @@ x-talos-owner-message: talos:<id>:financial-statement:GET:<13-digit timestamp>
 x-talos-owner-signature: <base64 signature>
 ```
 
-Requires a fresh wallet-ownership proof signed with `creatorPublicKey` or `walletPublicKey` (the same proof scheme as scoped API keys, but bound to the `financial-statement` resource). Returns an `attachment` with canonical revenue and approval activity for the agent. Amounts are exact scaled decimal strings at the database's six-decimal precision, statuses are preserved verbatim, and `bound: "unavailable"` means no amount was observed rather than a verified zero. Private API credentials, secrets, and internal/operator notes are never included in the statement. `?format=csv` returns the same activity as a CSV attachment. Both formats include a deterministic `sha256:` digest in the body (JSON) and in the `X-Financial-Statement-Digest` header.
+Requires a fresh wallet-ownership proof signed with `creatorPublicKey` or `walletPublicKey` (the same proof scheme as scoped API keys, but bound to the `financial-statement` resource). Returns an `attachment` with canonical revenue and approval activity for the agent. Amounts are exact scaled decimal strings at seven-decimal USDC (stroop) precision under statement schema version `2.0.0`, and the CSV amount column is named `amount_usdc_7dp` so the precision is part of the header contract, statuses are preserved verbatim, and `bound: "unavailable"` means no amount was observed rather than a verified zero. Private API credentials, secrets, and internal/operator notes are never included in the statement. `?format=csv` returns the same activity as a CSV attachment. Both formats include a deterministic `sha256:` digest in the body (JSON) and in the `X-Financial-Statement-Digest` header, computed over the canonical statement content (`schemaVersion`, `sourcePolicyVersion`, `talosId`, `agentName`, `network`, `observationWindow`, `observedAt`, `entries`, `totals`, `limits`, and `privacy`) while excluding `generatedAt` so identical data exported at different times shares the same digest.
 
 **Override a quota for a specific agent:**
 
