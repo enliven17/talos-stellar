@@ -49,7 +49,9 @@ This page documents errors exposed by the contract sources in this workspace. Nu
 | 17 | `InconsistentShareData` | Rounding dust calculation conflicts with existing epoch claim data. |
 | 18 | `NoPendingAdmin` | No pending administrator nomination exists to accept or cancel. |
 | 19 | `IncompatibleRegistry` | The new registry contract does not expose the expected TalosRegistry interface. |
-| 20 | `IdempotencyConflict` | An idempotency key was reused with conflicting epoch parameters. |
+| 20 | `InvalidEntitlementDigest` | A manifest-backed claim did not match its committed entitlement digest. |
+| 21 | `FundingMismatch` | A manifest and epoch record disagree about the funded amount. |
+| 22 | `IdempotencyConflict` | An idempotency key was reused with conflicting epoch parameters. |
 
 ### TalosGovernance (`GovernanceError`)
 
@@ -101,8 +103,8 @@ These are returned by the `storage_migration` library used by the registry, not 
 | Registry | `Already initialized` | Initialization already completed. |
 | Registry | `Protocol fee cannot exceed 100%` | Fee exceeds 10,000 basis points. |
 | Registry | `Timelock enabled: action must be scheduled` | Direct admin call used while timelock is enabled. |
-| Registry | `Grace period must be positive`; `Min delay exceeds maximum limit` | Timelock configuration is outside bounds. |
-| Registry | `Delay less than minimum required delay`; `Timelock delay not met`; `Proposal expired`; `Proposal not active` | Schedule timing or proposal lifecycle check failed. |
+| Registry, Name service | `Grace period must be positive`; `Grace period exceeds maximum limit`; `Min delay exceeds maximum limit` | Timelock configuration is outside bounds. Grace period and min delay are each capped at 30 days. |
+| Registry, Name service | `Delay less than minimum required delay`; `Delay exceeds maximum limit`; `Timelock delay not met`; `Proposal expired`; `Proposal not active` | Schedule timing or proposal lifecycle check failed. Scheduling delay is capped at 30 days. |
 | Registry | `Caller is not admin or guardian`; `Domain locked by admin; guardians cannot modify`; `Duration exceeds admin maximum`; `Guardian pause duration out of bounds` | Caller or requested pause duration is not permitted. |
 | Registry | `Guardian limit reached` | Maximum guardian count reached. |
 | Registry | `Protocol wallet mismatch`; `Amount must be non-negative` | Wallet does not match configuration, or amount is negative. |
@@ -110,6 +112,8 @@ These are returned by the `storage_migration` library used by the registry, not 
 | Registry | `Name cannot be empty`; `Name exceeds maximum byte length` | Caller-supplied Talos name is missing or exceeds 64 bytes. |
 | Registry | `Category exceeds maximum byte length`; `Description exceeds maximum byte length` | Talos category (> 32 bytes) or description (> 512 bytes) metadata is too long. |
 | Registry | `Name cannot be empty` (in `update_creator_metadata`) | Name field supplied to `update_creator_metadata` is empty; use a non-empty name. |
+| Governance | `Proposal must be queued before execution`; `Proposal has no action to queue`; `Execution timelock not configured`; `Proposal is not queued`; `Queue record not found` | Execution timelock (#1373): with a timelock configured, a proposal that carries an action must be queued with `queue_proposal` before `execute_proposal`; only queued proposals can be cancelled with `cancel_queued_proposal`. |
+| Governance | `Cancellation window closed`; `Queued action digest mismatch`; `Queue delay must be positive`; `Queue ETA overflows`; `Timelock delay not met`; `Proposal expired` | Queued proposals are cancellable only before `eta`, executable only in `[eta, eta + grace_period]` with the action they were queued with; the timelock needs a non-zero delay. |
 | Governance | Proposal title/summary byte-limit rejections | Title or summary exceeds its byte limit; metadata is validated before any persistent write so no partial proposal is created. Prefer the typed `GovernanceTitleTooLong` / `GovernanceSummaryTooLong` codes. |
 | Registry | `Token symbol cannot be empty`; `Token symbol exceeds maximum byte length` | Pulse `token_symbol` is missing or exceeds 12 bytes. |
 | Registry | `Migration target must be greater than or equal to current version`; `Migration target exceeds supported schema version`; Migration/rollback rejection diagnostics | Explicit migration target is below current version, exceeds latest supported schema version, or migration helper rejected ordering/lock state. |

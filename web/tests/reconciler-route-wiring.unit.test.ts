@@ -52,6 +52,11 @@ const mocks = vi.hoisted(() => ({
 
 // ─── Module mocks ─────────────────────────────────────────────────────────────
 
+// The jobs route reads the lifecycle event log tip (#1637); no history here.
+vi.mock("@/lib/governance/events", () => ({
+  currentStateFromLog: vi.fn(async () => null),
+}));
+
 vi.mock("@/lib/reconciler", () => ({
   registerTx: (...args: any[]) => mocks.mockRegisterTx(...args),
 }));
@@ -330,8 +335,8 @@ describe("buy-token route — reconciler wiring", () => {
 describe("jobs route — reconciler wiring", () => {
   // select() call order in POST /jobs:
   //   Promise.all => [0] service query, [1] talos query
-  //   [2] idempotency key lookup
-  //   [3] txHash dupe check
+  //   [2] idempotency key lookup (only when an Idempotency-Key header is sent)
+  //   [3] txHash dupe check ([2] without an Idempotency-Key)
   function setupSelectResults({
     service = makeService(),
     talos = makeTalos(),
@@ -342,7 +347,7 @@ describe("jobs route — reconciler wiring", () => {
     mocks._selectResults = [
       service ? [service] : [],
       talos ? [talos] : [],
-      ...(idempotencyRow !== null ? [idempotencyRow] : []),
+      ...(idempotencyRow ? [idempotencyRow] : []),
       dupeRow,
     ];
   }

@@ -74,7 +74,8 @@ function unauthReq(subscriptionId: string) {
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
-beforeEach(() => vi.clearAllMocks());
+// resetAllMocks also drops queued mockReturnValueOnce values a test left unused (e.g. the 401 path never queries).
+beforeEach(() => vi.resetAllMocks());
 
 describe("GET /api/webhooks/subscriptions/:id/timeline", () => {
   it("returns 401 for unauthenticated requests", async () => {

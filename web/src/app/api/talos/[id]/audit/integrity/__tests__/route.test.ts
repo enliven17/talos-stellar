@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach } from "vitest";
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
 import { NextRequest } from "next/server";
 
 // ─── Mocks ────────────────────────────────────────────────────────────────────
@@ -37,7 +37,8 @@ function makeRequest(id: string) {
   );
 }
 
-const NOW = new Date("2025-06-01T12:00:00.000Z");
+// The route reads the real clock, so fixtures are relative to it.
+const NOW = new Date();
 const FRESH_TS = new Date(NOW.getTime() - 10 * 60 * 1_000); // 10 min ago
 const STALE_TS = new Date(NOW.getTime() - 2 * 60 * 60 * 1_000); // 2 hours ago
 
@@ -60,7 +61,13 @@ function makeAuditRow(overrides: Partial<Record<string, unknown>> = {}) {
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 describe("GET /api/talos/[id]/audit/integrity", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    // Pin the route's wall clock to the fixtures' NOW so freshness is deterministic.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+  });
+  afterEach(() => vi.useRealTimers());
 
   it("returns 200 with status=ok when chain is valid and checkpoint is fresh", async () => {
     // agent exists

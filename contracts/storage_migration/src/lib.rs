@@ -51,6 +51,7 @@ pub enum MigrationError {
 enum MigrationKey {
     SchemaVersion,
     MigrationLock,
+    PendingStep,
     HistoryLen,
     History(u32),
 }
@@ -145,6 +146,12 @@ fn emit_schema_migrated(env: &Env, from_version: u32, to_version: u32) {
 
 fn emit_schema_rolled_back(env: &Env, from_version: u32, to_version: u32) {
     let topics = (symbol_short!("sch_rbk"),);
+
+    env.events().publish(topics, (from_version, to_version));
+}
+
+fn emit_schema_aborted(env: &Env, from_version: u32, to_version: u32) {
+    let topics = (symbol_short!("sch_abt"),);
 
     env.events().publish(topics, (from_version, to_version));
 }
@@ -428,6 +435,10 @@ pub fn begin_migration(e: &Env, current: u32, from: u32, to: u32) -> Result<(), 
         .persistent()
         .set(&MigrationKey::MigrationLock, &true);
 
+    e.storage()
+        .persistent()
+        .set(&MigrationKey::PendingStep, &(from, to));
+
     Ok(())
 }
 
@@ -464,6 +475,8 @@ pub fn complete_migration(e: &Env, from_version: u32, to_version: u32) {
         .persistent()
         .set(&MigrationKey::MigrationLock, &false);
 
+    e.storage().persistent().remove(&MigrationKey::PendingStep);
+
     append_history(e, from_version, to_version, false);
 
     emit_schema_migrated(e, from_version, to_version);
@@ -471,11 +484,26 @@ pub fn complete_migration(e: &Env, from_version: u32, to_version: u32) {
 
 /// Abort the currently running migration.
 ///
-/// The schema version remains unchanged and the migration lock is released.
+/// The schema version remains unchanged, the migration lock is released, and
+/// an audit event is emitted for the aborted step.
 pub fn abort_migration(e: &Env) {
+    if !is_locked(e) {
+        panic!("No migration is currently in progress");
+    }
+
+    let (from_version, to_version): (u32, u32) = e
+        .storage()
+        .persistent()
+        .get(&MigrationKey::PendingStep)
+        .unwrap_or_else(|| panic!("Pending migration step is missing"));
+
     e.storage()
         .persistent()
         .set(&MigrationKey::MigrationLock, &false);
+
+    e.storage().persistent().remove(&MigrationKey::PendingStep);
+
+    emit_schema_aborted(e, from_version, to_version);
 }
 
 /// Roll the schema version back to `target`.
@@ -528,7 +556,8 @@ pub fn migration_record_at(e: &Env, index: u32) -> Option<MigrationRecord> {
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
-    use soroban_sdk::Env;
+    use soroban_sdk::testutils::Events;
+    use soroban_sdk::{Env, IntoVal};
 
     #[test]
     fn forward_step_accepts_matching_sequential_version() {
@@ -739,6 +768,41 @@ mod tests {
 
             assert_eq!(schema_version(&env), Some(2));
         });
+    }
+
+    #[test]
+    fn abort_releases_lock_emits_pending_step_and_preserves_schema_version() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || {
+            initialize_schema(&env, 1);
+            begin_migration(&env, 1, 1, 3).unwrap();
+
+            abort_migration(&env);
+
+            assert_eq!(schema_version(&env), Some(1));
+            assert!(!is_locked(&env));
+
+            let expected_events = soroban_sdk::vec![
+                &env,
+                (
+                    contract_id.clone(),
+                    soroban_sdk::vec![&env, symbol_short!("sch_abt").into_val(&env)],
+                    (1u32, 3u32).into_val(&env),
+                )
+            ];
+            assert_eq!(env.events().all(), expected_events);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "No migration is currently in progress")]
+    fn abort_without_lock_panics() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || abort_migration(&env));
     }
 
     #[test]

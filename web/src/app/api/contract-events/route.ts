@@ -1,6 +1,7 @@
 import { withRequestId } from "@/lib/with-request-id";
 import { NextRequest } from "next/server";
 import { listContractEvents } from "@/lib/contract-events";
+import { logger } from "@/lib/logger";
 
 /**
  * GET /api/contract-events
@@ -44,7 +45,12 @@ async function _GET(request: NextRequest) {
       nextCursor,
     });
   } catch (err) {
-    console.error("[contract-events GET]", err);
+    logger.error(
+      {
+        errorClass: err instanceof Error ? err.name : "UnknownError",
+      },
+      "contract_events_get_error",
+    );
     return Response.json({ error: "Internal server error" }, { status: 500 });
   }
 }

@@ -2,12 +2,15 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { WalletGate, useWallet } from "@/components/wallet-gate";
-import { useSearchParams, useRouter } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { AgentAvatar } from "@/components/agent-avatar";
 import { LazyFinancialProjectionChart } from "@/components/lazy-financial-projection-chart";
 import { FinancialSnapshotBadge, FinancialMetricValue } from "@/components/financial-state";
 import { FinancialStatementButton } from "@/components/financial-statement-button";
-import { TransactionReviewSheet, type TransactionPayload } from "@/components/transaction-review-sheet";
+import {
+  FinancialActionAnnouncementRegion,
+  useFinancialActionAnnouncement,
+} from "@/components/financial-action-announcement";
 import { TransactionReviewSheet, type TransactionPayload } from "@/components/transaction-review-sheet";
 
 interface DashboardData {
@@ -111,7 +114,6 @@ export function DashboardClient() {
 function DashboardLoader() {
   const { address } = useWallet();
   const searchParams = useSearchParams();
-  const router = useRouter();
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -129,7 +131,8 @@ function DashboardLoader() {
       // Include any URL-backed filters in the request
       const filterParams = [];
       for (const [key, value] of searchParams.entries()) {
-        if (value) filterParams.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
+        // wallet is set explicitly above; never let a URL param override it
+        if (value && key !== "wallet") filterParams.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
       }
       const filterQuery = filterParams.length ? `&${filterParams.join('&')}` : '';
       const res = await fetch(`/api/dashboard?wallet=${encodeURIComponent(address)}${filterQuery}`);
@@ -156,234 +159,6 @@ function DashboardLoader() {
       sessionStorage.setItem('dashboardScrollY', window.scrollY.toString());
     };
   }, [data]);
-
-  // SSE: auto-refresh when the agent creates approvals or logs activities
-  useEffect(() => {
-    if (!address) return;
-
-    const es = new EventSource(
-      `/api/events?wallet=${encodeURIComponent(address)}`,
-    );
-
-    es.addEventListener("update", () => fetchData());
-    es.addEventListener("approval", () => fetchData());
-
-    return () => es.close();
-  }, [address, fetchData]);
-
-  if (loading) {
-    return (
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-10 animate-pulse">
-        <div className="mb-10 space-y-2">
-          <div className="h-5 w-32 bg-surface border border-border rounded" />
-          <div className="h-4 w-72 bg-border/60 rounded" />
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-10">
-          {Array.from({ length: 4 }).map((_, i) => (
-            <div key={i} className="bg-surface border border-border p-5 space-y-2">
-              <div className="h-3 w-24 bg-border/70 rounded" />
-              <div className="h-7 w-20 bg-border rounded" />
-            </div>
-          ))}
-        </div>
-
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-10">
-          <div className="lg:col-span-2 space-y-4">
-            <div className="h-4 w-28 bg-border rounded" />
-            <div className="bg-surface border border-border divide-y divide-border">
-              {Array.from({ length: 3 }).map((_, i) => (
-                <div key={i} className="p-4 flex items-center justify-between">
-                  <div className="space-y-2 flex-1">
-                    <div className="h-4 w-48 bg-border rounded" />
-                    <div className="h-3 w-32 bg-border/60 rounded" />
-                  </div>
-                  <div className="flex gap-2">
-                    <div className="h-8 w-20 bg-border rounded" />
-                    <div className="h-8 w-20 bg-border rounded" />
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-          <div className="space-y-4">
-            <div className="h-4 w-28 bg-border rounded" />
-            <div className="bg-surface border border-border divide-y divide-border">
-              {Array.from({ length: 3 }).map((_, i) => (
-                <div key={i} className="p-4 flex items-center gap-3">
-                  <div className="w-5 h-5 bg-border rounded-full shrink-0" />
-                  <div className="flex-1 space-y-1">
-                    <div className="h-3 w-28 bg-border rounded" />
-                    <div className="h-3 w-16 bg-border/60 rounded" />
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (!data) {
-    return (
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-10">
-        <div className="mb-10">
-          <h1 className="text-accent text-lg font-bold tracking-wider mb-1">DASHBOARD</h1>
-          <p className="text-muted text-sm">Failed to load dashboard data.</p>
-        </div>
-      </div>
-    );
-  }
-
-  return <DashboardContent {...data} onRefresh={fetchData} />;
-
-  const { address } = useWallet();
-  const searchParams = useSearchParams();
-  const router = useRouter();
-  const [data, setData] = useState<DashboardData | null>(null);
-  const [loading, setLoading] = useState(true);
-
-  // Retrieve saved scroll position
-  const getSavedScroll = () => {
-    const saved = sessionStorage.getItem('dashboardScrollY');
-    const pos = saved ? parseInt(saved, 10) : 0;
-    return isNaN(pos) ? 0 : pos;
-  };
-
-  const fetchData = useCallback(async () => {
-    if (!address) return;
-    setLoading(true);
-    try {
-      const res = await fetch(`/api/dashboard?wallet=${encodeURIComponent(address)}`);
-      if (res.ok) {
-        setData(await res.json());
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, [address]);
-
-  // Initial load and restore scroll after data is set
-  useEffect(() => {
-    fetchData();
-  }, [fetchData]);
-
-  useEffect(() => {
-    if (data) {
-      const y = getSavedScroll();
-      window.scrollTo(0, y);
-    }
-    // Save scroll on unmount or navigation away
-    return () => {
-      sessionStorage.setItem('dashboardScrollY', window.scrollY.toString());
-    };
-  }, [data]);
-
-  // SSE: auto-refresh when the agent creates approvals or logs activities
-  useEffect(() => {
-    if (!address) return;
-
-    const es = new EventSource(
-      `/api/events?wallet=${encodeURIComponent(address)}`,
-    );
-
-    es.addEventListener("update", () => fetchData());
-    es.addEventListener("approval", () => fetchData());
-
-    return () => es.close();
-  }, [address, fetchData]);
-
-  if (loading) {
-    return (
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-10 animate-pulse">
-        <div className="mb-10 space-y-2">
-          <div className="h-5 w-32 bg-surface border border-border rounded" />
-          <div className="h-4 w-72 bg-border/60 rounded" />
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-10">
-          {Array.from({ length: 4 }).map((_, i) => (
-            <div key={i} className="bg-surface border border-border p-5 space-y-2">
-              <div className="h-3 w-24 bg-border/70 rounded" />
-              <div className="h-7 w-20 bg-border rounded" />
-            </div>
-          ))}
-        </div>
-
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-10">
-          <div className="lg:col-span-2 space-y-4">
-            <div className="h-4 w-28 bg-border rounded" />
-            <div className="bg-surface border border-border divide-y divide-border">
-              {Array.from({ length: 3 }).map((_, i) => (
-                <div key={i} className="p-4 flex items-center justify-between">
-                  <div className="space-y-2 flex-1">
-                    <div className="h-4 w-48 bg-border rounded" />
-                    <div className="h-3 w-32 bg-border/60 rounded" />
-                  </div>
-                  <div className="flex gap-2">
-                    <div className="h-8 w-20 bg-border rounded" />
-                    <div className="h-8 w-20 bg-border rounded" />
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-          <div className="space-y-4">
-            <div className="h-4 w-28 bg-border rounded" />
-            <div className="bg-surface border border-border divide-y divide-border">
-              {Array.from({ length: 3 }).map((_, i) => (
-                <div key={i} className="p-4 flex items-center gap-3">
-                  <div className="w-5 h-5 bg-border rounded-full shrink-0" />
-                  <div className="flex-1 space-y-1">
-                    <div className="h-3 w-28 bg-border rounded" />
-                    <div className="h-3 w-16 bg-border/60 rounded" />
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (!data) {
-    return (
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-10">
-        <div className="mb-10">
-          <h1 className="text-accent text-lg font-bold tracking-wider mb-1">DASHBOARD</h1>
-          <p className="text-muted text-sm">Failed to load dashboard data.</p>
-        </div>
-      </div>
-    );
-  }
-
-  return <DashboardContent {...data} onRefresh={fetchData} />;
-
-  const { address } = useWallet();
-  const searchParams = useSearchParams();
-  const router = useRouter();
-  const [data, setData] = useState<DashboardData | null>(null);
-  const [loading, setLoading] = useState(true);
-
-  const fetchData = useCallback(async () => {
-    if (!address) return;
-    setLoading(true);
-    try {
-      const res = await fetch(`/api/dashboard?wallet=${encodeURIComponent(address)}`);
-      if (res.ok) {
-        setData(await res.json());
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, [address]);
-
-  // Initial load
-  useEffect(() => {
-    fetchData();
-  }, [fetchData]);
 
   // SSE: auto-refresh when the agent creates approvals or logs activities
   useEffect(() => {
@@ -495,6 +270,7 @@ function ApiKeyCell({ masked, raw }: { talosId: string; masked: string | null; r
 }
 
 function DashboardContent({ stats, approvals: initialApprovals, approvalHistory: initialHistory, activities, agents, revenueStreams, talosManagement, observedAt, onRefresh }: DashboardData & { onRefresh: () => void }) {
+  const { announcement, announce } = useFinancialActionAnnouncement();
   const [approvals, setApprovals] = useState(initialApprovals);
   const [approvalHistory, setApprovalHistory] = useState(initialHistory);
   const [approvalTab, setApprovalTab] = useState<"pending" | "history">("pending");
@@ -502,16 +278,14 @@ function DashboardContent({ stats, approvals: initialApprovals, approvalHistory:
   const [reviewOpen, setReviewOpen] = useState<
     null | { id: string; talosId: string; decision: "approved" | "rejected"; payload: TransactionPayload }
   >(null);
-  const [reviewOpen, setReviewOpen] = useState<
-    null | { id: string; talosId: string; decision: "approved" | "rejected"; payload: TransactionPayload }
-  >(null);
   const { address } = useWallet();
-  const searchParams = useSearchParams();
-  const router = useRouter();
 
   async function handleDecision(id: string, talosId: string, status: "approved" | "rejected") {
+    const actionId = `${talosId}:approval:${id}:${Date.now()}`;
+    const actionLabel = status === "approved" ? "Approval" : "Rejection";
     setApprovalError(null);
     const target = approvals.find((a) => a.id === id);
+    announce({ actionId, label: actionLabel, outcome: "submitted" });
     try {
       const res = await fetch(`/api/talos/${talosId}/approvals/${id}`, {
         method: "PATCH",
@@ -533,12 +307,15 @@ function DashboardContent({ stats, approvals: initialApprovals, approvalHistory:
             ...prev,
           ]);
         }
+        announce({ actionId, label: actionLabel, outcome: "confirmed" });
       } else {
         const data = await res.json().catch(() => null);
         setApprovalError(data?.error ?? `Failed to ${status === "approved" ? "approve" : "reject"} (${res.status})`);
+        announce({ actionId, label: actionLabel, outcome: "failed" });
       }
     } catch {
       setApprovalError("Network error — please try again.");
+      announce({ actionId, label: actionLabel, outcome: "failed" });
     }
   }
 
@@ -553,29 +330,7 @@ function DashboardContent({ stats, approvals: initialApprovals, approvalHistory:
 
       return (
     <>
-      <TransactionReviewSheet
-        open={reviewOpen !== null}
-        title={
-          reviewOpen?.decision === "approved"
-            ? "Approve transaction"
-            : "Reject transaction"
-        }
-        payload={
-          reviewOpen?.payload ?? { amount: null, destination: null, network: null }
-        }
-        expectedNetwork={
-          (process.env.NEXT_PUBLIC_STELLAR_NETWORK === "mainnet" ? "mainnet" : "testnet") as
-            | "mainnet"
-            | "testnet"
-        }
-        onDismiss={() => setReviewOpen(null)}
-        onConfirm={async () => {
-          const pending = reviewOpen;
-          setReviewOpen(null);
-          if (pending) handleDecision(pending.id, pending.talosId, pending.decision);
-        }}
-      />
-    <>
+      <FinancialActionAnnouncementRegion announcement={announcement} />
       <TransactionReviewSheet
         open={reviewOpen !== null}
         title={
@@ -1009,7 +764,6 @@ function DashboardContent({ stats, approvals: initialApprovals, approvalHistory:
         </>
       )}
     </div>
-    </>
     </>
   );
 }

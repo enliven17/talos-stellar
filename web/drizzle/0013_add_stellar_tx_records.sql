@@ -71,14 +71,26 @@ ALTER TABLE "tls_stellar_tx_records" ENABLE ROW LEVEL SECURITY;
 --> statement-breakpoint
 
 -- Operators and dashboards may read all records
-CREATE POLICY "anon_read_stellar_tx_records" ON "tls_stellar_tx_records"
-  FOR SELECT TO anon USING (true);
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'tls_stellar_tx_records' AND policyname = 'anon_read_stellar_tx_records') THEN
+    CREATE POLICY "anon_read_stellar_tx_records" ON "tls_stellar_tx_records" FOR SELECT TO anon USING (true);
+  END IF;
+END $$;
 --> statement-breakpoint
 
-CREATE POLICY "auth_read_stellar_tx_records" ON "tls_stellar_tx_records"
-  FOR SELECT TO authenticated USING (true);
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'tls_stellar_tx_records' AND policyname = 'auth_read_stellar_tx_records') THEN
+    CREATE POLICY "auth_read_stellar_tx_records" ON "tls_stellar_tx_records" FOR SELECT TO authenticated USING (true);
+  END IF;
+END $$;
 --> statement-breakpoint
 
 -- The server (postgres role) performs all writes
-CREATE POLICY "postgres_all_stellar_tx_records" ON "tls_stellar_tx_records"
-  FOR ALL TO postgres USING (true) WITH CHECK (true);
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'tls_stellar_tx_records' AND policyname = 'postgres_all_stellar_tx_records') THEN
+    CREATE POLICY "postgres_all_stellar_tx_records" ON "tls_stellar_tx_records" FOR ALL TO postgres USING (true) WITH CHECK (true);
+  END IF;
+END $$;

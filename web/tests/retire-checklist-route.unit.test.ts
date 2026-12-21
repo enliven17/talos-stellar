@@ -69,6 +69,11 @@ vi.mock("@/lib/governance/events", () => ({
   emitLifecycleEvent: vi.fn(async () => ({ id: "evt_1", sequence: 1, deduped: false })),
 }));
 
+vi.mock("@/lib/governance/retirement-reconciliation", () => ({
+  enqueueRetirementReconciliation: vi.fn(async () => ({ jobId: "job_1", created: true })),
+  loadRetirementReconciliation: vi.fn(async () => null),
+}));
+
 function selectChain(result: any) {
   const chain: any = {
     from: vi.fn().mockReturnThis(),
@@ -195,12 +200,22 @@ describe("Retire and Lifecycle Checklist Routes", () => {
   });
 
   describe("POST /api/talos/:id/retire", () => {
+    beforeEach(() => {
+      // Readiness check (#1605): no pending jobs, payments, or undistributed revenue.
+      mocks.mockSelect.mockReturnValue(selectChain([]));
+    });
+
     it("returns 409 Conflict when retiring an agent with in-flight jobs and drainJobs is default", async () => {
       const { POST } = await import("../src/app/api/talos/[id]/retire/route");
 
       const message = `Retire TALOS agent_1`;
       const signature = mockCreatorKeypair.sign(Buffer.from(message, "utf8")).toString("base64");
 
+      // #1605 readiness pre-check sees no obligations; the job appears inside the
+      // transaction, so the in-transaction drain check is what is exercised here.
+      mocks.mockSelect.mockImplementation(() => ({
+        from: () => ({ where: () => Promise.resolve([{ count: 0, total: "0" }]) }),
+      }));
       mocks.mockTransaction.mockImplementation(async (callback: any) => {
         const tx = {
           query: {
@@ -252,6 +267,11 @@ describe("Retire and Lifecycle Checklist Routes", () => {
         supersededBy: null,
       };
 
+      // #1605 readiness pre-check sees no obligations; the job appears inside the
+      // transaction, so the in-transaction drain check is what is exercised here.
+      mocks.mockSelect.mockImplementation(() => ({
+        from: () => ({ where: () => Promise.resolve([{ count: 0, total: "0" }]) }),
+      }));
       mocks.mockTransaction.mockImplementation(async (callback: any) => {
         const tx = {
           query: {

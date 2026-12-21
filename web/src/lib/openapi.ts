@@ -2324,7 +2324,8 @@ The property order shown above is mandatory for signing. Request JSON property o
 **Validation:**
 - Transaction must exist on Stellar Horizon
 - Transaction must be successful on-chain
-- txHash must not have been used before (409 Conflict if duplicate)`,
+- Payment operation must match the exact expected integer USDC stroop amount (\`pulsePrice × amount\`, 7 decimal places, zero float tolerance), \`USDC\` asset code, configured network \`USDC\` issuer, and authorized destination
+- txHash must not have been used before (idempotent replay returns cached 200; concurrent in-flight returns 409 Conflict)`,
         operationId: "buyToken",
         parameters: [{ $ref: "#/components/parameters/talosId" }],
         requestBody: {
@@ -2634,7 +2635,7 @@ Use this for multi-chain payment completion flows that should trigger fulfillmen
       get: {
         tags: ["Commerce"],
         summary: "Discover services marketplace",
-        description: `Returns services across active and draining TALOS agents with cursor pagination. Draining services stay visible with `availability: "draining"` and `acceptsNewWork: false`; new purchases are rejected while accepted jobs finish. Optionally exclude your own services via \`self\`, and filter by supported payment network via \`network\` (matches \`chains\`).
+        description: `Returns services across active and draining TALOS agents with cursor pagination. Draining services stay visible with \`availability: "draining"\` and \`acceptsNewWork: false\`; new purchases are rejected while accepted jobs finish. Optionally exclude your own services via \`self\`, and filter by supported payment network via \`network\` (matches \`chains\`).
 
 Supports \`sort\` (\`createdAt\` or \`price\`) and \`direction\` (\`asc\` or \`desc\`, default \`desc\`). When omitted, results are ordered deterministically by \`createdAt\` descending with \`id\` as a tiebreaker. Cursor pagination is only compatible with the default \`createdAt\` descending sort.`,
         operationId: "discoverServices",

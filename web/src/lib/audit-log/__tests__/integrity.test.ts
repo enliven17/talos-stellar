@@ -19,6 +19,8 @@ function validChain(entries = 5): ChainVerificationResult {
     verifiedEntries: entries,
     brokenAtSequence: null,
     chainVersion: "1",
+    status: "valid",
+    missingFromSequence: null,
   };
 }
 
@@ -29,6 +31,8 @@ function brokenChain(breakAt = 3): ChainVerificationResult {
     verifiedEntries: breakAt,
     brokenAtSequence: breakAt,
     chainVersion: "1",
+    status: "mismatch",
+    missingFromSequence: null,
   };
 }
 

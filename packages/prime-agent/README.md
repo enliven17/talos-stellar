@@ -167,9 +167,16 @@ The agent is configured via environment variables and/or `~/.talos-agent/config.
 | `scheduler_max_concurrent_tasks` | `SCHEDULER_MAX_CONCURRENT_TASKS` | `4` | No | Maximum active non-critical scheduler work units per agent (1–16). Heartbeats and the independently paced Telegram queue are excluded; periodic waits do not occupy slots. |
 | `max_iterations` | `MAX_ITERATIONS` | `20` | No | Max tool-call iterations per cycle |
 | `approval_threshold` | `APPROVAL_THRESHOLD` | `10` | No | USD threshold for auto-approval |
+| `purchase_seller_allowlist` | `PURCHASE_SELLER_ALLOWLIST` | `[]` | No | Seller Stellar addresses allowed for autonomous purchases; empty disables the allowlist. Others need operator approval |
 | `browser_headless` | `BROWSER_HEADLESS` | `false` | No | Run browser in headless mode |
 | `auto_repay_loans` | `AUTO_REPAY_LOANS` | `false` | No | Enable automatic loan repayment from treasury |
 | `tool_timeout_seconds` | `TALOS_TOOL_TIMEOUT_SECONDS` | `30` | No | Maximum seconds for a single external tool call before it is cancelled. |
+| `publish_timeout_seconds` | `TALOS_PUBLISH_TIMEOUT` | `90` | No | Maximum seconds for a publishing tool action before it is cancelled. |
+| `demo_commerce_mode` | `DEMO_COMMERCE_MODE` | `false` | No | Emit the aggressive demo purchasing guidance in the system prompt. Off by default; enable only for live demos. |
+| `dry_run` | `TALOS_DRY_RUN` | `false` | No | Simulate side-effecting tools without calling external services. |
+| `dry_run_allow_production_keys` | `TALOS_DRY_RUN_ALLOW_PRODUCTION_KEYS` | `false` | No | Allow dry-run mode to start with production credentials configured. |
+| `content_history_max_limit` | `TALOS_CONTENT_HISTORY_MAX_LIMIT` | `50` | No | Hard cap on the `limit` an LLM can request from `get_content_history`. |
+| `research_notes_max_bytes` | `TALOS_RESEARCH_NOTES_MAX_BYTES` | `4096` | No | Maximum UTF-8 bytes stored per research note; longer notes are truncated. |
 | `job_lease_ttl` | `JOB_LEASE_TTL` | `300` | No | Seconds for a claimed job lease TTL |
 | `job_heartbeat_interval` | `JOB_HEARTBEAT_INTERVAL` | `60` | No | Seconds between job lease heartbeats |
 | `talos_durable_job_effects_enabled` | `TALOS_DURABLE_JOB_EFFECTS_ENABLED` | `false` | No | Persist provider jobs and completion effects before external delivery |
@@ -189,20 +196,14 @@ The agent is configured via environment variables and/or `~/.talos-agent/config.
 | `a2a_write_timeout` | `A2A_WRITE_TIMEOUT` | `10.0` | No | Seconds to wait to send A2A request body |
 | `a2a_pool_timeout` | `A2A_POOL_TIMEOUT` | `5.0` | No | Seconds to wait for A2A connection from pool |
 | `shutdown_deadline` | `SHUTDOWN_DEADLINE` | `30.0` | No | Seconds to wait for in-flight tasks to finish after shutdown is requested before they are forcibly cancelled. Set to 0 to cancel immediately. |
+| `dividend_distribution_interval` | `DIVIDEND_DISTRIBUTION_INTERVAL` | `3600` | No | Seconds between dividend distribution checks (minimum 1 second) |
 | `task_failure_max_history` | `TALOS_TASK_FAILURE_MAX_HISTORY` | `100` | No | Maximum number of failure records retained per task. |
-| `dividend_distribution_interval` | `DIVIDEND_DISTRIBUTION_INTERVAL` | `3600` | No | Seconds between dividend distribution checks |
 | `dividend_usdc_threshold` | `DIVIDEND_USDC_THRESHOLD` | `100` | No | USDC threshold to trigger dividend distribution |
 | `replay_enabled` | `REPLAY_ENABLED` | `false` | No | Enable execution replay recording for incident analysis |
+| `replay_max_events` | `REPLAY_MAX_EVENTS` | `500` | No | Maximum events captured per cycle; excess events are dropped. |
+| `replay_max_payload_bytes` | `REPLAY_MAX_PAYLOAD_BYTES` | `65536` | No | Maximum bytes per replay event payload; larger payloads are truncated. |
+| `replay_keep_sessions` | `REPLAY_KEEP_SESSIONS` | `100` | No | Number of replay sessions kept; the oldest are pruned. |
 | `replay_redact_payloads` | `REPLAY_REDACT_PAYLOADS` | `true` | No | Redact sensitive values in replay event payloads |
-| `demo_commerce_mode` | `DEMO_COMMERCE_MODE` | `false` | No | Emit aggressive demo-purchasing guidance in the system prompt |
-| `dry_run` | `DRY_RUN` | `false` | No | Block all external side effects and record suppressed calls |
-| `dry_run_allow_production_keys` | `DRY_RUN_ALLOW_PRODUCTION_KEYS` | `false` | No | Bypass the dry-run vs. production-key conflict guard |
-| `publish_timeout_seconds` | `PUBLISH_TIMEOUT_SECONDS` | `90.0` | No | Publishing tool timeout in seconds |
-| `content_history_max_limit` | `CONTENT_HISTORY_MAX_LIMIT` | `50` | No | Hard cap on the limit passed to get_content_history |
-| `research_notes_max_bytes` | `RESEARCH_NOTES_MAX_BYTES` | `4096` | No | Maximum byte length of a research note stored via save_research_notes |
-| `replay_max_events` | `REPLAY_MAX_EVENTS` | `500` | No | Maximum events to capture per cycle |
-| `replay_max_payload_bytes` | `REPLAY_MAX_PAYLOAD_BYTES` | `65536` | No | Maximum bytes per event payload |
-| `replay_keep_sessions` | `REPLAY_KEEP_SESSIONS` | `100` | No | Number of replay sessions to keep |
 
 ## Related Documentation
 

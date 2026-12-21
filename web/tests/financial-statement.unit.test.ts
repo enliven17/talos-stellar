@@ -172,14 +172,31 @@ describe("owner financial statement builder", () => {
     expect(statement.limits).toEqual({ truncated: true, maxRows: 2 });
   });
 
-  it("derives a stable digest that changes when activity changes", () => {
-    const before = buildOwnerFinancialStatement(baseInput);
-    const after = buildOwnerFinancialStatement({
+  it("derives a stable digest that excludes generatedAt and changes when covered content changes", () => {
+    const first = buildOwnerFinancialStatement({
+      ...baseInput,
+      generatedAt: "2026-11-23T12:00:00.000Z",
+    });
+    const second = buildOwnerFinancialStatement({
+      ...baseInput,
+      generatedAt: "2026-11-24T08:30:00.000Z",
+    });
+
+    expect(first.generatedAt).toBe("2026-11-23T12:00:00.000Z");
+    expect(second.generatedAt).toBe("2026-11-24T08:30:00.000Z");
+    expect(first.digest).toBe(second.digest);
+
+    const changedActivity = buildOwnerFinancialStatement({
       ...baseInput,
       revenues: [{ ...baseInput.revenues[0], amount: "12.345679" }],
     });
+    const changedObservedAt = buildOwnerFinancialStatement({
+      ...baseInput,
+      talos: { ...baseInput.talos, observedAt: "2026-11-23T11:00:00.000Z" },
+    });
 
-    expect(before.digest).not.toBe(after.digest);
+    expect(first.digest).not.toBe(changedActivity.digest);
+    expect(first.digest).not.toBe(changedObservedAt.digest);
   });
 
   it("escapes CSV cells and neutralizes formula injection", () => {

@@ -157,7 +157,7 @@ export interface AuditChainRow {
 export interface AuditChainPredecessor {
   sequenceNumber: number | null;
   entryHash: string | null;
-  createdAt?: Date;
+  createdAt?: Date | string;
 }
 
 export interface VerifyChainRangeOptions {
@@ -200,18 +200,481 @@ export interface ChainVerificationResult {
   chainVersion: string | null;
 }
 
-export type ChainRow = {
-  sequenceNumber: number | null;
-  entryHash: string | null;
-  previousHash: string | null;
-  chainVersion: string | null;
-  talosId: string;
-  method: string;
-  path: string;
-  statusCode: number;
-  ipAddress: string | null;
-  createdAt: Date;
-};
+/** Row shape used by whole-chain verification; identical to AuditChainRow. */
+export type ChainRow = AuditChainRow;
+
+/** Range verification (#1542) reports "broken" where whole-chain verification (#1627) reports "mismatch". */
+export interface ChainRangeVerificationResult extends Omit<ChainVerificationResult, "status" | "missingFromSequence"> {
+  status: ChainVerificationStatus;
+  complete: boolean;
+  incompleteReason: ChainFailureReason | null;
+  failureReason: ChainFailureReason | null;
+  startSequence: number | null;
+  endSequence: number | null;
+  predecessorSequence: number | null;
+  predecessorHash: string | null;
+}
+
+function toTimestampMs(value: Date | string): number {
+  const ms = value instanceof Date ? value.getTime() : new Date(value).getTime();
+  return ms;
+}
+
+function isChainedRow(
+  row: AuditChainRow,
+): row is AuditChainRow & {
+  sequenceNumber: number;
+  entryHash: string;
+  previousHash: string;
+  chainVersion: string;
+} {
+  return (
+    row.sequenceNumber !== null &&
+    Boolean(row.entryHash) &&
+    Boolean(row.previousHash) &&
+    Boolean(row.chainVersion)
+  );
+}
+
+/**
+ * Verify a sequence of audit log entries over a selected time range against
+ * the hash chain, validating the predecessor boundary and record ordering,
+ * and distinguishing an incomplete range from a broken chain.
+ *
+ * Each chained entry must satisfy:
+ *   1. Records are chronologically and sequentially ordered (non-decreasing
+ *      createdAt, strictly increasing sequenceNumber) and within [from, to].
+ *   2. The first chained entry in the window links cleanly to `predecessor`
+ *      (or GENESIS when sequenceNumber === 0 and predecessor is null/absent).
+ *      If sequenceNumber > 0 and no predecessor is provided, the range is
+ *      reported as `incomplete` (`missing_predecessor`) rather than `broken`,
+ *      while the remaining internal chain links are still verified for tampering.
+ *   3. Each entry's `previousHash` matches the preceding entry's `entryHash`.
+ *   4. Each entry's `entryHash` matches `computeEntryHash(entry)`.
+ *   5. `sequenceNumber` advances by +1 with no gaps.
+ */
+export function verifyChainRange(
+  rows: AuditChainRow[],
+  options: VerifyChainRangeOptions = {},
+): ChainRangeVerificationResult {
+  const fromMs =
+    options.from !== undefined && options.from !== null
+      ? toTimestampMs(options.from)
+      : null;
+  const toMs =
+    options.to !== undefined && options.to !== null
+      ? toTimestampMs(options.to)
+      : null;
+
+  if (
+    (fromMs !== null && Number.isNaN(fromMs)) ||
+    (toMs !== null && Number.isNaN(toMs)) ||
+    (fromMs !== null && toMs !== null && fromMs > toMs)
+  ) {
+    return {
+      valid: false,
+      status: "incomplete",
+      complete: false,
+      incompleteReason: "out_of_order_records",
+      failureReason: "out_of_order_records",
+      totalEntries: rows.length,
+      verifiedEntries: 0,
+      brokenAtSequence: null,
+      chainVersion: null,
+      startSequence: null,
+      endSequence: null,
+      predecessorSequence: options.predecessor?.sequenceNumber ?? null,
+      predecessorHash: options.predecessor?.entryHash ?? null,
+    };
+  }
+
+  const predecessor = options.predecessor;
+  const predecessorSequence = predecessor?.sequenceNumber ?? null;
+  const predecessorHash = predecessor?.entryHash ?? null;
+
+  if (rows.length === 0) {
+    if (options.truncated) {
+      return {
+        valid: false,
+        status: "incomplete",
+        complete: false,
+        incompleteReason: "truncated_range",
+        failureReason: "truncated_range",
+        totalEntries: 0,
+        verifiedEntries: 0,
+        brokenAtSequence: null,
+        chainVersion: null,
+        startSequence: null,
+        endSequence: null,
+        predecessorSequence,
+        predecessorHash,
+      };
+    }
+
+    return {
+      valid: true,
+      status: "valid",
+      complete: true,
+      incompleteReason: null,
+      failureReason: null,
+      totalEntries: 0,
+      verifiedEntries: 0,
+      brokenAtSequence: null,
+      chainVersion: null,
+      startSequence: null,
+      endSequence: null,
+      predecessorSequence,
+      predecessorHash,
+    };
+  }
+
+  let previousEntryHash: string | null = null;
+  let expectedSequence: number | null = null;
+  let lastTimestampMs: number | null = null;
+  let verifiedCount = 0;
+  let startSequence: number | null = null;
+  let endSequence: number | null = null;
+  let lastChainVersion: string | null = null;
+  let missingPredecessor = false;
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+
+    // Skip legacy rows that predate the hash chain
+    if (!isChainedRow(row)) {
+      continue;
+    }
+
+    const rowMs = row.createdAt.getTime();
+    if (
+      Number.isNaN(rowMs) ||
+      (fromMs !== null && rowMs < fromMs) ||
+      (toMs !== null && rowMs > toMs) ||
+      (lastTimestampMs !== null && rowMs < lastTimestampMs)
+    ) {
+      return {
+        valid: false,
+        status: "broken",
+        complete: false,
+        incompleteReason: null,
+        failureReason: "out_of_order_records",
+        totalEntries: rows.length,
+        verifiedEntries: verifiedCount,
+        brokenAtSequence: row.sequenceNumber,
+        chainVersion: row.chainVersion,
+        startSequence,
+        endSequence,
+        predecessorSequence,
+        predecessorHash,
+      };
+    }
+
+    if (startSequence === null) {
+      startSequence = row.sequenceNumber;
+
+      // Validate predecessor boundary on the first chained record in the range
+      if (predecessor !== undefined && predecessor !== null) {
+        // Retention anchors carry ISO strings; an unparseable one is treated as a mismatch.
+        const predecessorMs = predecessor.createdAt === undefined ? null : new Date(predecessor.createdAt).getTime();
+        if (
+          (predecessorMs !== null && Number.isNaN(predecessorMs)) ||
+          predecessor.sequenceNumber === null ||
+          !predecessor.entryHash ||
+          (predecessorMs !== null && predecessorMs > rowMs) ||
+          (fromMs !== null && predecessorMs !== null && predecessorMs >= fromMs)
+        ) {
+          return {
+            valid: false,
+            status: "broken",
+            complete: false,
+            incompleteReason: null,
+            failureReason: "predecessor_mismatch",
+            totalEntries: rows.length,
+            verifiedEntries: 0,
+            brokenAtSequence: row.sequenceNumber,
+            chainVersion: row.chainVersion,
+            startSequence,
+            endSequence,
+            predecessorSequence,
+            predecessorHash,
+          };
+        }
+
+        if (row.sequenceNumber === 0 || row.previousHash === GENESIS_HASH) {
+          return {
+            valid: false,
+            status: "broken",
+            complete: false,
+            incompleteReason: null,
+            failureReason: "unexpected_genesis",
+            totalEntries: rows.length,
+            verifiedEntries: 0,
+            brokenAtSequence: row.sequenceNumber,
+            chainVersion: row.chainVersion,
+            startSequence,
+            endSequence,
+            predecessorSequence,
+            predecessorHash,
+          };
+        }
+
+        if (
+          row.sequenceNumber !== predecessor.sequenceNumber + 1 ||
+          row.previousHash !== predecessor.entryHash
+        ) {
+          return {
+            valid: false,
+            status: "broken",
+            complete: false,
+            incompleteReason: null,
+            failureReason: "predecessor_mismatch",
+            totalEntries: rows.length,
+            verifiedEntries: 0,
+            brokenAtSequence: row.sequenceNumber,
+            chainVersion: row.chainVersion,
+            startSequence,
+            endSequence,
+            predecessorSequence,
+            predecessorHash,
+          };
+        }
+
+        expectedSequence = row.sequenceNumber;
+        previousEntryHash = predecessor.entryHash;
+      } else if (predecessor === null) {
+        // Caller explicitly established there is no prior entry before the window:
+        // the first chained record MUST be genesis (sequenceNumber 0, previousHash GENESIS).
+        if (row.sequenceNumber !== 0) {
+          return {
+            valid: false,
+            status: "incomplete",
+            complete: false,
+            incompleteReason: "missing_predecessor",
+            failureReason: "missing_predecessor",
+            totalEntries: rows.length,
+            verifiedEntries: 0,
+            brokenAtSequence: null,
+            chainVersion: row.chainVersion,
+            startSequence,
+            endSequence: row.sequenceNumber,
+            predecessorSequence,
+            predecessorHash,
+          };
+        }
+        if (row.previousHash !== GENESIS_HASH) {
+          return {
+            valid: false,
+            status: "broken",
+            complete: false,
+            incompleteReason: null,
+            failureReason: "previous_hash_mismatch",
+            totalEntries: rows.length,
+            verifiedEntries: 0,
+            brokenAtSequence: row.sequenceNumber,
+            chainVersion: row.chainVersion,
+            startSequence,
+            endSequence,
+            predecessorSequence,
+            predecessorHash,
+          };
+        }
+        expectedSequence = 0;
+        previousEntryHash = null;
+      } else {
+        // predecessor === undefined: caller did not provide predecessor context
+        if (row.sequenceNumber === 0) {
+          if (row.previousHash !== GENESIS_HASH) {
+            return {
+              valid: false,
+              status: "broken",
+              complete: false,
+              incompleteReason: null,
+              failureReason: "previous_hash_mismatch",
+              totalEntries: rows.length,
+              verifiedEntries: 0,
+              brokenAtSequence: row.sequenceNumber,
+              chainVersion: row.chainVersion,
+              startSequence,
+              endSequence,
+              predecessorSequence,
+              predecessorHash,
+            };
+          }
+          expectedSequence = 0;
+          previousEntryHash = null;
+        } else {
+          // Range starts at sequenceNumber > 0 without predecessor boundary context.
+          // If it claims GENESIS at sequenceNumber > 0, that's a broken chain.
+          if (row.previousHash === GENESIS_HASH) {
+            return {
+              valid: false,
+              status: "broken",
+              complete: false,
+              incompleteReason: null,
+              failureReason: "unexpected_genesis",
+              totalEntries: rows.length,
+              verifiedEntries: 0,
+              brokenAtSequence: row.sequenceNumber,
+              chainVersion: row.chainVersion,
+              startSequence,
+              endSequence,
+              predecessorSequence,
+              predecessorHash,
+            };
+          }
+          missingPredecessor = true;
+          expectedSequence = row.sequenceNumber;
+          previousEntryHash = row.previousHash;
+        }
+      }
+    } else {
+      // Subsequent chained entry in the window
+      if (expectedSequence !== null && row.sequenceNumber < expectedSequence) {
+        return {
+          valid: false,
+          status: "broken",
+          complete: false,
+          incompleteReason: null,
+          failureReason: "out_of_order_records",
+          totalEntries: rows.length,
+          verifiedEntries: verifiedCount,
+          brokenAtSequence: row.sequenceNumber,
+          chainVersion: row.chainVersion,
+          startSequence,
+          endSequence,
+          predecessorSequence,
+          predecessorHash,
+        };
+      }
+
+      if (expectedSequence !== null && row.sequenceNumber !== expectedSequence) {
+        return {
+          valid: false,
+          status: "broken",
+          complete: false,
+          incompleteReason: null,
+          failureReason: "sequence_gap",
+          totalEntries: rows.length,
+          verifiedEntries: verifiedCount,
+          brokenAtSequence: row.sequenceNumber,
+          chainVersion: row.chainVersion,
+          startSequence,
+          endSequence,
+          predecessorSequence,
+          predecessorHash,
+        };
+      }
+
+      const expectedPreviousHash = previousEntryHash ?? GENESIS_HASH;
+      if (row.previousHash !== expectedPreviousHash) {
+        return {
+          valid: false,
+          status: "broken",
+          complete: false,
+          incompleteReason: null,
+          failureReason: "previous_hash_mismatch",
+          totalEntries: rows.length,
+          verifiedEntries: verifiedCount,
+          brokenAtSequence: row.sequenceNumber,
+          chainVersion: row.chainVersion,
+          startSequence,
+          endSequence,
+          predecessorSequence,
+          predecessorHash,
+        };
+      }
+    }
+
+    // Validate entryHash integrity
+    const entry: AuditChainEntry = {
+      sequenceNumber: row.sequenceNumber,
+      talosId: row.talosId,
+      method: row.method,
+      path: row.path,
+      statusCode: row.statusCode,
+      ipAddress: row.ipAddress,
+      createdAt: row.createdAt.toISOString(),
+    };
+
+    const recomputed = computeEntryHash(entry);
+    if (recomputed !== row.entryHash) {
+      return {
+        valid: false,
+        status: "broken",
+        complete: false,
+        incompleteReason: null,
+        failureReason: "entry_hash_mismatch",
+        totalEntries: rows.length,
+        verifiedEntries: verifiedCount,
+        brokenAtSequence: row.sequenceNumber,
+        chainVersion: row.chainVersion,
+        startSequence,
+        endSequence,
+        predecessorSequence,
+        predecessorHash,
+      };
+    }
+
+    previousEntryHash = row.entryHash;
+    expectedSequence = row.sequenceNumber + 1;
+    lastTimestampMs = rowMs;
+    endSequence = row.sequenceNumber;
+    lastChainVersion = row.chainVersion;
+    verifiedCount++;
+  }
+
+  if (missingPredecessor) {
+    return {
+      valid: false,
+      status: "incomplete",
+      complete: false,
+      incompleteReason: "missing_predecessor",
+      failureReason: "missing_predecessor",
+      totalEntries: rows.length,
+      verifiedEntries: verifiedCount,
+      brokenAtSequence: null,
+      chainVersion: lastChainVersion,
+      startSequence,
+      endSequence,
+      predecessorSequence,
+      predecessorHash,
+    };
+  }
+
+  if (options.truncated) {
+    return {
+      valid: false,
+      status: "incomplete",
+      complete: false,
+      incompleteReason: "truncated_range",
+      failureReason: "truncated_range",
+      totalEntries: rows.length,
+      verifiedEntries: verifiedCount,
+      brokenAtSequence: null,
+      chainVersion: lastChainVersion,
+      startSequence,
+      endSequence,
+      predecessorSequence,
+      predecessorHash,
+    };
+  }
+
+  return {
+    valid: true,
+    status: "valid",
+    complete: true,
+    incompleteReason: null,
+    failureReason: null,
+    totalEntries: rows.length,
+    verifiedEntries: verifiedCount,
+    brokenAtSequence: null,
+    chainVersion: lastChainVersion ?? rows[rows.length - 1].chainVersion,
+    startSequence,
+    endSequence,
+    predecessorSequence,
+    predecessorHash,
+  };
+}
 
 /**
  * Verify a sequence of audit log entries against the hash chain from genesis.
@@ -225,7 +688,7 @@ export type ChainRow = {
  * as "incomplete" so operators can distinguish missing evidence from
  * contradictory hashes, which are reported as "mismatch".
  */
-export function verifyChain(rows: ChainRow[]): ChainVerificationResult {
+export function verifyChain(rows: AuditChainRow[]): ChainVerificationResult {
   if (rows.length === 0) {
     return {
       valid: true,
@@ -1180,3 +1643,77 @@ export function verifyAuditCheckpointBundle(
   };
 }
 
+// ─── Audit export filenames ───────────────────────────────────────────────────
+
+/** Supported operator export formats for the admin audit log. */
+export const AUDIT_EXPORT_FORMATS = ["json", "csv"] as const;
+
+export type AuditExportFormat = (typeof AUDIT_EXPORT_FORMATS)[number];
+
+/** Maximum length of an identifier segment embedded in an export filename. */
+export const MAX_AUDIT_FILENAME_SEGMENT_LENGTH = 64;
+
+/** Maximum total length of a generated export filename. */
+export const MAX_AUDIT_EXPORT_FILENAME_LENGTH = 128;
+
+const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+/**
+ * Normalize an identifier for use in an export filename. Only bounded ASCII
+ * `[A-Za-z0-9_-]` identifiers (not starting with `-`/`_`) are accepted and
+ * lowercased; anything else (Unicode, quotes, separators, CR/LF, path
+ * traversal, oversized input) returns null so untrusted actor text never
+ * reaches a `Content-Disposition` header.
+ */
+export function sanitizeAuditExportIdentifier(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const value = raw.trim();
+  if (!value || value.length > MAX_AUDIT_FILENAME_SEGMENT_LENGTH) return null;
+  if (!SAFE_IDENTIFIER_RE.test(value)) return null;
+  return value.toLowerCase();
+}
+
+function formatFilenameTimestamp(d: Date): string {
+  return d.toISOString().replace(/\.\d{3}Z$/, "Z").replace(/[-:]/g, "");
+}
+
+/**
+ * Build a bounded, header-safe export filename:
+ * `audit-logs-<id|all|filtered>[-YYYYMMDDTHHMMSSZ].<format>`.
+ *
+ * A missing identifier yields `all`; an unsafe one yields `filtered` (or
+ * throws in `strict` mode). An invalid timestamp is omitted (or throws in
+ * `strict` mode).
+ */
+export function buildAuditExportFilename(options: {
+  talosId?: string | null;
+  format?: AuditExportFormat;
+  exportedAt?: Date | string | null;
+  strict?: boolean;
+}): string {
+  const format = options.format ?? "json";
+  const rawId = options.talosId;
+
+  let segment = "all";
+  if (rawId !== undefined && rawId !== null && rawId !== "") {
+    const safe = sanitizeAuditExportIdentifier(rawId);
+    if (safe === null) {
+      if (options.strict) throw new Error("Invalid audit export identifier");
+      segment = "filtered";
+    } else {
+      segment = safe;
+    }
+  }
+
+  let timestamp = "";
+  if (options.exportedAt !== undefined && options.exportedAt !== null) {
+    const d = options.exportedAt instanceof Date ? options.exportedAt : new Date(options.exportedAt);
+    if (Number.isNaN(d.getTime())) {
+      if (options.strict) throw new Error("Invalid audit export timestamp");
+    } else {
+      timestamp = `-${formatFilenameTimestamp(d)}`;
+    }
+  }
+
+  return `audit-logs-${segment}${timestamp}.${format}`.slice(0, MAX_AUDIT_EXPORT_FILENAME_LENGTH);
+}
