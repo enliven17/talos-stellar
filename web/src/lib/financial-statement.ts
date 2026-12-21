@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 
-export const FINANCIAL_STATEMENT_SCHEMA_VERSION = "1.0.0";
+export const FINANCIAL_STATEMENT_SCHEMA_VERSION = "2.0.0";
+/** Statement amounts are exact USDC strings at seven-decimal (stroop) precision. */
+export const FINANCIAL_STATEMENT_AMOUNT_DECIMALS = 7;
 export const FINANCIAL_STATEMENT_SOURCE_POLICY_VERSION = "financial-statement/v1";
 export const FINANCIAL_STATEMENT_MAX_ROWS = 10_000;
 export const FINANCIAL_STATEMENT_CSV_HEADER =
-  "timestamp,category,direction,counterparty,description,amount_usdc,status,network,bound,transaction_hash";
+  "timestamp,category,direction,counterparty,description,amount_usdc_7dp,status,network,bound,transaction_hash";
 
 export type FinancialStatementCategory = "revenue" | "approval" | "distribution";
 export type FinancialStatementDirection = "credit" | "debit" | "neutral";
@@ -61,7 +63,7 @@ export interface FinancialStatementInput {
   maxRows?: number;
 }
 
-const SCALE = BigInt(1_000_000);
+const SCALE = BigInt(10_000_000);
 
 function stringValue(value: unknown): string | null {
   if (typeof value === "string") {
@@ -84,10 +86,10 @@ function timestampValue(value: unknown): string | null {
 
 function parseScaledAmount(value: unknown): bigint | null {
   const raw = stringValue(value);
-  if (!raw || !/^[+-]?\d+(?:\.\d{1,6})?$/.test(raw)) return null;
+  if (!raw || !/^[+-]?\d+(?:\.\d{1,7})?$/.test(raw)) return null;
   const negative = raw.startsWith("-");
   const [whole, fraction = ""] = raw.replace(/^[+-]/, "").split(".");
-  const digits = `${whole}${fraction.padEnd(6, "0")}`;
+  const digits = `${whole}${fraction.padEnd(FINANCIAL_STATEMENT_AMOUNT_DECIMALS, "0")}`;
   const scaled = BigInt(digits);
   return negative ? -scaled : scaled;
 }
@@ -96,7 +98,7 @@ function formatScaledAmount(value: bigint): string {
   const negative = value < BigInt(0);
   const absolute = negative ? -value : value;
   const whole = absolute / SCALE;
-  const fraction = (absolute % SCALE).toString().padStart(6, "0");
+  const fraction = (absolute % SCALE).toString().padStart(FINANCIAL_STATEMENT_AMOUNT_DECIMALS, "0");
   return `${negative ? "-" : ""}${whole}.${fraction}`;
 }
 
