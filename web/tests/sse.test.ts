@@ -6,6 +6,10 @@ import { NextRequest } from "next/server";
 
 const mocks = vi.hoisted(() => {
   let _selectCallCount = 0;
+  // Optional overrides for the quota path (call index 2 = quota config select).
+  let _quotaConfigRows: unknown[] | null = null;
+  let _insertCount = 1;
+  let _insertError: Error | null = null;
 
   // Builds a chainable Drizzle query-builder mock that resolves to `result`
   // when awaited (the `.then` implementation makes it a thenable).
@@ -29,16 +33,22 @@ const mocks = vi.hoisted(() => {
     // Call 1 → owners query      → one owned TALOS so poll() actually runs
     // Call 2 → quota config      → empty → disabled safe fallback (no insert)
     // Call 3+ → poll queries     → no new approvals / activities
-    const result = n === 1 ? [{ id: "talos-abc" }] : [];
-    return makeSelectChain(result);
+    if (n === 1) return makeSelectChain([{ id: "talos-abc" }]);
+    if (n === 2 && _quotaConfigRows !== null) {
+      return makeSelectChain(_quotaConfigRows);
+    }
+    return makeSelectChain([]);
   });
 
-  // Quota upsert insert — returns a row with count=1 (only called when quota enabled)
+  // Quota upsert insert — returns a row with the configured count (only called
+  // when quota enforcement is enabled for sse_connections).
   const makeInsertChain = () => {
     const chain: Record<string, unknown> = {};
     chain.values = vi.fn(() => chain);
     chain.onConflictDoUpdate = vi.fn(() => chain);
-    chain.returning = vi.fn(() => Promise.resolve([{ count: 1 }]));
+    chain.returning = vi.fn(() =>
+      _insertError ? Promise.reject(_insertError) : Promise.resolve([{ count: _insertCount }]),
+    );
     return chain;
   };
   const dbInsert = vi.fn(() => makeInsertChain());
@@ -49,6 +59,9 @@ const mocks = vi.hoisted(() => {
     makeSelectChain,
     getSelectCallCount: () => _selectCallCount,
     resetSelectCallCount: () => { _selectCallCount = 0; },
+    setQuotaConfigRows: (rows: unknown[] | null) => { _quotaConfigRows = rows; },
+    setInsertCount: (n: number) => { _insertCount = n; },
+    setInsertError: (err: Error | null) => { _insertError = err; },
   };
 });
 
@@ -63,13 +76,41 @@ vi.mock("@/db/schema", () => ({
   tlsPatrons:    { talosId: "talosId", stellarPublicKey: "spk" },
   tlsApprovals:  { id: "id", talosId: "talosId", createdAt: "createdAt" },
   tlsActivities: { id: "id", talosId: "talosId", createdAt: "createdAt" },
+  tlsQuotaConfigs: {
+    talosId: "talosId",
+    resource: "resource",
+    maxCount: "maxCount",
+    windowSize: "windowSize",
+    enabled: "enabled",
+    notes: "notes",
+  },
+  tlsQuotaUsage: {
+    talosId: "talosId",
+    resource: "resource",
+    windowStart: "windowStart",
+    count: "count",
+    updatedAt: "updatedAt",
+  },
+  tlsQuotaScopeUsage: {
+    talosId: "talosId",
+    resource: "resource",
+    scope: "scope",
+    windowStart: "windowStart",
+    count: "count",
+    updatedAt: "updatedAt",
+  },
 }));
 
 vi.mock("drizzle-orm", () => ({
   desc:    vi.fn(),
   eq:      vi.fn(),
   or:      vi.fn(),
+  and:     vi.fn(),
   inArray: vi.fn(),
+  isNull:  vi.fn(),
+  sql:     vi.fn((strings: TemplateStringsArray, ...parts: unknown[]) =>
+    strings.reduce((acc: string, s: string, i: number) => acc + s + (parts[i] ?? ""), ""),
+  ),
 }));
 
 // ── Imports (after mocks) ────────────────────────────────────────────────────
@@ -79,8 +120,8 @@ import { getSseMetrics, __resetPool } from "@/lib/sse-pool";
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-function makeRequest(signal?: AbortSignal) {
-  return new NextRequest("http://localhost/api/events?wallet=GABC123", { signal });
+function makeRequest(signal?: AbortSignal, wallet = "GABC123") {
+  return new NextRequest(`http://localhost/api/events?wallet=${wallet}`, { signal });
 }
 
 // Flush pending microtasks so async ReadableStream.start() progresses.
@@ -94,6 +135,9 @@ describe("GET /api/events", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.resetSelectCallCount();
+    mocks.setQuotaConfigRows(null);
+    mocks.setInsertCount(1);
+    mocks.setInsertError(null);
     __resetPool(200);
   });
 
@@ -130,6 +174,60 @@ describe("GET /api/events", () => {
 
       // Abort the first two so the pool resets cleanly for subsequent tests.
       controllers.forEach((c) => c.abort());
+    });
+
+    it("counts global-cap rejections in the metrics snapshot", async () => {
+      __resetPool(1);
+
+      const c1 = new AbortController();
+      const r1 = await GET(makeRequest(c1.signal));
+      expect(r1.status).toBe(200);
+      expect(getSseMetrics().globalCapRejections).toBe(0);
+
+      // Pool is full — rejection must be attributed to the global cap.
+      const r2 = await GET(makeRequest());
+      expect(r2.status).toBe(503);
+      expect(getSseMetrics().globalCapRejections).toBe(1);
+      expect(getSseMetrics().perKeyCapRejections).toBe(0);
+
+      c1.abort();
+      await flushMicrotasks();
+    });
+
+    it("counts a rejection at a zero cap", async () => {
+      __resetPool(0);
+      const res = await GET(makeRequest());
+      expect(res.status).toBe(503);
+      expect(getSseMetrics().globalCapRejections).toBe(1);
+      expect(getSseMetrics().activeConnections).toBe(0);
+    });
+
+    it("counts per-key-cap rejections separately from global ones", async () => {
+      // Global cap is ample; each wallet may hold only one stream.
+      __resetPool(200, 1);
+
+      const c1 = new AbortController();
+      const r1 = await GET(makeRequest(c1.signal));
+      expect(r1.status).toBe(200);
+
+      // Same wallet again — per-key cap reached, global pool far from full.
+      const r2 = await GET(makeRequest(new AbortController().signal));
+      expect(r2.status).toBe(503);
+      expect(getSseMetrics().perKeyCapRejections).toBe(1);
+      expect(getSseMetrics().globalCapRejections).toBe(0);
+      expect(getSseMetrics().activeConnections).toBe(1);
+      expect(getSseMetrics().keysTracked).toBe(1);
+
+      // A different wallet is unaffected by the first key's cap.
+      const c3 = new AbortController();
+      const r3 = await GET(makeRequest(c3.signal, "GXYZ456"));
+      expect(r3.status).toBe(200);
+      expect(getSseMetrics().perKeyCapRejections).toBe(1);
+      expect(getSseMetrics().activeConnections).toBe(2);
+
+      c1.abort();
+      c3.abort();
+      await flushMicrotasks();
     });
 
     it("accepts a new connection after one is released", async () => {
@@ -204,6 +302,68 @@ describe("GET /api/events", () => {
     });
   });
 
+  // ── Per-key quota cap ───────────────────────────────────────────────────────
+
+  describe("per-key quota cap", () => {
+    // Platform-default quota config: sse_connections limited to 1 per hour.
+    const enabledPlatformRow = {
+      talosId: null,
+      resource: "sse_connections",
+      maxCount: 1,
+      windowSize: "hourly",
+      enabled: true,
+      notes: null,
+    };
+
+    it("counts quota-exceeded rejections separately from global-cap ones", async () => {
+      mocks.setQuotaConfigRows([enabledPlatformRow]);
+      mocks.setInsertCount(2); // used=2 > maxCount=1 → quota exceeded
+
+      const controller = new AbortController();
+      const res = await GET(makeRequest(controller.signal));
+      expect(res.status).toBe(200); // stream opens; quota is checked inside start()
+
+      await flushMicrotasks();
+
+      expect(getSseMetrics().perKeyCapRejections).toBe(1);
+      expect(getSseMetrics().globalCapRejections).toBe(0);
+      // The acquired slot is released when the quota rejection closes the stream.
+      expect(getSseMetrics().activeConnections).toBe(0);
+    });
+
+    it("does not count a quota within limits as a rejection", async () => {
+      mocks.setQuotaConfigRows([enabledPlatformRow]);
+      mocks.setInsertCount(1); // used=1 <= maxCount=1 → allowed
+
+      const controller = new AbortController();
+      await GET(makeRequest(controller.signal));
+      await flushMicrotasks();
+
+      expect(getSseMetrics().perKeyCapRejections).toBe(0);
+      expect(getSseMetrics().activeConnections).toBe(1);
+
+      controller.abort();
+      await flushMicrotasks();
+      expect(getSseMetrics().activeConnections).toBe(0);
+    });
+
+    it("fails open without counting a rejection when the quota store errors", async () => {
+      mocks.setQuotaConfigRows([enabledPlatformRow]);
+      mocks.setInsertError(new Error("quota store unreachable"));
+
+      const controller = new AbortController();
+      await GET(makeRequest(controller.signal));
+      await flushMicrotasks();
+
+      expect(getSseMetrics().perKeyCapRejections).toBe(0);
+      expect(getSseMetrics().activeConnections).toBe(1);
+
+      controller.abort();
+      await flushMicrotasks();
+      expect(getSseMetrics().activeConnections).toBe(0);
+    });
+  });
+
   // ── Metrics ────────────────────────────────────────────────────────────────
 
   describe("metrics", () => {
@@ -242,6 +402,22 @@ describe("GET /api/events", () => {
       expect(getSseMetrics().totalDbQueries - before).toBe(4);
 
       controller.abort();
+    });
+
+    it("resets rejection counters in __resetPool", async () => {
+      __resetPool(1);
+      const res = await GET(makeRequest());
+      expect(res.status).toBe(503);
+      expect(getSseMetrics().globalCapRejections).toBe(1);
+
+      __resetPool(200);
+      expect(getSseMetrics()).toEqual({
+        activeConnections: 0,
+        totalDbQueries: expect.any(Number),
+        keysTracked: 0,
+        globalCapRejections: 0,
+        perKeyCapRejections: 0,
+      });
     });
   });
 
