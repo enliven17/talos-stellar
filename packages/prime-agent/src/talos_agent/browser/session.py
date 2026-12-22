@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+from typing import Any
+from urllib.parse import urlparse
 
 from rich.console import Console
 from stagehand import Stagehand
@@ -50,12 +52,17 @@ CHROME_ARGS = [
 def _quiet_sea_server():
     try:
         import subprocess as _sp
+
         _orig_popen = _sp.Popen
 
         class _QuietPopen(_orig_popen):
             def __init__(self, *args, **kwargs):
                 cmd = args[0] if args else kwargs.get("args", [])
-                if isinstance(cmd, list) and len(cmd) == 1 and "stagehand" in str(cmd[0]).lower():
+                if (
+                    isinstance(cmd, list)
+                    and len(cmd) == 1
+                    and "stagehand" in str(cmd[0]).lower()
+                ):
                     kwargs["stdout"] = subprocess.DEVNULL
                     kwargs["stderr"] = subprocess.DEVNULL
                 super().__init__(*args, **kwargs)
@@ -63,6 +70,7 @@ def _quiet_sea_server():
         _sp.Popen = _QuietPopen
     except Exception:
         pass
+
 
 _quiet_sea_server()
 
@@ -76,13 +84,61 @@ MAX_RECONNECT_ATTEMPTS = 3
 _INIT_SEM = asyncio.Semaphore(1)
 
 
+def _session_cdp_url(session: Any) -> str | None:
+    """Extract the CDP websocket URL from a Stagehand session response."""
+    data = getattr(session, "data", None)
+    cdp_url = getattr(data, "cdp_url", None)
+    if not cdp_url and isinstance(data, dict):
+        cdp_url = data.get("cdpUrl") or data.get("cdp_url")
+    if isinstance(cdp_url, str) and cdp_url:
+        return cdp_url
+    return None
+
+
+def _navigate_final_url(response: Any) -> str:
+    """Extract the final page URL from a Stagehand navigate response."""
+    result = getattr(getattr(response, "data", None), "result", None)
+    if result is None and isinstance(response, dict):
+        data = response.get("data")
+        if isinstance(data, dict):
+            result = data.get("result")
+        else:
+            result = getattr(data, "result", None)
+    if isinstance(result, dict):
+        nested = result.get("response")
+        if isinstance(nested, dict):
+            url = nested.get("url")
+        else:
+            url = getattr(nested, "url", None)
+        if not (isinstance(url, str) and url):
+            url = result.get("url")
+        return url if isinstance(url, str) else ""
+    if result is not None:
+        nested = getattr(result, "response", None)
+        if isinstance(nested, dict):
+            url = nested.get("url")
+        else:
+            url = getattr(nested, "url", None)
+        if not (isinstance(url, str) and url):
+            url = getattr(result, "url", None)
+        return url if isinstance(url, str) else ""
+    return ""
+
+
 class BrowserSession:
     """Wrapper around Stagehand for local Chrome automation with reconnect."""
 
-    def __init__(self, client: Stagehand, session_id: str):
+    def __init__(
+        self,
+        client: Stagehand,
+        session_id: str,
+        cdp_url: str | None = None,
+    ):
         self._client = client
         self._session_id = session_id
         self._closed = False
+        self._cdp_url = cdp_url
+        self._current_url = ""
 
     @classmethod
     async def start(cls, *, model_api_key: str | None = None) -> BrowserSession:
@@ -97,20 +153,23 @@ class BrowserSession:
             )
             session = client.sessions.start(
                 model_name="gpt-4o",
-                browser={"type": "local", "launchOptions": {
-                    "headless": headless,
-                    "userDataDir": CHROME_PROFILE_DIR,
-                    "args": CHROME_ARGS,
-                }},
+                browser={
+                    "type": "local",
+                    "launchOptions": {
+                        "headless": headless,
+                        "userDataDir": CHROME_PROFILE_DIR,
+                        "args": CHROME_ARGS,
+                    },
+                },
             )
             session_id = session.id if hasattr(session, "id") else str(session)
-            return client, session_id
+            return client, session_id, _session_cdp_url(session)
 
         # Serialize across all agents: only one Stagehand() constructor runs at a
         # time so the binary download + rename never races.
         async with _INIT_SEM:
-            client, session_id = await asyncio.to_thread(_start)
-        return cls(client, session_id)
+            client, session_id, cdp_url = await asyncio.to_thread(_start)
+        return cls(client, session_id, cdp_url=cdp_url)
 
     async def reconnect(self) -> None:
         """Tear down old session and start a fresh one."""
@@ -125,6 +184,7 @@ class BrowserSession:
 
         for attempt in range(1, MAX_RECONNECT_ATTEMPTS + 1):
             try:
+
                 def _reconnect():
                     client = Stagehand(
                         server="local",
@@ -132,20 +192,27 @@ class BrowserSession:
                     )
                     session = client.sessions.start(
                         model_name="gpt-4o",
-                        browser={"type": "local", "launchOptions": {
-                            "headless": headless,
-                            "userDataDir": CHROME_PROFILE_DIR,
-                            "args": CHROME_ARGS,
-                        }},
+                        browser={
+                            "type": "local",
+                            "launchOptions": {
+                                "headless": headless,
+                                "userDataDir": CHROME_PROFILE_DIR,
+                                "args": CHROME_ARGS,
+                            },
+                        },
                     )
                     session_id = session.id if hasattr(session, "id") else str(session)
-                    return client, session_id
+                    return client, session_id, _session_cdp_url(session)
 
-                client, session_id = await asyncio.to_thread(_reconnect)
+                client, session_id, cdp_url = await asyncio.to_thread(_reconnect)
                 self._client = client
                 self._session_id = session_id
+                self._cdp_url = cdp_url
+                self._current_url = ""
                 self._closed = False
-                console.print(f"[green]Browser reconnected (attempt {attempt}).[/green]")
+                console.print(
+                    f"[green]Browser reconnected (attempt {attempt}).[/green]"
+                )
                 return
             except Exception as e:
                 console.print(f"[red]Reconnect attempt {attempt} failed: {e}[/red]")
@@ -167,18 +234,26 @@ class BrowserSession:
         """Get the CDP websocket URL from the Stagehand SEA server."""
         try:
             import httpx
+
             sea = self._client._sea_server
             if sea and sea.base_url:
                 r = httpx.get(f"{sea.base_url}/v1/sessions/{self._session_id}")
                 if r.status_code == 200:
                     data = r.json()
-                    return data.get("cdpUrl") or data.get("wsUrl") or data.get("debuggerUrl")
+                    return (
+                        data.get("cdpUrl")
+                        or data.get("wsUrl")
+                        or data.get("debuggerUrl")
+                    )
         except Exception:
             pass
         return None
 
     async def goto(self, url: str) -> None:
-        await asyncio.to_thread(self._client.sessions.navigate, self._session_id, url=url)
+        response = await asyncio.to_thread(
+            self._client.sessions.navigate, self._session_id, url=url
+        )
+        self._current_url = _navigate_final_url(response)
 
     async def act(self, instruction: str) -> str:
         result = await asyncio.to_thread(
@@ -186,7 +261,9 @@ class BrowserSession:
         )
         return str(result)
 
-    async def extract(self, instruction: str, schema: dict | None = None) -> dict | list:
+    async def extract(
+        self, instruction: str, schema: dict | None = None
+    ) -> dict | list:
         kwargs: dict = {"instruction": instruction}
         if schema:
             kwargs["schema"] = schema
@@ -201,8 +278,10 @@ class BrowserSession:
 
     async def keyboard_type(self, text: str) -> None:
         """Type text using Playwright keyboard (bypasses Stagehand LLM)."""
+
         def _type():
             from playwright.sync_api import sync_playwright
+
             cdp_url = self._get_cdp_url()
             if cdp_url:
                 pw = sync_playwright().start()
@@ -211,12 +290,15 @@ class BrowserSession:
                 page.keyboard.type(text, delay=30)
                 browser.close()
                 pw.stop()
+
         await asyncio.to_thread(_type)
 
     async def keyboard_press(self, key: str) -> None:
         """Press a key combo using Playwright keyboard (bypasses Stagehand LLM)."""
+
         def _press():
             from playwright.sync_api import sync_playwright
+
             cdp_url = self._get_cdp_url()
             if cdp_url:
                 pw = sync_playwright().start()
@@ -225,10 +307,43 @@ class BrowserSession:
                 page.keyboard.press(key)
                 browser.close()
                 pw.stop()
+
         await asyncio.to_thread(_press)
 
-    async def url(self) -> str:
+    def _query_cdp_page_url(self) -> str:
+        """Query the local CDP endpoint for the active page target URL."""
+        if not self._cdp_url:
+            return ""
+        try:
+            import httpx
+
+            parsed = urlparse(self._cdp_url)
+            if parsed.scheme not in ("ws", "wss") or not parsed.netloc:
+                return ""
+            scheme = "https" if parsed.scheme == "wss" else "http"
+            response = httpx.get(f"{scheme}://{parsed.netloc}/json/list", timeout=3.0)
+            if response.status_code != 200:
+                return ""
+            targets = response.json()
+            if not isinstance(targets, list):
+                return ""
+            for target in targets:
+                if isinstance(target, dict) and target.get("type") == "page":
+                    target_url = target.get("url")
+                    if isinstance(target_url, str) and target_url:
+                        return target_url
+        except Exception:
+            pass
         return ""
+
+    async def url(self) -> str:
+        """Return the current page URL, or "" if it cannot be determined."""
+        if self._cdp_url:
+            live_url = await asyncio.to_thread(self._query_cdp_page_url)
+            if live_url:
+                self._current_url = live_url
+                return live_url
+        return self._current_url
 
     async def close(self) -> dict:
         """End the Stagehand session. Idempotent and privacy-safe.
@@ -270,6 +385,7 @@ class BrowserSession:
             )
 
         self._session_id = ""
+        self._current_url = ""
         return {
             "status": "closed",
             "session_present": True,

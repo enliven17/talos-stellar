@@ -17,12 +17,14 @@ import { db } from "@/db";
 import { eq, and, lt, or, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { logger } from "@/lib/logger";
+import { redactSensitiveText } from "@/lib/redact";
 import {
   tlsWebhookSubscriptions,
   tlsWebhookDeliveries,
 } from "@/db/schema";
-import { signPayload } from "./signing";
+import { signPayloadWithKeyIds } from "./signing";
 import { resolveSigningSecrets } from "./rotation";
+import { isSubscriptionDestinationVerified } from "./verification";
 import {
   BACKOFF_BASE_MS,
   BACKOFF_MAX_MS,
@@ -30,8 +32,14 @@ import {
   DEFAULT_MAX_ATTEMPTS,
   DELIVERY_TIMEOUT_MS,
   MAX_PAYLOAD_BYTES,
+  MAX_RESPONSE_BYTES,
+  WEBHOOK_EVENT_HEADER,
+  WEBHOOK_KEY_ID_HEADER,
+  WEBHOOK_PAYLOAD_HASH_HEADER,
+  WEBHOOK_SIGNATURE_HEADER,
 } from "./config";
 import { isWebhookDeliveryEnabled } from "./config";
+import { safeFetch } from "@/lib/security/ssrf";
 
 // ─── Types ───────────────────────────────────────────────────────
 
@@ -85,24 +93,29 @@ export async function emitWebhookEvent(event: WebhookEvent): Promise<void> {
       .select({
         id: tlsWebhookSubscriptions.id,
         eventTypes: tlsWebhookSubscriptions.eventTypes,
+        destinationVerificationStatus: tlsWebhookSubscriptions.destinationVerificationStatus,
+        destinationVerifiedAt: tlsWebhookSubscriptions.destinationVerifiedAt,
+        destinationVerificationExpiresAt: tlsWebhookSubscriptions.destinationVerificationExpiresAt,
       })
       .from(tlsWebhookSubscriptions)
       .where(
         and(
           eq(tlsWebhookSubscriptions.talosId, event.talosId),
           eq(tlsWebhookSubscriptions.active, true),
+          eq(tlsWebhookSubscriptions.paused, false),
           sql`${event.type} = ANY(${tlsWebhookSubscriptions.eventTypes})`,
         ),
       );
 
-    if (subscriptions.length === 0) return;
+    const eligibleSubscriptions = subscriptions.filter(isSubscriptionDestinationVerified);
+    if (eligibleSubscriptions.length === 0) return;
 
     const payloadHash = createHash("sha256")
       .update(payloadJson)
       .digest("hex");
 
     // Create delivery records
-    const deliveries = subscriptions.map((sub) => ({
+    const deliveries = eligibleSubscriptions.map((sub) => ({
       subscriptionId: sub.id,
       eventType: event.type,
       // Store hash + event type and talos ID as reference for retry reconstruction
@@ -185,6 +198,7 @@ export async function attemptDelivery(
       maxAttempts: tlsWebhookDeliveries.maxAttempts,
       fencingToken: tlsWebhookDeliveries.fencingToken,
       payloadHash: tlsWebhookDeliveries.payloadHash,
+      eventType: tlsWebhookDeliveries.eventType,
     });
 
   if (!claimed) {
@@ -209,17 +223,31 @@ export async function attemptDelivery(
     return null;
   }
 
+  if (subscription.paused) {
+    await markDeliveryFailed(deliveryId, "subscription_paused", claimed.fencingToken);
+    return null;
+  }
+
+  // Re-check at attempt time: a destination may lose verification after the delivery was enqueued.
+  if (!isSubscriptionDestinationVerified(subscription)) {
+    await markDeliveryFailed(deliveryId, "destination_unverified", claimed.fencingToken);
+    return null;
+  }
+
   // For retries, we reconstruct the event payload from the stored payload
   // hash prefix. The full event payload is not persisted in the delivery
   // record (by design — no sensitive data in the delivery history).
   // If the prefix doesn't yield valid JSON, we return a minimal event stub.
   const payloadJson = reconstructPayload(claimed.payloadHash);
 
-  // Decrypt current (+ previous if rotation grace is active) and dual-sign
+  // Decrypt current (+ previous if rotation grace is active) and dual-sign with key IDs
   let signature: string;
+  let keyIdHeader: string;
   try {
-    const { secrets, signatureVersion } = resolveSigningSecrets(subscription);
-    signature = signPayload(payloadJson, secrets, signatureVersion);
+    const { keys, signatureVersion } = resolveSigningSecrets(subscription);
+    const signed = signPayloadWithKeyIds(payloadJson, keys, signatureVersion);
+    signature = signed.signature;
+    keyIdHeader = signed.keyIdHeader;
   } catch (err) {
     logger.error(
       { deliveryId, subscriptionId: subscription.id, err },
@@ -239,30 +267,24 @@ export async function attemptDelivery(
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), DELIVERY_TIMEOUT_MS);
 
-    const response = await fetch(subscription.url, {
+    const response = await safeFetch(subscription.url, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Webhook-Signature": signature,
-        "X-Webhook-Event": claimed.payloadHash.slice(0, 16), // event type hint
-        "User-Agent": "Talos-Webhook/1.0",
-      },
+      headers: buildDeliveryHeaders({
+        signature,
+        keyIdHeader,
+        eventType: claimed.eventType,
+        payloadHash: claimed.payloadHash,
+      }),
       body: payloadJson,
       signal: controller.signal,
     });
 
     clearTimeout(timeoutId);
     statusCode = response.status;
-    responseBody = await response.text().catch(() => null);
-
-    // Truncate response body for storage
-    if (responseBody && responseBody.length > 512) {
-      responseBody = responseBody.slice(0, 512) + "...";
-    }
+    responseBody = await readBoundedResponseBody(response, MAX_RESPONSE_BYTES).catch(() => null);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    // Redact sensitive info from errors
-    error = message.replace(/secret|token|key|auth|password/i, "[REDACTED]");
+    error = redactSensitiveText(message);
   }
 
   const durationMs = Date.now() - startTime;
@@ -363,6 +385,69 @@ export async function attemptDelivery(
 
 // ─── Helpers ─────────────────────────────────────────────────────
 
+/** Event type sent when a delivery row carries no usable event type. */
+const FALLBACK_EVENT_TYPE = "webhook_retry";
+
+/**
+ * Resolve the event type for the `X-Webhook-Event` header.
+ *
+ * The delivery row's `event_type` column is authoritative. Older or partial
+ * rows fall back to the `<sha256>:<event_type>@<talos_id>` reference kept in
+ * `payload_hash`. The result is restricted to printable ASCII without spaces
+ * so it can never split or inject a header line.
+ */
+export function resolveDeliveryEventType(
+  eventType: string | null | undefined,
+  payloadHash: string,
+): string {
+  const clean = (value: string | null | undefined): string =>
+    typeof value === "string" ? value.replace(/[^\x21-\x7e]/g, "") : "";
+
+  const direct = clean(eventType);
+  if (direct) return direct;
+
+  const colonIndex = payloadHash.indexOf(":");
+  if (colonIndex > 0) {
+    const reference = payloadHash.slice(colonIndex + 1);
+    const atIndex = reference.indexOf("@");
+    if (atIndex > 0) {
+      const fromReference = clean(reference.slice(0, atIndex));
+      if (fromReference) return fromReference;
+    }
+  }
+
+  return FALLBACK_EVENT_TYPE;
+}
+
+/**
+ * Build the outgoing request headers for one delivery attempt.
+ *
+ * `X-Webhook-Event` is the event type. The payload hash lives in the separate
+ * `X-Webhook-Payload-Hash` header and is omitted when the stored value does not
+ * start with a SHA-256 hex digest (legacy rows).
+ */
+export function buildDeliveryHeaders(input: {
+  signature: string;
+  keyIdHeader: string;
+  eventType: string | null | undefined;
+  payloadHash: string;
+}): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    [WEBHOOK_SIGNATURE_HEADER]: input.signature,
+    [WEBHOOK_KEY_ID_HEADER]: input.keyIdHeader,
+    [WEBHOOK_EVENT_HEADER]: resolveDeliveryEventType(input.eventType, input.payloadHash),
+    "User-Agent": "Talos-Webhook/1.0",
+  };
+
+  const hashPrefix = /^[a-f0-9]{16}/.exec(input.payloadHash)?.[0];
+  if (hashPrefix) {
+    headers[WEBHOOK_PAYLOAD_HASH_HEADER] = hashPrefix;
+  }
+
+  return headers;
+}
+
 async function markDeliveryFailed(
   deliveryId: string,
   error: string,
@@ -433,4 +518,65 @@ function reconstructPayload(payloadHash: string): string {
   }
 
   return JSON.stringify({ event: "webhook_retry" });
+}
+
+/**
+ * Reads at most maxBytes from a Response body stream.
+ *
+ * If the response body exceeds maxBytes, reading is halted, the stream is cancelled,
+ * and the captured prefix is returned with a trailing ellipsis indicator "...".
+ * If the response body is empty or absent, returns null.
+ */
+export async function readBoundedResponseBody(
+  response: Response,
+  maxBytes: number = MAX_RESPONSE_BYTES,
+): Promise<string | null> {
+  if (!response.body) {
+    const text = await response.text().catch(() => "");
+    if (!text) return null;
+    const buf = Buffer.from(text, "utf8");
+    if (buf.byteLength > maxBytes) {
+      return buf.subarray(0, maxBytes).toString("utf8") + "...";
+    }
+    return text;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  let truncated = false;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        if (totalBytes + value.byteLength > maxBytes) {
+          const needed = maxBytes - totalBytes;
+          if (needed > 0) {
+            chunks.push(value.subarray(0, needed));
+            totalBytes += needed;
+          }
+          truncated = true;
+          await reader.cancel("response_body_limit_exceeded").catch(() => {});
+          break;
+        } else {
+          chunks.push(value);
+          totalBytes += value.byteLength;
+        }
+      }
+    }
+  } catch {
+    // If stream reading fails or is cancelled, preserve whatever was captured
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (totalBytes === 0 && !truncated) {
+    return null;
+  }
+
+  const fullBuffer = Buffer.concat(chunks, totalBytes);
+  const text = fullBuffer.toString("utf8");
+  return truncated ? text + "..." : text;
 }

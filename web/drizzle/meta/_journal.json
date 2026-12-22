@@ -82,57 +82,127 @@
     {
       "idx": 11,
       "version": "7",
+      "when": 1753340400000,
+      "tag": "0010_retired_agent_preservation",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
       "when": 1753383600000,
       "tag": "0011_add_jobs_idempotency_key",
       "breakpoints": true
     },
     {
-      "idx": 12,
+      "idx": 13,
       "version": "7",
       "when": 1753470000000,
       "tag": "0012_add_job_leases",
       "breakpoints": true
     },
     {
-      "idx": 13,
+      "idx": 14,
+      "version": "7",
+      "when": 1753513200000,
+      "tag": "0013_add_backup_runs",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
       "version": "7",
       "when": 1753556400000,
       "tag": "0013_add_dividend_idempotency",
       "breakpoints": true
     },
     {
-      "idx": 14,
+      "idx": 16,
+      "version": "7",
+      "when": 1753599600000,
+      "tag": "0013_add_stellar_tx_records",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
       "version": "7",
       "when": 1753642800000,
       "tag": "0014_add_agent_lifecycle",
       "breakpoints": true
     },
     {
-      "idx": 15,
+      "idx": 18,
       "version": "7",
       "when": 1753729200000,
       "tag": "0015_add_consumed_nonces",
       "breakpoints": true
     },
     {
-      "idx": 16,
+      "idx": 19,
+      "version": "7",
+      "when": 1753772400000,
+      "tag": "0016_add_outbox_events",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
       "version": "7",
       "when": 1753815600000,
       "tag": "0017_add_scoped_api_keys",
       "breakpoints": true
     },
     {
-      "idx": 17,
+      "idx": 21,
       "version": "7",
       "when": 1753902000000,
       "tag": "0019_webhook_secret_rotation",
       "breakpoints": true
     },
     {
-      "idx": 18,
+      "idx": 22,
       "version": "7",
       "when": 1753988400000,
       "tag": "0020_add_commerce_job_progress",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1792200000000,
+      "tag": "0021_add_leaderboard_aggregates",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1754074800000,
+      "tag": "0021_add_marketplace_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1754161200000,
+      "tag": "0022_add_buyback_requests",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1754247600000,
+      "tag": "0023_add_reconciler_network_passphrase",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1754334000000,
+      "tag": "0023_add_outbox_deliveries",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1766092800000,
+      "tag": "0025_playbook_purchase_replay_protection",
       "breakpoints": true
     }
   ]

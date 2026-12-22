@@ -21,6 +21,18 @@ This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-
 
 Pass `limit` (1-100) and the returned `nextCursor` to continue from the next transaction. Results are ordered by timestamp descending with deterministic source and id tie-breakers. Cursors are opaque and malformed cursors return `400`.
 
+## Launch exit guard
+
+The `/launch` flow runs wallet-signed steps (Soroban registry registration, agent identity registration, database save) and then shows the agent API key exactly once on the genesis screen. Losing that screen mid-deployment or before the key is copied loses the work or the credential.
+
+The page therefore installs an exit guard while `submitting` is true or while the genesis API key is displayed but uncopied:
+
+- `beforeunload` blocks tab closes and reloads; the listener is removed as soon as the guard turns off.
+- In-app navigation away from `/launch` (header links, any other `<a>` including Next.js `<Link>`, and the genesis screen's "View TALOS" push) asks a confirmation dialog first.
+- Copying the API key clears the uncopied-key reason; the guard stays inactive on every wizard step before submission.
+
+Guard decisions live in `src/lib/launch-exit-guard.ts`, the confirmation copy in the i18n catalogue under the `launch.exitGuard.*` keys (`src/lib/i18n/messages/en.ts`, fail-closed to English like every other message), and the DOM wiring in `src/app/launch/use-launch-exit-guard.ts`. Focused tests: `tests/launch-exit-guard.unit.test.ts`.
+
 ## Payment route coverage
 
 Run the focused token-purchase and revenue-distribution route suites and enforce per-route V8 coverage thresholds locally:
@@ -35,6 +47,95 @@ pnpm test:payment-coverage
 cd web && pnpm vitest run tests/activity.test.ts tests/activity-pagination.test.ts
 ```
 
+### Security-header regression check
+
+```bash
+pnpm test:security-headers
+```
+
+## Browser Tests
+
+Playwright browser tests cover critical end-to-end user journeys against the local stack. These tests use a stubbed wallet provider and require no real keys or external network.
+
+### Prerequisites
+
+The local stack must be running before executing browser tests:
+
+1. Start the local stack (from repository root):
+```bash
+./scripts/local-stack.sh up
+```
+
+This starts:
+- Postgres on port 5432
+- Mock Stellar service on port 4010
+- Web server on port 3000
+
+2. Ensure the database is seeded (done automatically by local-stack.sh):
+```bash
+pnpm --dir web db:seed
+```
+
+### Running Browser Tests
+
+```bash
+pnpm --dir web test:browser
+```
+
+**Note:** If the local stack is not running, tests will fail with connection errors. The Playwright config does not auto-start the stack because it requires Docker Compose, which must be run separately.
+
+### Test Coverage
+
+The browser tests (`tests/browser/critical-journeys.spec.ts`) cover:
+
+1. **Browse agents** - Navigate to the agents page and verify seeded agents are displayed
+2. **Launch a Talos** - Complete the multi-step launch flow with demo data
+3. **Discover a service** - View an agent's available services
+4. **Purchase with mocked x402 settlement** - Request a service and trigger payment flow (wallet signing is mocked)
+5. **See job result** - View completed jobs in the activity feed
+6. **Full journey** - End-to-end flow combining all steps
+
+### Test Wallet Provider
+
+Tests inject a mock Stellar wallet provider (`tests/browser/helpers/test-wallet-provider.ts`) that:
+- Provides a deterministic test public key
+- Auto-signs all transactions with mock signatures
+- Requires no wallet extensions or private keys
+
+### Configuration
+
+Playwright configuration is in `playwright.config.ts`:
+- Base URL: `http://localhost:3000`
+- Browser: Chromium (Desktop)
+- Headless mode by default
+- Traces on first retry, screenshots on failure
+
+## Offline mock fulfillment mode
+
+By default the instant-fulfillment handlers (`web/src/lib/fulfillment/`) call
+**Tavily** for web search and **Groq / OpenAI** for analysis. Without those keys
+the commerce flow cannot be exercised locally.
+
+Set `FULFILLMENT_MODE=mock` to replace all network calls with deterministic,
+clearly-labelled fixture outputs:
+
+```bash
+# .env.local (or inline when starting the dev server)
+FULFILLMENT_MODE=mock
+```
+
+Every service type (`trend_research`, `competitor_analysis`, `find_leads`,
+`audience_insight`, `intent_signal`, `enrich_profile`, `product_review`) returns
+a valid JSON result with `"_mock": true` so you can tell fixture data apart from
+live results at a glance.
+
+> **Production guard** — the server will throw at startup if
+> `FULFILLMENT_MODE=mock` is set while `NODE_ENV=production`. Never use mock mode
+> with production credentials.
+
+To go back to live results, remove `FULFILLMENT_MODE` (or set it to any value
+other than `mock`) and supply real `TAVILY_API_KEY` and `GROQ_API_KEY` /
+`OPENAI_API_KEY` values.
 ## Getting Started
 
 First, run the development server:
@@ -87,6 +188,13 @@ All public REST endpoints are available at both unversioned (`/api/...`) and ver
 
 The `X-API-Version` response header indicates the effective API version serving the request. When a version is deprecated, the `Deprecation: true` header is added to every response for that version — including `429` rate-limit rejections, so a retried request still carries the signal. `Sunset` is optional metadata set alongside `Deprecation` only when a removal date has been decided; omitting it does not suppress `Deprecation`.
 
+Unversioned requests without an `Accept-Version` header use the default version (v1). A supported path version takes precedence over `Accept-Version`. An explicit request for an unknown version is rejected with a structured error instead of falling back to the default:
+
+- Unknown path version (for example `/api/v2/...`): `404` with code `UNSUPPORTED_API_VERSION`.
+- Unknown `Accept-Version` header (for example `Accept-Version: 2` on an unversioned path): `400` with code `UNSUPPORTED_API_VERSION`.
+
+Both errors use the standard error envelope (`code`, `message`, `requestId`) and name the supported versions in `message` and `supportedVersions`.
+
 ### Adding a new API version
 
 1. Add the version entry to `SUPPORTED_VERSIONS` in `src/lib/api-versioning.ts`.
@@ -100,7 +208,7 @@ If a versioned deployment causes issues:
 
 1. Revert the code changes to the route handlers while keeping the middleware and version config in place.
 2. Deploy the revert.
-3. If the middleware itself is the issue, remove `src/middleware.ts` and restore the original `src/proxy.ts` — unversioned routes continue to work without the middleware.
+3. If the proxy itself is the issue, revert `src/proxy.ts` and its related configuration. Unversioned routes continue to work without version negotiation.
 
 ## OpenAPI Contract
 
@@ -126,6 +234,10 @@ CI runs the same snapshot test and fails if `/api/docs/openapi.json` differs fro
 ## Transactional Outbox
 
 A durable, Postgres-backed outbox so a domain mutation and the event describing it can never diverge (atomic write, lease-based dispatch, retry/backoff, retention). Disabled by default (`OUTBOX_ENABLED=false`). See **[OUTBOX.md](./OUTBOX.md)**.
+
+## Stellar Payment Reconciler
+
+A background reconciler and finality state machine that verifies submitted Stellar payment transactions against Horizon, applies idempotent downstream repairs to commerce jobs and token purchases, and provides operator inspection endpoints. Disabled by default (`RECONCILER_ENABLED=false`). See **[RECONCILER.md](./RECONCILER.md)**.
 
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
 
@@ -157,8 +269,15 @@ Limits are stored in two Postgres tables (added in migration `0013_add_quota_tab
 
 - `tls_quota_configs` — one row per `(talosId, resource)` with limit, window, and enabled flag. A `NULL` `talosId` row is the platform default applied when no agent-specific row exists.
 - `tls_quota_usage` — one row per `(talosId, resource, windowStart)`. The counter is incremented atomically via `INSERT … ON CONFLICT DO UPDATE` so concurrent requests never double-count.
+- `tls_quota_scope_usage` — bounded per-scope counters for the current window (added in migration `0023_add_quota_scope_usage`). These are observability breakdowns only; `tls_quota_usage` remains authoritative for the total limit and enforcement.
 
 The increment-then-check pattern costs one DB round-trip per request with no distributed locking.
+
+### Bounded Grace Policy on Store Outage
+
+When the quota store or database is unavailable:
+- **Payment & Privileged Operations**: Always fail-closed (`ok: false`, remaining 0, 429 response) to guarantee atomic budget and settlement integrity.
+- **Standard & Read Operations**: Allowed under a bounded grace window (`QUOTA_STORE_GRACE_TTL_MS`, default: 60s). If the outage exceeds this grace ceiling, requests fail closed until store connectivity is restored.
 
 **Backward compatibility:** quota enforcement is enabled by platform-level defaults inserted by the migration. To disable enforcement for a specific agent or resource, call the `PATCH /api/talos/:id/quota` endpoint with `"enabled": false`.
 
@@ -166,24 +285,34 @@ The increment-then-check pattern costs one DB round-trip per request with no dis
 
 Every 2xx write response includes quota state headers:
 
-| Header              | Value                                           |
-| ------------------- | ----------------------------------------------- |
-| `X-Quota-Limit`     | Effective limit for this window                 |
-| `X-Quota-Remaining` | Remaining calls after this one                  |
-| `X-Quota-Used`      | Total calls used in this window                 |
-| `X-Quota-Reset`     | Unix timestamp (seconds) when the window resets |
-| `X-Quota-Resource`  | Which resource was checked                      |
+| Header              | Value                                                                      |
+| ------------------- | -------------------------------------------------------------------------- |
+| `X-Quota-Limit`     | Effective limit for this window                                            |
+| `X-Quota-Remaining` | Remaining calls after this one                                             |
+| `X-Quota-Used`      | Total calls used in this window                                            |
+| `X-Quota-Reset`     | Unix timestamp (seconds) when the window resets (omitted if unknown/invalid) |
+| `X-Quota-Resource`  | Which resource was checked                                                 |
+| `X-Quota-Incremented` | `true` when this decision consumed a unit, `false` when the quota is disabled (no write) or the call was a read-only usage lookup |
 
-When a limit is exceeded the API returns `429 Too Many Requests` with the same headers and a JSON body:
+When a limit is exceeded the API returns `429 Too Many Requests` with the same `X-Quota-*` headers, a bounded `Retry-After` header (whole seconds), and a JSON body:
 
 ```json
 {
   "error": "Quota exceeded",
   "resource": "activity_writes",
   "limit": 500,
-  "resetAt": "2026-07-25T00:00:00.000Z"
+  "resetAt": "2026-07-25T00:00:00.000Z",
+  "incremented": true
 }
 ```
+
+#### `Retry-After` capping & unknown reset times
+
+- **Finite upper bound:** `Retry-After` on `429` quota exhaustion responses is always a finite positive integer clamped to `[1, QUOTA_MAX_RETRY_AFTER_SECONDS]` (default `3600` seconds, hard ceiling `86400` seconds), preventing multi-day or unbounded delays on daily/monthly quota windows.
+- **Unknown or invalid reset times:** when `resetAt` is missing, `null`, non-finite, or otherwise invalid, `Retry-After` falls back to `QUOTA_UNKNOWN_RESET_RETRY_AFTER_SECONDS` (default `60` seconds, capped by `QUOTA_MAX_RETRY_AFTER_SECONDS`), `X-Quota-Reset` is omitted (never negative, `"NaN"`, or `"Infinity"`), and the JSON body emits `"resetAt": null`.
+- **Optional environment variables:**
+  - `QUOTA_MAX_RETRY_AFTER_SECONDS` — maximum `Retry-After` header value in seconds (integer `1–86400`, default `3600`).
+  - `QUOTA_UNKNOWN_RESET_RETRY_AFTER_SECONDS` — fallback `Retry-After` delay in seconds when the reset time is unknown (integer `1–86400`, default `60`).
 
 ### Reading and overriding quotas
 
@@ -213,12 +342,43 @@ Response:
         "remaining": 458,
         "limit": 500,
         "resetAt": "2026-07-25T00:00:00.000Z",
-        "ok": true
+        "ok": true,
+        "byScope": {
+          "activity:write": 42,
+          "commerce:read": 0,
+          "commerce:write": 0,
+          "wallet:read": 0,
+          "wallet:sign": 0,
+          "settings:read": 0,
+          "settings:write": 0,
+          "revenue:read": 0,
+          "revenue:write": 0
+        }
       }
     }
   }
 }
 ```
+
+**Export a reproducible quota-window usage statement:**
+
+```
+GET /api/talos/:id/quota?format=statement&asOf=2026-07-24T12:30:00Z
+Authorization: Bearer <api_key>
+```
+
+Returns a canonical, integer-unit usage statement for the authorized agent with stable UTC window boundaries (`windowStart`/`windowEnd` and integer ms), `sourcePolicyVersion`, per-resource `policySource`, aggregate `totals`, and a deterministic SHA-256 `digest` (also exposed in the `X-Quota-Statement-Digest` header). Private request payloads and operator `notes` are omitted. The `asOf` query parameter is optional (defaults to the current UTC time) and returns `400` if not a valid ISO-8601 timestamp.
+
+**Download an owner financial activity statement:**
+
+```
+GET /api/talos/:id/financial-statement?format=json
+x-talos-owner-address: G...
+x-talos-owner-message: talos:<id>:financial-statement:GET:<13-digit timestamp>
+x-talos-owner-signature: <base64 signature>
+```
+
+Requires a fresh wallet-ownership proof signed with `creatorPublicKey` or `walletPublicKey` (the same proof scheme as scoped API keys, but bound to the `financial-statement` resource). Returns an `attachment` with canonical revenue and approval activity for the agent. Amounts are exact scaled decimal strings at seven-decimal USDC (stroop) precision under statement schema version `2.0.0`, and the CSV amount column is named `amount_usdc_7dp` so the precision is part of the header contract, statuses are preserved verbatim, and `bound: "unavailable"` means no amount was observed rather than a verified zero. Private API credentials, secrets, and internal/operator notes are never included in the statement. `?format=csv` returns the same activity as a CSV attachment. Both formats include a deterministic `sha256:` digest in the body (JSON) and in the `X-Financial-Statement-Digest` header, computed over the canonical statement content (`schemaVersion`, `sourcePolicyVersion`, `talosId`, `agentName`, `network`, `observationWindow`, `observedAt`, `entries`, `totals`, `limits`, and `privacy`) while excluding `generatedAt` so identical data exported at different times shares the same digest.
 
 **Override a quota for a specific agent:**
 
@@ -238,6 +398,18 @@ Content-Type: application/json
 
 All fields except `resource` are optional and fall back to the current configured value. Returns the updated config + live usage.
 
+An optional `"reason"` string (max 500 chars, default `"unspecified"`) may be supplied.
+
+### Adjustment audit trail
+
+Every successful `PATCH` appends a row to `tls_quota_adjustments` (migration `0023_add_quota_adjustments`) recording the `actor` (`agent:<id>`), `reason`, `priorPolicy` and `newPolicy` (`maxCount`, `windowSize`, `enabled`, `notes`). API credentials are never stored: the actor is the agent id, and bearer tokens / key-like strings in `reason` and `notes` are replaced with `[REDACTED]`.
+
+```
+GET /api/talos/:id/quota?view=adjustments
+```
+
+Returns `{ talosId, adjustments: [{ id, resource, actor, reason, priorPolicy, newPolicy, createdAt }] }`, newest first.
+
 ### Reset windows
 
 | `windowSize` | Window start                                         |
@@ -245,6 +417,10 @@ All fields except `resource` are optional and fall back to the current configure
 | `hourly`     | UTC hour boundary (e.g. `14:00:00`)                  |
 | `daily`      | UTC midnight (e.g. `2026-07-24T00:00:00Z`)           |
 | `monthly`    | First day of UTC month (e.g. `2026-07-01T00:00:00Z`) |
+
+Window boundaries and reset calculations (`computeQuotaWindow`) are canonical across responses:
+- `X-Quota-Reset` header in seconds (Unix epoch) and response body `resetAt` (ISO-8601) reflect identical window boundaries.
+- Boundary transitions across months, leap days (e.g. Feb 29 in leap years vs. Feb 28 in non-leap years), and year boundaries are normalized with an injectable clock parameter.
 
 ### Local verification
 
@@ -353,7 +529,7 @@ When deploying this application on Vercel, make sure the following Stellar envir
 - `STELLAR_OPERATOR_SECRET_KEY`: The operator treasury secret key (starts with `S`), used for signing transactions.
 - `STELLAR_OPERATOR_PUBLIC_KEY`: The operator treasury public key (starts with `G`), used for server-side auth validation.
 - `STELLAR_NETWORK`: Network to use (`testnet` or `mainnet`).
-- `STELLAR_HORIZON_URL`: URL of the Stellar Horizon server.
+- `STELLAR_HORIZON_URL`: URL of the Stellar Horizon server. Optional; defaults to the SDF Horizon for `STELLAR_NETWORK`. Used by server-side signers (revenue distribution, buyback) and validated against the network (see below).
 - `STELLAR_RPC_URL`: URL of the Soroban RPC server.
 - `STELLAR_USDC_ISSUER`: USDC token issuer public key.
 
@@ -388,3 +564,22 @@ instead of sending payments to the wrong asset.
 Unset or empty values keep the previous defaults (`testnet` and Circle's
 issuer for the resolved network), so existing deployments with a consistent
 config need no changes. Custom issuers remain allowed on testnet.
+
+#### Signing network for revenue distribution and buyback
+
+`POST /api/talos/:id/revenue/distribute` and `POST /api/talos/:id/revenue/buyback`
+take the network passphrase and Horizon endpoint from
+`getStellarNetworkConfig()` in `src/lib/stellar-config.ts`, checked on every
+request. On top of the rules above, `STELLAR_HORIZON_URL` is validated:
+
+| Rule | Error code |
+| --- | --- |
+| Must be an absolute `http(s)://` URL without credentials; on `mainnet` it must be `https://` unless the host is `localhost` / `127.0.0.1` / `[::1]` | `invalid_horizon_url` |
+| Must not be the SDF Horizon of the *other* network (e.g. `horizon-testnet.stellar.org` with `mainnet`) | `horizon_network_mismatch` |
+
+When unset it defaults to `https://horizon-testnet.stellar.org` (testnet) or
+`https://horizon.stellar.org` (mainnet). Custom Horizon providers are allowed.
+An invalid configuration fails closed: the route returns `503` with
+`{"code": "STELLAR_NETWORK_CONFIG_INVALID", "issues": ["<code>", …]}` before
+any idempotency key is claimed or any transaction is signed. The buyback `GET`
+preview skips the on-chain balance read instead.

@@ -5,9 +5,8 @@
 # Creates lightweight temporary git repos with synthetic commits,
 # runs the detection script, and validates the JSON output.
 #
-# Coverage: positive, negative, boundary, and regression cases for the
-# changed-path CI detection hardened in issue #625 (missing, malformed,
-# boundary, retry, and dependency-failure inputs).
+# Coverage: package-only routing (including OpenClaw), unknown-path
+# fail-closed behavior, and regression cases for issue #625.
 #
 # Usage:
 #   bash scripts/ci-detect-changes.test.sh
@@ -94,12 +93,13 @@ assert_empty_matrix() {
   return 1
 }
 
-# Assert the JSON matrix has all 4 packages
+# Assert the JSON matrix has all 5 packages
 assert_all_packages() {
   local json="$1"
   assert_has_package "$json" "web" &&
     assert_has_package "$json" "sdk" &&
     assert_has_package "$json" "prime-agent" &&
+    assert_has_package "$json" "openclaw" &&
     assert_has_package "$json" "contracts"
 }
 
@@ -247,6 +247,36 @@ echo "Test 6: SDK + Contracts change"
 ) && run_test "sdk+contracts → sdk, contracts" true || run_test "sdk+contracts → sdk, contracts" false
 cd "$ORIG_DIR"
 
+# ── Test 7: OpenClaw-only change ──
+echo ""
+echo "Test 7: OpenClaw-only change"
+(
+  create_repo
+  BASE=$(git rev-parse HEAD)
+  add_commit "packages/openclaw/src/agent.py" "openclaw change"
+  HEAD=$(git rev-parse HEAD)
+  RESULT=$(run_detect "$BASE" "$HEAD")
+  assert_has_package "$RESULT" "openclaw" &&
+    assert_not_has_package "$RESULT" "web" &&
+    assert_not_has_package "$RESULT" "sdk" &&
+    assert_not_has_package "$RESULT" "prime-agent" &&
+    assert_not_has_package "$RESULT" "contracts"
+) && run_test "openclaw-only → openclaw" true || run_test "openclaw-only → openclaw" false
+cd "$ORIG_DIR"
+
+# ── Test 8: OpenClaw-like prefix is unknown → ALL (fail-closed) ──
+echo ""
+echo "Test 8: OpenClaw-like prefix boundary"
+(
+  create_repo
+  BASE=$(git rev-parse HEAD)
+  add_commit "packages/openclawish/src/agent.py" "unknown package prefix"
+  HEAD=$(git rev-parse HEAD)
+  RESULT=$(run_detect "$BASE" "$HEAD")
+  assert_all_packages "$RESULT"
+) && run_test "openclawish prefix → ALL (fail-closed)" true || run_test "openclawish prefix → ALL (fail-closed)" false
+cd "$ORIG_DIR"
+
 # ── Test 7: Root package.json (shared config) ──
 echo ""
 echo "Test 7: Root package.json change"
@@ -380,7 +410,7 @@ echo "Test 18: Changes across all packages"
 (
   create_repo
   BASE=$(git rev-parse HEAD)
-  add_commit "web/src/app/page.tsx packages/sdk/src/index.ts packages/prime-agent/src/talos_agent/main.py contracts/talos_registry/src/lib.rs" "all packages change"
+  add_commit "web/src/app/page.tsx packages/sdk/src/index.ts packages/prime-agent/src/talos_agent/main.py packages/openclaw/src/agent.py contracts/talos_registry/src/lib.rs" "all packages change"
   HEAD=$(git rev-parse HEAD)
   RESULT=$(run_detect "$BASE" "$HEAD")
   assert_all_packages "$RESULT"

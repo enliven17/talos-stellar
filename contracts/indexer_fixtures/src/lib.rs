@@ -23,7 +23,7 @@
 //!    a. Sets up a minimal contract environment.
 //!    b. Calls the contract entry-point that emits the event.
 //!    c. Reads the raw `(contract_id, topics, data)` tuple from
-//!       `env.events().all()`.
+//!       `all_events(&env)`.
 //!    d. Decodes topics and data into the typed struct.
 //!    e. Asserts equality with the fixture value.
 //!
@@ -43,6 +43,16 @@
 //! | `tl_exec`  | `(symbol, proposal_id: u64)`    | `(action: AdminAction, executor: Address)`     |
 //! | `tl_cnl`   | `(symbol, proposal_id: u64)`    | `(action: AdminAction, canceller: Address)`    |
 //! | `tl_cfg`   | `(symbol,)`                     | `(old_min_delay: u64, new_min_delay: u64, grace_period: u64)` |
+//!
+//! ### Shared pause and guardian events
+//!
+//! | Symbol       | Topics                       | Data                      |
+//! |--------------|------------------------------|---------------------------|
+//! | `dom_paus`   | `(symbol, actor: Address)`   | `(domain_id: u32, duration: u64)` |
+//! | `dom_resm`   | `(symbol, actor: Address)`   | `(domain_id: u32,)`       |
+//! | `dom_expd`   | `(symbol,)`                  | `(domain_id: u32,)`       |
+//! | `guard_add`  | `(symbol,)`                  | `(guardian: Address,)`    |
+//! | `guard_rem`  | `(symbol,)`                  | `(guardian: Address,)`    |
 //!
 //! ### TalosNameService events
 //!
@@ -181,6 +191,53 @@ pub struct TimelockConfigChangedEvent {
     pub old_min_delay: u64,
     pub new_min_delay: u64,
     pub grace_period: u64,
+}
+
+// ── Shared pause and guardian typed event structs ───────────────────
+
+/// `dom_paus` — emitted when a domain is paused.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainPausedEvent {
+    // topics
+    pub actor: Address,
+    // data
+    pub domain_id: u32,
+    pub duration: u64,
+}
+
+/// `dom_resm` — emitted when a domain is explicitly unpaused.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainUnpausedEvent {
+    // topics
+    pub actor: Address,
+    // data
+    pub domain_id: u32,
+}
+
+/// `dom_expd` — emitted when an elapsed domain pause expires.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainExpiredEvent {
+    // data
+    pub domain_id: u32,
+}
+
+/// `guard_add` — emitted when a guardian is registered.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianAddedEvent {
+    // data
+    pub guardian: Address,
+}
+
+/// `guard_rem` — emitted when a guardian is deregistered.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianRemovedEvent {
+    // data
+    pub guardian: Address,
 }
 
 // ── TalosNameService typed event structs ───────────────────────────
@@ -408,6 +465,30 @@ pub fn timelock_config_changed_fixture(
     }
 }
 
+pub fn domain_paused_fixture(actor: Address, domain_id: u32, duration: u64) -> DomainPausedEvent {
+    DomainPausedEvent {
+        actor,
+        domain_id,
+        duration,
+    }
+}
+
+pub fn domain_unpaused_fixture(actor: Address, domain_id: u32) -> DomainUnpausedEvent {
+    DomainUnpausedEvent { actor, domain_id }
+}
+
+pub fn domain_expired_fixture(domain_id: u32) -> DomainExpiredEvent {
+    DomainExpiredEvent { domain_id }
+}
+
+pub fn guardian_added_fixture(guardian: Address) -> GuardianAddedEvent {
+    GuardianAddedEvent { guardian }
+}
+
+pub fn guardian_removed_fixture(guardian: Address) -> GuardianRemovedEvent {
+    GuardianRemovedEvent { guardian }
+}
+
 pub fn name_registered_fixture(
     env: &Env,
     talos_id: u32,
@@ -521,6 +602,50 @@ pub fn ttl_batch_fixture(total: u32, touched: u32, skipped: u32) -> TtlBatchEven
     TtlBatchEvent { total, touched, skipped }
 }
 
+// ── Budget gate typed event (#610) ──────────────────────────────────
+//
+// `bgt_gate` — emitted (test-only, never in production WASM) when a budget
+// regression gate fires, recording which entry-point was measured and the
+// two resource dimensions that were captured.
+//
+// | Symbol     | Topics                          | Data                                         |
+// |------------|---------------------------------|----------------------------------------------|
+// | `bgt_gate` | `(symbol, contract: String)`    | `(entry_point: String, cpu: u64, mem: u64)`  |
+//
+// The struct is `#[contracttype]` so it can round-trip through the Soroban
+// XDR codec in the same way as every other event struct in this crate.
+// It is intentionally NOT emitted by the production contract code — budget
+// gates live exclusively in `#[cfg(test)]` modules.  The struct lives here so
+// off-chain test tooling (indexer CI, property tests) has a single typed
+// representation to decode if it ever wants to parse gate failures from
+// diagnostic-event streams.
+
+/// `bgt_gate` — records one budget gate measurement.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BudgetGateEvent {
+    /// Short name of the entry-point that was measured (e.g. `"create_talos"`).
+    pub entry_point: String,
+    /// CPU instruction cost reported by `env.budget().cpu_instruction_cost()`.
+    pub cpu_cost: u64,
+    /// Memory byte cost reported by `env.budget().memory_bytes_cost()`.
+    pub mem_cost: u64,
+}
+
+/// Construct a canonical `BudgetGateEvent` fixture for test assertions.
+pub fn budget_gate_fixture(
+    env: &Env,
+    entry_point: &str,
+    cpu_cost: u64,
+    mem_cost: u64,
+) -> BudgetGateEvent {
+    BudgetGateEvent {
+        entry_point: String::from_str(env, entry_point),
+        cpu_cost,
+        mem_cost,
+    }
+}
+
 // ── Round-trip tests ────────────────────────────────────────────────
 //
 // These tests exercise the full emit → capture → decode pipeline.
@@ -530,6 +655,29 @@ pub fn ttl_batch_fixture(total: u32, touched: u32, skipped: u32) -> TtlBatchEven
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
+
+    /// soroban-sdk >= 25 returns `ContractEvents` from `events().all()`; convert
+    /// to the legacy `(contract, topics, data)` tuple list these tests assert on.
+    fn all_events(
+        env: &soroban_sdk::Env,
+    ) -> soroban_sdk::Vec<(soroban_sdk::Address, soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val)> {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::xdr::{ContractEventBody, ScAddress};
+        use soroban_sdk::TryFromVal as _;
+        let mut out = soroban_sdk::Vec::new(env);
+        for e in env.events().all().events() {
+            let ContractEventBody::V0(body) = &e.body;
+            let contract = e.contract_id.clone().expect("contract event");
+            let addr = soroban_sdk::Address::try_from_val(env, &ScAddress::Contract(contract)).unwrap();
+            let mut topics = soroban_sdk::Vec::new(env);
+            for t in body.topics.iter() {
+                topics.push_back(soroban_sdk::Val::try_from_val(env, t).unwrap());
+            }
+            let data = soroban_sdk::Val::try_from_val(env, &body.data).unwrap();
+            out.push_back((addr, topics, data));
+        }
+        out
+    }
     use soroban_sdk::{
         symbol_short,
         testutils::{Address as _, Events as _, MockAuth, MockAuthInvoke},
@@ -541,6 +689,9 @@ mod tests {
     };
     use talos_name_service::{AdminAction as NsAction, TalosNameService, TalosNameServiceClient};
     use talos_governance::{TalosGovernance, TalosGovernanceClient};
+
+    #[soroban_sdk::contract]
+    struct MockSharedEventContract;
 
     // ── helpers ──────────────────────────────────────────────────────
 
@@ -641,7 +792,7 @@ mod tests {
         contract_id: &Address,
         expected_sym: Symbol,
     ) -> Option<(soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val)> {
-        for (addr, topics, data) in env.events().all().iter() {
+        for (addr, topics, data) in all_events(&env).iter() {
             if addr != *contract_id {
                 continue;
             }
@@ -655,6 +806,140 @@ mod tests {
             }
         }
         None
+    }
+
+    // ── Shared pause and guardian event round-trip tests ─────────────
+
+    #[test]
+    fn fixture_domain_pause_unpause_and_expiry_round_trip() {
+        use soroban_sdk::testutils::Ledger as _;
+
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000);
+        let contract_id = env.register_contract(None, MockSharedEventContract);
+        let actor = Address::generate(&env);
+        let domain_id = 42;
+        let duration = 60;
+
+        env.as_contract(&contract_id, || {
+            pause_control::pause_domain(&env, domain_id, &actor, duration);
+        });
+        let (topics, data) = find_event(&env, &contract_id, symbol_short!("dom_paus"))
+            .expect("dom_paus event not found");
+        assert_eq!(topics.len(), 2);
+        let decoded_actor: Address =
+            TryFromVal::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
+        let (decoded_domain, decoded_duration): (u32, u64) =
+            TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(
+            domain_paused_fixture(actor.clone(), domain_id, duration),
+            DomainPausedEvent {
+                actor: decoded_actor,
+                domain_id: decoded_domain,
+                duration: decoded_duration,
+            }
+        );
+
+        env.as_contract(&contract_id, || {
+            pause_control::unpause_domain(&env, domain_id, &actor);
+        });
+        let (topics, data) = find_event(&env, &contract_id, symbol_short!("dom_resm"))
+            .expect("dom_resm event not found");
+        assert_eq!(topics.len(), 2);
+        let decoded_actor: Address =
+            TryFromVal::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
+        let (decoded_domain,): (u32,) = TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(
+            domain_unpaused_fixture(actor.clone(), domain_id),
+            DomainUnpausedEvent {
+                actor: decoded_actor,
+                domain_id: decoded_domain,
+            }
+        );
+
+        env.as_contract(&contract_id, || {
+            pause_control::pause_domain(&env, domain_id, &actor, duration);
+        });
+        env.ledger().set_timestamp(1_060);
+        env.as_contract(&contract_id, || {
+            assert!(pause_control::expire_if_elapsed(&env, domain_id));
+        });
+        let (topics, data) = find_event(&env, &contract_id, symbol_short!("dom_expd"))
+            .expect("dom_expd event not found");
+        assert_eq!(topics.len(), 1);
+        let (decoded_domain,): (u32,) = TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(
+            domain_expired_fixture(domain_id),
+            DomainExpiredEvent {
+                domain_id: decoded_domain,
+            }
+        );
+    }
+
+    #[test]
+    fn fixture_domain_pause_before_expiry_does_not_emit_expiry_event() {
+        use soroban_sdk::testutils::Ledger as _;
+
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000);
+        let contract_id = env.register_contract(None, MockSharedEventContract);
+        let actor = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            pause_control::pause_domain(&env, 7, &actor, 60);
+        });
+        env.ledger().set_timestamp(1_059);
+        env.as_contract(&contract_id, || {
+            assert!(!pause_control::expire_if_elapsed(&env, 7));
+        });
+
+        assert!(find_event(&env, &contract_id, symbol_short!("dom_expd")).is_none());
+    }
+
+    #[test]
+    fn fixture_guardian_add_remove_round_trip() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, MockSharedEventContract);
+        let guardian = Address::generate(&env);
+        let mut guardians = soroban_sdk::Vec::new(&env);
+
+        env.as_contract(&contract_id, || {
+            assert!(admin_controls::add_guardian(
+                &env,
+                &mut guardians,
+                guardian.clone(),
+            ));
+        });
+        let (topics, data) = find_event(&env, &contract_id, symbol_short!("guard_add"))
+            .expect("guard_add event not found");
+        assert_eq!(topics.len(), 1);
+        let (decoded_guardian,): (Address,) = TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(
+            guardian_added_fixture(guardian.clone()),
+            GuardianAddedEvent {
+                guardian: decoded_guardian,
+            }
+        );
+
+        env.as_contract(&contract_id, || {
+            assert!(admin_controls::remove_guardian(
+                &env,
+                &mut guardians,
+                guardian.clone(),
+            ));
+        });
+        let (topics, data) = find_event(&env, &contract_id, symbol_short!("guard_rem"))
+            .expect("guard_rem event not found");
+        assert_eq!(topics.len(), 1);
+        let (decoded_guardian,): (Address,) = TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(
+            guardian_removed_fixture(guardian),
+            GuardianRemovedEvent {
+                guardian: decoded_guardian,
+            }
+        );
     }
 
     // ─────────────────────────────────────────────────────────────────
@@ -1033,11 +1318,14 @@ mod tests {
         let ns_id = env.register_contract(None, TalosNameService);
 
         let ns_client = TalosNameServiceClient::new(&env, &ns_id);
-        ns_client.initialize(&registry_id);
+        ns_client.initialize(&registry_id, &Address::generate(&env), &0i128);
 
         let reg_client = TalosRegistryClient::new(&env, &registry_id);
         let owner = Address::generate(&env);
         let protocol_wallet = Address::generate(&env);
+        // Build the patron once: it generates fresh investor/treasury addresses,
+        // so the mocked auth args must be the same value as the call args.
+        let p = patron(&env, &owner);
 
         let talos_id = reg_client
             .mock_auths(&[MockAuth {
@@ -1049,7 +1337,7 @@ mod tests {
                         s(&env, "genesis"),
                         s(&env, "Marketing"),
                         s(&env, "desc"),
-                        patron(&env, &owner),
+                        p.clone(),
                         kernel(),
                         pulse(&env),
                         protocol_wallet.clone(),
@@ -1062,7 +1350,7 @@ mod tests {
                 &s(&env, "genesis"),
                 &s(&env, "Marketing"),
                 &s(&env, "desc"),
-                &patron(&env, &owner),
+                &p,
                 &kernel(),
                 &pulse(&env),
                 &protocol_wallet,
@@ -1112,7 +1400,8 @@ mod tests {
     fn fixture_reg_upd_round_trip() {
         let (env, registry_id, ns_id, _reg, ns, _owner, _pw, _tid) = setup_name_service();
         let admin = Address::generate(&env);
-        ns.set_admin(&admin);
+        // initialize() now installs an admin, so rotating it needs that admin's auth.
+        ns.mock_all_auths().set_admin(&admin);
 
         let new_registry = Address::generate(&env);
         ns.mock_auths(&[MockAuth {
@@ -1143,7 +1432,8 @@ mod tests {
     fn fixture_ns_tl_sch_round_trip() {
         let (env, _registry_id, ns_id, _reg, ns, _owner, _pw, _tid) = setup_name_service();
         let admin = Address::generate(&env);
-        ns.set_admin(&admin);
+        // initialize() now installs an admin, so rotating it needs that admin's auth.
+        ns.mock_all_auths().set_admin(&admin);
 
         let new_registry = Address::generate(&env);
         let action = NsAction::SetRegistryContract(new_registry);
@@ -1180,7 +1470,8 @@ mod tests {
     fn fixture_ns_tl_exec_round_trip() {
         let (env, _registry_id, ns_id, _reg, ns, _owner, _pw, _tid) = setup_name_service();
         let admin = Address::generate(&env);
-        ns.set_admin(&admin);
+        // initialize() now installs an admin, so rotating it needs that admin's auth.
+        ns.mock_all_auths().set_admin(&admin);
 
         let new_registry = Address::generate(&env);
         let action = NsAction::SetRegistryContract(new_registry);
@@ -1218,7 +1509,8 @@ mod tests {
     fn fixture_ns_tl_cnl_round_trip() {
         let (env, _registry_id, ns_id, _reg, ns, _owner, _pw, _tid) = setup_name_service();
         let admin = Address::generate(&env);
-        ns.set_admin(&admin);
+        // initialize() now installs an admin, so rotating it needs that admin's auth.
+        ns.mock_all_auths().set_admin(&admin);
 
         let new_registry = Address::generate(&env);
         let action = NsAction::SetRegistryContract(new_registry);
@@ -1323,8 +1615,11 @@ mod tests {
 
         let decoded_pid: u32 =
             TryFromVal::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
-        let (decoded_talos_id, decoded_proposer): (u32, Address) =
+        // prop_crt data is the typed EventProposalCreated struct (#606).
+        let payload: talos_governance::EventProposalCreated =
             TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload.proposal_id, decoded_pid);
+        let (decoded_talos_id, decoded_proposer) = (payload.talos_id, payload.proposer);
 
         let fixture = proposal_created_fixture(proposal_id, 7, proposer.clone());
 
@@ -1385,8 +1680,12 @@ mod tests {
 
         let decoded_pid: u32 =
             TryFromVal::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
-        let (decoded_voter, decoded_choice, decoded_weight): (Address, VoteChoice, i128) =
+        // vote data is the typed EventVoteCast struct (#606).
+        let payload: talos_governance::EventVoteCast =
             TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload.proposal_id, decoded_pid);
+        let (decoded_voter, decoded_choice, decoded_weight) =
+            (payload.voter, payload.choice, payload.weight);
 
         let fixture = vote_cast_fixture(proposal_id, voter.clone(), VoteChoice::Approve, 150);
 
@@ -1429,8 +1728,11 @@ mod tests {
 
         let decoded_pid: u32 =
             TryFromVal::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
-        let decoded_status: ProposalStatus =
+        // prop_stat data is the typed EventProposalStatusChanged struct (#606).
+        let payload: talos_governance::EventProposalStatusChanged =
             TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload.proposal_id, decoded_pid);
+        let decoded_status: ProposalStatus = payload.status;
 
         let fixture = proposal_status_changed_fixture(proposal_id, ProposalStatus::Rejected);
 
@@ -1489,8 +1791,11 @@ mod tests {
 
         let decoded_pid: u32 =
             TryFromVal::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
-        let decoded_status: ProposalStatus =
+        // prop_stat data is the typed EventProposalStatusChanged struct (#606).
+        let payload: talos_governance::EventProposalStatusChanged =
             TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload.proposal_id, decoded_pid);
+        let decoded_status: ProposalStatus = payload.status;
 
         let fixture = proposal_status_changed_fixture(proposal_id, ProposalStatus::Approved);
 
@@ -1611,5 +1916,52 @@ mod tests {
         let addr = Address::generate(&env);
         let f = proposal_created_fixture(1, 0, addr);
         assert_eq!(f.talos_id, 0);
+    }
+
+    // ── BudgetGateEvent fixture tests (#610) ─────────────────────────────
+
+    /// `budget_gate_fixture` produces a struct with the correct fields.
+    #[test]
+    fn fixture_budget_gate_basic_fields() {
+        let env = Env::default();
+        let f = budget_gate_fixture(&env, "create_talos", 512_000, 98_304);
+        assert_eq!(f.cpu_cost, 512_000);
+        assert_eq!(f.mem_cost, 98_304);
+        assert_eq!(f.entry_point, soroban_sdk::String::from_str(&env, "create_talos"));
+    }
+
+    /// Two fixtures with different entry-points must not be equal.
+    #[test]
+    fn fixture_budget_gate_different_entry_points_not_equal() {
+        let env = Env::default();
+        let a = budget_gate_fixture(&env, "create_talos",   500_000, 90_000);
+        let b = budget_gate_fixture(&env, "register_name",  500_000, 90_000);
+        assert_ne!(a, b);
+    }
+
+    /// Boundary: zero costs are valid (no-op / initialization paths).
+    #[test]
+    fn fixture_budget_gate_zero_costs_boundary() {
+        let env = Env::default();
+        let f = budget_gate_fixture(&env, "version", 0, 0);
+        assert_eq!(f.cpu_cost, 0);
+        assert_eq!(f.mem_cost, 0);
+    }
+
+    /// Boundary: u64::MAX costs must not cause overflow in the struct.
+    #[test]
+    fn fixture_budget_gate_max_costs_boundary() {
+        let env = Env::default();
+        let f = budget_gate_fixture(&env, "worst_case", u64::MAX, u64::MAX);
+        assert_eq!(f.cpu_cost, u64::MAX);
+        assert_eq!(f.mem_cost, u64::MAX);
+    }
+
+    /// Fixture equality is symmetric and reflexive.
+    #[test]
+    fn fixture_budget_gate_equality_is_reflexive() {
+        let env = Env::default();
+        let f = budget_gate_fixture(&env, "commit_epoch", 600_000, 100_000);
+        assert_eq!(f.clone(), f);
     }
 }

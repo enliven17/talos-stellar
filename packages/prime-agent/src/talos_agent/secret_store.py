@@ -14,6 +14,7 @@ import binascii
 import json
 import re
 import sqlite3
+import uuid
 from dataclasses import dataclass
 from typing import Mapping
 
@@ -22,6 +23,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from talos_agent.observability import log
 from talos_agent.secret_store_backends import (
     BackendBusyError,
+    SecretRollbackCheckpointRecord,
     SecretStoreBackend,
     SecretVersionRecord,
     create_secret_store_backend,
@@ -84,6 +86,21 @@ class SecretResolution:
     version: int | None = None
 
 
+@dataclass(frozen=True)
+class SecretRollbackCheckpoint:
+    """Named snapshot of a secret head for safe rotation rollback."""
+
+    name: str
+    checkpoint_id: str
+    active_version: int
+    previous_version: int | None
+    generation: int
+    status: str
+    created_at: str
+    restored_at: str | None
+    discarded_at: str | None
+
+
 def decode_keyring(raw: str | Mapping[str, str]) -> dict[str, bytes]:
     """Decode and validate a key-id -> URL-safe-base64 AES-256 key mapping."""
     if isinstance(raw, str):
@@ -92,16 +109,22 @@ def decode_keyring(raw: str | Mapping[str, str]) -> dict[str, bytes]:
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise SecretConfigurationError("TALOS_SECRET_KEYRING must be valid JSON") from exc
+            raise SecretConfigurationError(
+                "TALOS_SECRET_KEYRING must be valid JSON"
+            ) from exc
     else:
         parsed = dict(raw)
     if not isinstance(parsed, dict) or len(parsed) > 32:
-        raise SecretConfigurationError("secret keyring must be an object with at most 32 keys")
+        raise SecretConfigurationError(
+            "secret keyring must be an object with at most 32 keys"
+        )
 
     result: dict[str, bytes] = {}
     for key_id, encoded in parsed.items():
         if not isinstance(key_id, str) or not _NAME_RE.fullmatch(key_id):
-            raise SecretConfigurationError("secret key IDs must use lowercase safe identifiers")
+            raise SecretConfigurationError(
+                "secret key IDs must use lowercase safe identifiers"
+            )
         if not isinstance(encoded, str) or len(encoded) > 128:
             raise SecretConfigurationError("keyring contains an invalid encoded key")
         try:
@@ -110,7 +133,9 @@ def decode_keyring(raw: str | Mapping[str, str]) -> dict[str, bytes]:
         except (ValueError, UnicodeEncodeError, binascii.Error) as exc:
             raise SecretConfigurationError("keyring contains invalid base64") from exc
         if len(key) != 32:
-            raise SecretConfigurationError("every keyring key must contain exactly 32 bytes")
+            raise SecretConfigurationError(
+                "every keyring key must contain exactly 32 bytes"
+            )
         result[key_id] = key
     return result
 
@@ -142,7 +167,9 @@ class SecretStore:
         self._dual_read = dual_read
         self._legacy_fallback = legacy_fallback
         if active_key_id not in self._keyring:
-            raise SecretConfigurationError("active secret key ID is missing from the keyring")
+            raise SecretConfigurationError(
+                "active secret key ID is missing from the keyring"
+            )
 
     @property
     def backend_kind(self) -> str:
@@ -189,7 +216,9 @@ class SecretStore:
         ciphertext = AESGCM(key).encrypt(
             nonce, plaintext, self._aad(name, version, self._active_key_id)
         )
-        return _ENVELOPE_PREFIX + base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii")
+        return _ENVELOPE_PREFIX + base64.urlsafe_b64encode(nonce + ciphertext).decode(
+            "ascii"
+        )
 
     def _decrypt(self, row: SecretVersionRecord) -> str:
         key_id = row.key_id
@@ -214,7 +243,9 @@ class SecretStore:
             )
             return plaintext.decode("utf-8")
         except Exception as exc:
-            raise SecretDecryptionError("secret envelope authentication failed") from exc
+            raise SecretDecryptionError(
+                "secret envelope authentication failed"
+            ) from exc
 
     def _audit(
         self,
@@ -228,9 +259,13 @@ class SecretStore:
         metadata: Mapping[str, object] | None = None,
     ) -> None:
         if not _REQUEST_ID_RE.fullmatch(actor):
-            raise SecretValidationError("actor must be a safe identifier of at most 128 characters")
+            raise SecretValidationError(
+                "actor must be a safe identifier of at most 128 characters"
+            )
         if reason is not None and not _REASON_RE.fullmatch(reason):
-            raise SecretValidationError("reason must be a lowercase reason code of at most 64 characters")
+            raise SecretValidationError(
+                "reason must be a lowercase reason code of at most 64 characters"
+            )
         safe_metadata = json.dumps(dict(metadata or {}), sort_keys=True)
         if len(safe_metadata.encode("utf-8")) > 2048:
             raise SecretValidationError("audit metadata exceeds 2048-byte limit")
@@ -246,7 +281,12 @@ class SecretStore:
         )
 
     def _transition_log(
-        self, name: str, version: int | None, transition: str, outcome: str, error: Exception | None = None
+        self,
+        name: str,
+        version: int | None,
+        transition: str,
+        outcome: str,
+        error: Exception | None = None,
     ) -> None:
         fields = {
             "scope": self._scope,
@@ -269,9 +309,13 @@ class SecretStore:
     @staticmethod
     def _map_busy(exc: Exception) -> Exception | None:
         if isinstance(exc, BackendBusyError):
-            return SecretBusyError("secret store is busy; retry the idempotent operation")
+            return SecretBusyError(
+                "secret store is busy; retry the idempotent operation"
+            )
         if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower():
-            return SecretBusyError("secret store is busy; retry the idempotent operation")
+            return SecretBusyError(
+                "secret store is busy; retry the idempotent operation"
+            )
         return None
 
     def stage(
@@ -287,10 +331,14 @@ class SecretStore:
         name = self._validate_identifier(name, "secret name")
         plaintext = self._validate_value(value)
         if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id):
-            raise SecretValidationError("request ID must be a safe identifier of at most 128 characters")
+            raise SecretValidationError(
+                "request ID must be a safe identifier of at most 128 characters"
+            )
         try:
             self._backend.begin_immediate()
-            existing = self._backend.get_version_by_request_id(self._scope, name, request_id)
+            existing = self._backend.get_version_by_request_id(
+                self._scope, name, request_id
+            )
             if existing:
                 self._backend.commit()
                 return self._public_version(existing)
@@ -341,11 +389,23 @@ class SecretStore:
         actor: str = "operator",
         reason: str | None = None,
         event_type: str = "activated",
+        checkpoint_request_id: str | None = None,
     ) -> SecretVersion:
-        """Atomically activate a version if the caller's head is still current."""
+        """Atomically activate a version if the caller's head is still current.
+
+        When ``checkpoint_request_id`` is set, a rollback checkpoint of the
+        pre-activation head is recorded in the same transaction.
+        """
         name = self._validate_identifier(name, "secret name")
         if version < 1:
             raise SecretValidationError("version must be positive")
+        if checkpoint_request_id is not None and (
+            not isinstance(checkpoint_request_id, str)
+            or not _REQUEST_ID_RE.fullmatch(checkpoint_request_id)
+        ):
+            raise SecretValidationError(
+                "checkpoint request ID must be a safe identifier of at most 128 characters"
+            )
         try:
             self._backend.begin_immediate()
             head = self._backend.get_head(self._scope, name)
@@ -357,6 +417,21 @@ class SecretStore:
             if actual != expected_active_version:
                 raise SecretConflictError(
                     f"active version changed: expected {expected_active_version}, found {actual}"
+                )
+            if checkpoint_request_id is not None:
+                if actual is None:
+                    raise SecretValidationError(
+                        "cannot create a rollback checkpoint before the first activation"
+                    )
+                self._insert_rollback_checkpoint_unlocked(
+                    name,
+                    active_version=actual,
+                    previous_version=head.previous_version,
+                    generation=int(head.generation),
+                    request_id=checkpoint_request_id,
+                    actor=actor,
+                    reason=reason,
+                    checkpoint_id=None,
                 )
             target = self._require_version(name, version)
             if target.status not in _ACTIVATABLE:
@@ -472,6 +547,320 @@ class SecretStore:
                 raise busy from exc
             raise
 
+    def _public_checkpoint(
+        self, row: SecretRollbackCheckpointRecord
+    ) -> SecretRollbackCheckpoint:
+        return SecretRollbackCheckpoint(
+            name=row.name,
+            checkpoint_id=row.checkpoint_id,
+            active_version=int(row.active_version),
+            previous_version=int(row.previous_version)
+            if row.previous_version is not None
+            else None,
+            generation=int(row.generation),
+            status=row.status,
+            created_at=row.created_at,
+            restored_at=row.restored_at,
+            discarded_at=row.discarded_at,
+        )
+
+    def _insert_rollback_checkpoint_unlocked(
+        self,
+        name: str,
+        *,
+        active_version: int,
+        previous_version: int | None,
+        generation: int,
+        request_id: str,
+        actor: str,
+        reason: str | None,
+        checkpoint_id: str | None,
+    ) -> SecretRollbackCheckpoint:
+        """Insert or return an idempotent checkpoint. Caller holds the transaction."""
+        existing = self._backend.get_rollback_checkpoint_by_request_id(
+            self._scope, name, request_id
+        )
+        if existing:
+            return self._public_checkpoint(existing)
+
+        cid = checkpoint_id or str(uuid.uuid4())
+        if not _REQUEST_ID_RE.fullmatch(cid):
+            raise SecretValidationError(
+                "checkpoint ID must be a safe identifier of at most 128 characters"
+            )
+        self._backend.insert_rollback_checkpoint(
+            scope=self._scope,
+            name=name,
+            checkpoint_id=cid,
+            active_version=active_version,
+            previous_version=previous_version,
+            generation=generation,
+            request_id=request_id,
+            actor=actor,
+            reason=reason,
+        )
+        self._audit(
+            name=name,
+            version=active_version,
+            event_type="checkpoint_created",
+            outcome="success",
+            actor=actor,
+            reason=reason,
+            metadata={
+                "checkpoint_id": cid,
+                "previous_version": previous_version,
+                "generation": generation,
+            },
+        )
+        row = self._backend.get_rollback_checkpoint(self._scope, name, cid)
+        assert row is not None
+        return self._public_checkpoint(row)
+
+    def create_rollback_checkpoint(
+        self,
+        name: str,
+        *,
+        request_id: str,
+        actor: str = "operator",
+        reason: str | None = None,
+        checkpoint_id: str | None = None,
+    ) -> SecretRollbackCheckpoint:
+        """Snapshot the current secret head for a later CAS rollback."""
+        name = self._validate_identifier(name, "secret name")
+        if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id):
+            raise SecretValidationError(
+                "request ID must be a safe identifier of at most 128 characters"
+            )
+        try:
+            self._backend.begin_immediate()
+            head = self._backend.get_head(self._scope, name)
+            if not head:
+                raise SecretNotFoundError(f"no active head for secret {name!r}")
+            result = self._insert_rollback_checkpoint_unlocked(
+                name,
+                active_version=int(head.active_version),
+                previous_version=head.previous_version,
+                generation=int(head.generation),
+                request_id=request_id,
+                actor=actor,
+                reason=reason,
+                checkpoint_id=checkpoint_id,
+            )
+            self._backend.commit()
+            self._transition_log(
+                name, result.active_version, "checkpoint_created", "success"
+            )
+            return result
+        except Exception as exc:
+            self._backend.rollback()
+            self._transition_log(name, None, "checkpoint_created", "failure", exc)
+            busy = self._map_busy(exc)
+            if busy is not None:
+                raise busy from exc
+            raise
+
+    def list_rollback_checkpoints(self, name: str) -> list[SecretRollbackCheckpoint]:
+        name = self._validate_identifier(name, "secret name")
+        rows = self._backend.list_rollback_checkpoints(self._scope, name)
+        return [self._public_checkpoint(row) for row in rows]
+
+    def discard_rollback_checkpoint(
+        self,
+        name: str,
+        checkpoint_id: str,
+        *,
+        actor: str = "operator",
+        reason: str | None = None,
+    ) -> SecretRollbackCheckpoint:
+        """Mark an open checkpoint as discarded so it cannot be restored."""
+        name = self._validate_identifier(name, "secret name")
+        if not isinstance(checkpoint_id, str) or not _REQUEST_ID_RE.fullmatch(
+            checkpoint_id
+        ):
+            raise SecretValidationError(
+                "checkpoint ID must be a safe identifier of at most 128 characters"
+            )
+        try:
+            self._backend.begin_immediate()
+            row = self._backend.get_rollback_checkpoint(
+                self._scope, name, checkpoint_id
+            )
+            if not row:
+                raise SecretNotFoundError(
+                    f"checkpoint {checkpoint_id!r} does not exist"
+                )
+            if row.status == "discarded":
+                self._backend.commit()
+                return self._public_checkpoint(row)
+            if row.status != "open":
+                raise SecretConflictError(
+                    f"checkpoint {checkpoint_id!r} cannot be discarded from state {row.status}"
+                )
+            self._backend.update_rollback_checkpoint_status(
+                self._scope,
+                name,
+                checkpoint_id,
+                "discarded",
+                set_discarded=True,
+            )
+            self._audit(
+                name=name,
+                version=int(row.active_version),
+                event_type="checkpoint_discarded",
+                outcome="success",
+                actor=actor,
+                reason=reason,
+                metadata={"checkpoint_id": checkpoint_id},
+            )
+            updated = self._backend.get_rollback_checkpoint(
+                self._scope, name, checkpoint_id
+            )
+            assert updated is not None
+            self._backend.commit()
+            result = self._public_checkpoint(updated)
+            self._transition_log(
+                name, result.active_version, "checkpoint_discarded", "success"
+            )
+            return result
+        except Exception as exc:
+            self._backend.rollback()
+            self._transition_log(name, None, "checkpoint_discarded", "failure", exc)
+            busy = self._map_busy(exc)
+            if busy is not None:
+                raise busy from exc
+            raise
+
+    def rollback_to_checkpoint(
+        self,
+        name: str,
+        checkpoint_id: str,
+        *,
+        expected_active_version: int,
+        actor: str = "operator",
+        reason: str | None = None,
+    ) -> SecretVersion:
+        """Restore the secret head captured by an open rollback checkpoint (CAS)."""
+        name = self._validate_identifier(name, "secret name")
+        if not isinstance(checkpoint_id, str) or not _REQUEST_ID_RE.fullmatch(
+            checkpoint_id
+        ):
+            raise SecretValidationError(
+                "checkpoint ID must be a safe identifier of at most 128 characters"
+            )
+        if expected_active_version < 1:
+            raise SecretValidationError("expected active version must be positive")
+        try:
+            self._backend.begin_immediate()
+            checkpoint = self._backend.get_rollback_checkpoint(
+                self._scope, name, checkpoint_id
+            )
+            if not checkpoint:
+                raise SecretNotFoundError(
+                    f"checkpoint {checkpoint_id!r} does not exist"
+                )
+            if checkpoint.status == "discarded":
+                raise SecretConflictError(
+                    f"checkpoint {checkpoint_id!r} has been discarded"
+                )
+
+            head = self._backend.get_head(self._scope, name)
+            actual = int(head.active_version) if head else None
+            target_version = int(checkpoint.active_version)
+            target_previous = checkpoint.previous_version
+
+            head_previous = head.previous_version if head is not None else None
+            # Idempotent: already restored to the checkpointed head.
+            if (
+                checkpoint.status == "restored"
+                and actual == target_version
+                and head_previous == target_previous
+            ):
+                self._backend.commit()
+                return self._public_version(self._require_version(name, target_version))
+
+            if checkpoint.status == "restored":
+                raise SecretConflictError(
+                    f"checkpoint {checkpoint_id!r} was restored but the head has moved"
+                )
+            if checkpoint.status != "open":
+                raise SecretConflictError(
+                    f"checkpoint {checkpoint_id!r} cannot be restored from state {checkpoint.status}"
+                )
+            if actual != expected_active_version:
+                raise SecretConflictError(
+                    f"active version changed: expected {expected_active_version}, found {actual}"
+                )
+
+            target = self._require_version(name, target_version)
+            if target.status == "revoked":
+                raise SecretConflictError(
+                    f"checkpoint target version {target_version} is revoked"
+                )
+            if target.status not in (_ACTIVATABLE | {"active"}):
+                raise SecretConflictError(
+                    f"version {target_version} cannot be restored from state {target.status}"
+                )
+            self._decrypt(target)
+            if target_previous is not None:
+                prev_row = self._require_version(name, target_previous)
+                if prev_row.status == "revoked":
+                    raise SecretConflictError(
+                        f"checkpoint previous version {target_previous} is revoked"
+                    )
+
+            if actual is not None and actual != target_version:
+                self._backend.set_version_status(
+                    self._scope, name, actual, "superseded"
+                )
+            self._backend.restore_version_activation(self._scope, name, target_version)
+            if target_previous is not None:
+                self._backend.supersede_unless_revoked(
+                    self._scope, name, target_previous
+                )
+
+            if head:
+                self._backend.update_head(
+                    self._scope,
+                    name,
+                    active_version=target_version,
+                    previous_version=target_previous,
+                )
+            else:
+                self._backend.insert_head(self._scope, name, target_version)
+
+            self._backend.update_rollback_checkpoint_status(
+                self._scope,
+                name,
+                checkpoint_id,
+                "restored",
+                set_restored=True,
+            )
+            self._audit(
+                name=name,
+                version=target_version,
+                event_type="checkpoint_restored",
+                outcome="success",
+                actor=actor,
+                reason=reason,
+                metadata={
+                    "checkpoint_id": checkpoint_id,
+                    "previous_version": target_previous,
+                    "from_version": actual,
+                },
+            )
+            row = self._require_version(name, target_version)
+            self._backend.commit()
+            result = self._public_version(row)
+            self._transition_log(name, target_version, "checkpoint_restored", "success")
+            return result
+        except Exception as exc:
+            self._backend.rollback()
+            self._transition_log(name, None, "checkpoint_restored", "failure", exc)
+            busy = self._map_busy(exc)
+            if busy is not None:
+                raise busy from exc
+            raise
+
     def _require_version(self, name: str, version: int) -> SecretVersionRecord:
         row = self._backend.get_version(self._scope, name, version)
         if not row:
@@ -570,6 +959,7 @@ __all__ = [
     "SecretDecryptionError",
     "SecretNotFoundError",
     "SecretResolution",
+    "SecretRollbackCheckpoint",
     "SecretStore",
     "SecretStoreError",
     "SecretValidationError",

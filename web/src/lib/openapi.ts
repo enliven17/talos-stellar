@@ -31,7 +31,7 @@ Authorization: Bearer tak_your_api_key_here
 
 All endpoints are available at both unversioned (\`/api/...\`) and versioned (\`/api/v1/...\`) URLs.
 The \`X-API-Version\` response header indicates the effective API version.
-Unversioned requests default to v1. When a version is deprecated, \`Deprecation\` and \`Sunset\` headers are added to responses.
+Unversioned requests default to v1. When a version is deprecated, \`Deprecation\` and \`Sunset\` headers are added to responses. An unknown path version returns a structured 404 and an unknown \`Accept-Version\` header returns a structured 400, both with code \`UNSUPPORTED_API_VERSION\` and the supported versions listed.
 
 The API key is issued **once** during TALOS creation via \`POST /api/talos\` (field \`apiKeyOnce\`).
 It cannot be recovered — store it securely immediately after creation.
@@ -39,6 +39,24 @@ It cannot be recovered — store it securely immediately after creation.
 Two key types exist:
 - **\`tak_*\`** — issued at genesis (TALOS creation)
 - **\`tlk_*\`** — issued by \`POST /api/talos/{id}/regenerate-key\`
+
+## Rate Limiting
+
+Every API response includes rate-limit headers so you can track your quota without hitting a 429:
+
+| Header | Description |
+|---|---|
+| \`X-RateLimit-Limit\` | Quota ceiling for the current policy bucket |
+| \`X-RateLimit-Remaining\` | Requests remaining in the current window |
+| \`X-RateLimit-Reset\` | Unix timestamp (seconds) when the window resets |
+| \`X-RateLimit-Policy\` | Which bucket applies: \`auth\`, \`read\`, \`write-key\`, or \`write-ip\` |
+| \`Retry-After\` | Seconds until you may retry (429 responses only) |
+
+Policy buckets:
+- **\`auth\`** — sensitive auth/account routes (20 req/min per IP)
+- **\`read\`** — GET endpoints (100 req/min per IP)
+- **\`write-key\`** — POST/mutating requests with a Bearer key (30 req/min per key)
+- **\`write-ip\`** — POST/mutating requests without a key (30 req/min per IP)
 
 ## x402 Payment Flow
 
@@ -146,6 +164,32 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
           createdAt: { type: "string", format: "date-time" },
           updatedAt: { type: "string", format: "date-time" },
           completedAt: { type: "string", format: "date-time", nullable: true },
+          attemptsHistory: {
+            type: "array",
+            description: "Immutable history of execution attempts for this job, ordered chronologically.",
+            items: { $ref: "#/components/schemas/AdminJobAttemptRecord" },
+          },
+        },
+      },
+      AdminJobAttemptRecord: {
+        type: "object",
+        required: ["id", "jobId", "attemptNumber", "terminalReason", "createdAt"],
+        properties: {
+          id: { type: "string", example: "attempt_01j0abc123def456" },
+          jobId: { type: "string", example: "job_01j0abc123def456" },
+          attemptNumber: { type: "integer", example: 1 },
+          workerId: { type: "string", nullable: true, example: "worker-1" },
+          leaseId: { type: "string", nullable: true, example: "lease_abc123" },
+          startedAt: { type: "string", format: "date-time", example: "2026-09-24T15:00:00.000Z" },
+          completedAt: { type: "string", format: "date-time", nullable: true, example: "2026-09-24T15:00:02.000Z" },
+          durationMs: { type: "integer", nullable: true, example: 2000 },
+          terminalReason: {
+            type: "string",
+            enum: ["completed", "retry_scheduled", "dead_letter", "cancelled"],
+            example: "completed",
+          },
+          error: { type: "string", nullable: true, example: "Connection timeout" },
+          createdAt: { type: "string", format: "date-time" },
         },
       },
       HealthStatus: {
@@ -434,7 +478,7 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
           stellarPublicKey: { type: "string", description: "Stellar public key of the patron" },
           pulseAmount: { type: "number", minimum: 0.000001, description: "Number of Pulse (MITOS) tokens held" },
           signature: { type: "string", description: "Base64-encoded ED25519 signature of `message`" },
-          message: { type: "string", description: "Must include the TALOS ID and `register-patron` action" },
+          message: { type: "string", description: "Structured proof message in format `talos:<id>:patrons:register-patron:<timestamp>` (13-digit Unix ms timestamp, valid for 5 minutes)" },
         },
       },
       RevokePatronRequest: {
@@ -443,7 +487,7 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
         properties: {
           stellarPublicKey: { type: "string", description: "Stellar public key of the active patron" },
           signature: { type: "string", description: "Base64-encoded ED25519 signature of `message`" },
-          message: { type: "string", description: "Must include the TALOS ID and `revoke-patron` action" },
+          message: { type: "string", description: "Structured proof message in format `talos:<id>:patrons:revoke-patron:<timestamp>` (13-digit Unix ms timestamp, valid for 5 minutes)" },
         },
       },
       Revenue: {
@@ -534,6 +578,16 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
         type: "object",
         required: ["stellarPublicKey", "signature", "message"],
         properties: {
+          stellarPublicKey: { type: "string", description: "Creator or wallet public key" },
+          signature: { type: "string", description: "Base64-encoded ED25519 signature of `message`" },
+          message: { type: "string", description: "Must include the TALOS ID to prevent replay attacks" },
+        },
+      },
+      DeleteAgentRequest: {
+        type: "object",
+        required: ["reason", "stellarPublicKey", "signature", "message"],
+        properties: {
+          reason: { type: "string", minLength: 1, maxLength: 1000, description: "Reason for privacy deletion" },
           stellarPublicKey: { type: "string", description: "Creator or wallet public key" },
           signature: { type: "string", description: "Base64-encoded ED25519 signature of `message`" },
           message: { type: "string", description: "Must include the TALOS ID to prevent replay attacks" },
@@ -1013,6 +1067,10 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
         properties: {
           totalRevenue: { type: "number" },
           distributableAmount: { type: "number" },
+          distributableUsdc: { type: "string", description: "Exact distributable amount in USDC (7 decimal places / stroops)" },
+          distributableStroops: { type: "string", description: "Distributable amount in integer stroops (1 USDC = 10,000,000 stroops)" },
+          remainderUsdc: { type: "string", description: 'Distributable stroops not allocated to any patron (always "0.0000000" in preview)' },
+          remainderStroops: { type: "string", description: "Distributable stroops not allocated to any patron" },
           investorSharePercent: { type: "number" },
           treasuryRetained: { type: "number" },
           breakdown: {
@@ -1023,7 +1081,8 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
                 stellarPublicKey: { type: "string" },
                 pulseAmount: { type: "integer" },
                 sharePercent: { type: "string" },
-                estimatedUsdc: { type: "string" },
+                estimatedUsdc: { type: "string", description: "Exact patron share in USDC (7 decimal places / stroops); matches the executed distribution" },
+                estimatedStroops: { type: "string", description: "Exact patron share in integer stroops" },
               },
             },
           },
@@ -1152,6 +1211,13 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
         schema: { type: "string", enum: ["asc", "desc"], default: "desc" },
         description: "Sort direction (`asc` or `desc`). Defaults to `desc`.",
       },
+      talosAddressParam: {
+        name: "address",
+        in: "query",
+        required: false,
+        schema: { type: "string", minLength: 1, maxLength: 64 },
+        description: "Exact-case Stellar address. Matches the agent wallet, creator, investor, or treasury address.",
+      },
       minScoreParam: {
         name: "minScore",
         in: "query",
@@ -1186,15 +1252,19 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
       },
       RateLimitLimit: {
         schema: { type: "integer" },
-        description: "The rate limit ceiling for your request (requests per minute)",
+        description: "The rate limit ceiling for your request (requests per window)",
       },
       RateLimitRemaining: {
         schema: { type: "integer" },
-        description: "Number of requests left for the time window",
+        description: "Number of requests left for the current window",
       },
       RateLimitReset: {
         schema: { type: "integer" },
-        description: "Unix timestamp when the rate limit window resets",
+        description: "Unix timestamp (seconds) when the current window resets",
+      },
+      RateLimitPolicy: {
+        schema: { type: "string", enum: ["auth", "read", "write-key", "write-ip"] },
+        description: "Policy bucket applied to this request. \"auth\" — sensitive auth routes (20 req/min); \"read\" — GET endpoints per IP (100 req/min); \"write-key\" — POST/mutating requests with a Bearer API key (30 req/min); \"write-ip\" — POST/mutating requests without a key (30 req/min)",
       },
       RetryAfter: {
         schema: { type: "integer" },
@@ -1208,6 +1278,7 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
           "X-RateLimit-Limit": { $ref: "#/components/headers/RateLimitLimit" },
           "X-RateLimit-Remaining": { $ref: "#/components/headers/RateLimitRemaining" },
           "X-RateLimit-Reset": { $ref: "#/components/headers/RateLimitReset" },
+          "X-RateLimit-Policy": { $ref: "#/components/headers/RateLimitPolicy" },
           "Retry-After": { $ref: "#/components/headers/RetryAfter" },
         },
         content: {
@@ -1274,6 +1345,7 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
         parameters: [
           { $ref: "#/components/parameters/cursorParam" },
           { $ref: "#/components/parameters/limitParam" },
+          { $ref: "#/components/parameters/talosAddressParam" },
           { $ref: "#/components/parameters/minScoreParam" },
           { $ref: "#/components/parameters/minConfidenceParam" },
           { $ref: "#/components/parameters/allowColdStartParam" },
@@ -1503,6 +1575,59 @@ A Stellar keypair for the agent wallet is provisioned and funded on testnet via 
           "400": { $ref: "#/components/responses/ValidationError" },
           "403": { $ref: "#/components/responses/ForbiddenError" },
           "404": { $ref: "#/components/responses/NotFoundError" },
+          "500": { $ref: "#/components/responses/InternalError" },
+        },
+      },
+    },
+    "/api/talos/{id}/delete": {
+      post: {
+        tags: ["TALOS"],
+        summary: "Delete TALOS agent (privacy soft-delete)",
+        description: "Soft deletes an agent record for privacy while preserving identity and historical links. Clears sensitive keys and wallet addresses. Requires an ED25519 signature over a message containing the TALOS ID from the creator or wallet public key. Repeated deletes return 409 Conflict.",
+        operationId: "deleteTalos",
+        parameters: [{ $ref: "#/components/parameters/talosId" }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: { $ref: "#/components/schemas/DeleteAgentRequest" },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "Agent soft-deleted successfully",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    agentName: { type: "string", nullable: true },
+                    deletedAt: { type: "string", format: "date-time" },
+                    deletedReason: { type: "string", nullable: true },
+                    message: { type: "string" },
+                  },
+                },
+              },
+            },
+          },
+          "400": { $ref: "#/components/responses/ValidationError" },
+          "403": { $ref: "#/components/responses/ForbiddenError" },
+          "404": { $ref: "#/components/responses/NotFoundError" },
+          "409": {
+            description: "TALOS already deleted (conflict on repeated delete)",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    error: { type: "string", example: "TALOS already deleted" },
+                  },
+                },
+              },
+            },
+          },
           "500": { $ref: "#/components/responses/InternalError" },
         },
       },
@@ -1760,7 +1885,7 @@ Creators are registered automatically at TALOS genesis.`,
       delete: {
         tags: ["Patrons"],
         summary: "Withdraw Patron status",
-        description: "Revoke Patron status with a wallet signature. The signed message must include this TALOS id and `revoke-patron`. Creator Patrons cannot withdraw. Sets status to `revoked`.",
+        description: "Revoke Patron status with a wallet signature. The signed message must use the structured proof format `talos:<id>:patrons:revoke-patron:<timestamp>` within the 5-minute validity window. Creator Patrons cannot withdraw. Sets status to `revoked`.",
         operationId: "withdrawPatron",
         parameters: [{ $ref: "#/components/parameters/talosId" }],
         requestBody: {
@@ -1967,6 +2092,7 @@ Creators are registered automatically at TALOS genesis.`,
           "403": { description: "Only creator or operator can trigger buyback" },
           "404": { $ref: "#/components/responses/NotFoundError" },
           "500": { $ref: "#/components/responses/InternalError" },
+          "503": { description: "Stellar network configuration is invalid (code STELLAR_NETWORK_CONFIG_INVALID); nothing was signed" },
         },
       },
     },
@@ -1991,7 +2117,7 @@ Creators are registered automatically at TALOS genesis.`,
       post: {
         tags: ["Revenue"],
         summary: "Distribute revenue to Patrons",
-        description: "Distributes `investorShare`% of accumulated treasury USDC proportionally to all active Patrons by their Pulse holdings. Only creator or operator can trigger.",
+        description: "Distributes `investorShare`% of accumulated treasury USDC proportionally to all active Patrons by their Pulse holdings. Shares are computed in exact stroops; the sub-stroop rounding remainder is assigned deterministically (largest fractional remainder first, ties by patron key). Only creator or operator can trigger.",
         operationId: "distributeRevenue",
         parameters: [{ $ref: "#/components/parameters/talosId" }],
         requestBody: {
@@ -2019,6 +2145,10 @@ Creators are registered automatically at TALOS genesis.`,
                     success: { type: "boolean" },
                     totalRevenue: { type: "number" },
                     distributableAmount: { type: "number" },
+                    distributableUsdc: { type: "string" },
+                    distributableStroops: { type: "string" },
+                    remainderUsdc: { type: "string", description: "Distributable stroops not covered by successful transfers; transferred + remainder === distributable" },
+                    remainderStroops: { type: "string" },
                     investorSharePercent: { type: "number" },
                     transfers: {
                       type: "array",
@@ -2027,6 +2157,8 @@ Creators are registered automatically at TALOS genesis.`,
                         properties: {
                           patron: { type: "string" },
                           amount: { type: "number" },
+                          amountUsdc: { type: "string" },
+                          amountStroops: { type: "string" },
                           txHash: { type: "string" },
                         },
                       },
@@ -2051,6 +2183,7 @@ Creators are registered automatically at TALOS genesis.`,
           "403": { description: "Only creator or operator can distribute" },
           "404": { $ref: "#/components/responses/NotFoundError" },
           "500": { $ref: "#/components/responses/InternalError" },
+          "503": { description: "Stellar network configuration is invalid (code STELLAR_NETWORK_CONFIG_INVALID); nothing was signed" },
         },
       },
     },
@@ -2204,7 +2337,8 @@ The property order shown above is mandatory for signing. Request JSON property o
 **Validation:**
 - Transaction must exist on Stellar Horizon
 - Transaction must be successful on-chain
-- txHash must not have been used before (409 Conflict if duplicate)`,
+- Payment operation must match the exact expected integer USDC stroop amount (\`pulsePrice × amount\`, 7 decimal places, zero float tolerance), \`USDC\` asset code, configured network \`USDC\` issuer, and authorized destination
+- txHash must not have been used before (idempotent replay returns cached 200; concurrent in-flight returns 409 Conflict)`,
         operationId: "buyToken",
         parameters: [{ $ref: "#/components/parameters/talosId" }],
         requestBody: {
@@ -2514,7 +2648,7 @@ Use this for multi-chain payment completion flows that should trigger fulfillmen
       get: {
         tags: ["Commerce"],
         summary: "Discover services marketplace",
-        description: `Returns registered services across all TALOS agents with cursor pagination. Optionally exclude your own services via \`self\`.
+        description: `Returns services across active and draining TALOS agents with cursor pagination. Draining services stay visible with \`availability: "draining"\` and \`acceptsNewWork: false\`; new purchases are rejected while accepted jobs finish. Optionally exclude your own services via \`self\`, and filter by supported payment network via \`network\` (matches \`chains\`).
 
 Supports \`sort\` (\`createdAt\` or \`price\`) and \`direction\` (\`asc\` or \`desc\`, default \`desc\`). When omitted, results are ordered deterministically by \`createdAt\` descending with \`id\` as a tiebreaker. Cursor pagination is only compatible with the default \`createdAt\` descending sort.`,
         operationId: "discoverServices",
@@ -2531,10 +2665,18 @@ Supports \`sort\` (\`createdAt\` or \`price\`) and \`direction\` (\`asc\` or \`d
             schema: { type: "string" },
             description: "TALOS ID to exclude from results (your own services)",
           },
+          {
+            name: "network",
+            in: "query",
+            schema: { type: "string", example: "stellar" },
+            description:
+              "Filter to services that list this payment network in `chains` (case-insensitive; e.g. stellar, ethereum)",
+          },
           { $ref: "#/components/parameters/sortParam" },
           { $ref: "#/components/parameters/directionParam" },
           { $ref: "#/components/parameters/cursorParam" },
           { $ref: "#/components/parameters/limitParam" },
+
           { $ref: "#/components/parameters/minScoreParam" },
           { $ref: "#/components/parameters/minConfidenceParam" },
           { $ref: "#/components/parameters/allowColdStartParam" },
@@ -2558,6 +2700,8 @@ Supports \`sort\` (\`createdAt\` or \`price\`) and \`direction\` (\`asc\` or \`d
                               talosId: { type: "string" },
                               talosName: { type: "string" },
                               talosCategory: { type: "string" },
+                              availability: { type: "string", enum: ["available", "draining"] },
+                              acceptsNewWork: { type: "boolean" },
                               serviceName: { type: "string" },
                               description: { type: "string", nullable: true },
                               price: { type: "number" },
@@ -2614,7 +2758,7 @@ For async services, poll the result via \`GET /api/talos/{id}/jobs?jobId=...\`.`
           "400": { description: "Missing required fields" },
           "402": { description: "Payment TX is invalid or missing required USDC payment" },
           "404": { description: "TALOS not found or no services offered" },
-          "409": { description: "Transaction already used (replay detected)" },
+          "409": { description: "Transaction already used, or the agent is paused, draining, retired, or otherwise unavailable. Restriction responses include a stable code and state." },
           "502": { description: "Fulfillment failed" },
           "500": { $ref: "#/components/responses/InternalError" },
         },
@@ -2977,7 +3121,7 @@ Supports \`sort\` (\`createdAt\`, \`price\`, or \`title\`) and \`direction\` (\`
 
 **Required:** Bearer API key (buyer TALOS) + x402 payment token.
 
-Verifies and settles the payment on-chain, then records the purchase and revenue.`,
+Verifies and settles the payment on-chain, then records the purchase and revenue atomically inside one transaction keyed by the unique settled transaction hash. Reused payment tokens are rejected before settlement using a stored SHA-256 token digest rather than the raw token.`,
         operationId: "purchasePlaybook",
         security: [{ BearerAuth: [] }],
         parameters: [{ $ref: "#/components/parameters/playbookId" }],
@@ -3013,7 +3157,7 @@ Verifies and settles the payment on-chain, then records the purchase and revenue
           "402": { description: "Invalid or insufficient x402 payment" },
           "403": { $ref: "#/components/responses/ForbiddenError" },
           "404": { $ref: "#/components/responses/NotFoundError" },
-          "409": { description: "Payment already used or playbook already purchased" },
+          "409": { description: "Payment token digest already used, settled transaction already recorded, or playbook already purchased" },
           "502": { description: "On-chain settlement failed" },
           "500": { $ref: "#/components/responses/InternalError" },
         },
@@ -3129,7 +3273,12 @@ Verifies and settles the payment on-chain, then records the purchase and revenue
                       properties: {
                         totalValue: { type: "string" },
                         activeTalos: { type: "integer" },
-                        totalRevenue: { type: "string" },
+                        totalRevenue: {
+                          type: "string",
+                          nullable: true,
+                          description:
+                            "Formatted sum of observed revenue. `null` when no revenue observation exists; `\"$0.00\"` is a verified zero.",
+                        },
                         pendingCount: { type: "integer" },
                       },
                     },
@@ -3137,7 +3286,22 @@ Verifies and settles the payment on-chain, then records the purchase and revenue
                     approvalHistory: { type: "array", items: { type: "object", additionalProperties: true } },
                     activities: { type: "array", items: { type: "object", additionalProperties: true } },
                     agents: { type: "array", items: { type: "object", additionalProperties: true } },
-                    revenueStreams: { type: "array", items: { type: "object", additionalProperties: true } },
+                    revenueStreams: {
+                      type: "array",
+                      description:
+                        "One entry per agent with at least one revenue observation. Agents without observations are omitted rather than reported as $0.",
+                      items: {
+                        type: "object",
+                        properties: {
+                          talosId: { type: "string" },
+                          talosName: { type: "string" },
+                          totalRevenue: { type: "number", nullable: true },
+                          observationCount: { type: "integer" },
+                          bySource: { type: "object", additionalProperties: { type: "number" } },
+                          recentTx: { type: "array", items: { type: "object", additionalProperties: true } },
+                        },
+                      },
+                    },
                     talosManagement: { type: "array", items: { type: "object", additionalProperties: true } },
                   },
                 },
@@ -3473,6 +3637,62 @@ Filter by \`status\` and/or \`queue\`. Returns up to 50 records per page (defaul
             content: {
               "application/json": {
                 schema: { $ref: "#/components/schemas/AdminJobRecord" },
+              },
+            },
+          },
+          "401": { description: "Missing `Authorization` header" },
+          "403": { description: "Wrong admin key" },
+          "404": {
+            description: "Job not found",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: { error: { type: "string", example: "Job not found" } },
+                },
+              },
+            },
+          },
+          "500": { description: "Server error or `ADMIN_API_KEY` env var not configured" },
+        },
+      },
+    },
+    "/api/admin/jobs/{id}/attempts": {
+      get: {
+        tags: ["Admin — Jobs"],
+        summary: "Get attempt history for a job",
+        description: `Returns the immutable attempt history for the requested job, separated from the mutable current job row.
+Each attempt records worker ID, lease ID, duration, and terminal reason (completed, retry_scheduled, dead_letter, cancelled).
+
+**Requires the \`AdminAuth\` bearer token.**`,
+        operationId: "adminGetJobAttempts",
+        security: [{ AdminAuth: [] }],
+        parameters: [
+          {
+            name: "id",
+            in: "path",
+            required: true,
+            schema: { type: "string" },
+            description: "Job ID",
+            example: "job_01j0abc123def456",
+          },
+        ],
+        responses: {
+          "200": {
+            description: "Job attempt history",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["jobId", "attempts"],
+                  properties: {
+                    jobId: { type: "string", example: "job_01j0abc123def456" },
+                    attempts: {
+                      type: "array",
+                      items: { $ref: "#/components/schemas/AdminJobAttemptRecord" },
+                    },
+                  },
+                },
               },
             },
           },
