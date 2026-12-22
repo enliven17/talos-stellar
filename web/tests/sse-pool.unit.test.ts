@@ -327,12 +327,14 @@ describe("SSE connection pool", () => {
     });
 
     it("exposes every counter in the snapshot and zeroes them on reset", () => {
-      __resetPool(1, 1);
+      __resetPool(2, 1);
       acquireConnection("GABC");
       acquireConnection("GABC"); // per-key rejection
       recordPerKeyCapRejection(); // quota-window rejection
+      acquireConnection("GXYZ");
+      acquireConnection(); // global rejection (pool full)
       releaseConnection("GABC");
-      acquireConnection(); // global rejection
+      releaseConnection("GXYZ");
 
       const snap = getSseMetrics();
       expect(snap.activeConnections).toBe(0);

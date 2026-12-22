@@ -405,7 +405,7 @@ describe("GET /api/events", () => {
     });
 
     it("resets rejection counters in __resetPool", async () => {
-      __resetPool(1);
+      __resetPool(0); // pool already full
       const res = await GET(makeRequest());
       expect(res.status).toBe(503);
       expect(getSseMetrics().globalCapRejections).toBe(1);
