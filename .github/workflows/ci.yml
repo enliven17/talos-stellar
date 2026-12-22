@@ -12,6 +12,26 @@ permissions:
 
 jobs:
 
+  tracked-syntax:
+    name: "check · tracked source syntax"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 20
+      - name: Install TypeScript parser dependency
+        run: pnpm install --frozen-lockfile --filter web
+      - name: Parse all tracked TypeScript, JavaScript and Python sources
+        run: pnpm syntax:check
+      - name: Test tracked-source syntax checker
+        run: pnpm syntax:test
   compatibility-manifest:
     name: "check · compatibility manifest"
     runs-on: ubuntu-latest
@@ -143,7 +163,7 @@ jobs:
   # ─────────────────────────────────────────────────────────────────
   package-check:
     name: "check · ${{ matrix.package }}"
-    needs: detect
+    needs: [detect, tracked-syntax]
     if: needs.detect.outputs.matrix != ''
     runs-on: ubuntu-latest
     strategy:
@@ -166,7 +186,7 @@ jobs:
         if: matrix.package == 'web' || matrix.package == 'sdk'
         uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
           package-manager: pnpm
@@ -197,10 +217,10 @@ jobs:
         if: matrix.package == 'contracts'
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32v1-none
 
       # ── Contract artifact cache (#635) ─────────────────────────────────
-      # Caches contracts/target/wasm32-unknown-unknown/release (the wasm
+      # Caches contracts/target/wasm32v1-none/release (the wasm
       # build output) keyed by OS + rustc fingerprint + strong content
       # hash of the contract build inputs from scripts/ci-contract-cache.sh
       # key-hash. Any input change → new key → miss → rebuild; restore-keys
@@ -227,7 +247,7 @@ jobs:
         uses: actions/cache/restore@v4
         continue-on-error: true
         with:
-          path: contracts/target/wasm32-unknown-unknown/release
+          path: contracts/target/wasm32v1-none/release
           key: ${{ runner.os }}-contracts-wasm-${{ steps.cache-key.outputs.toolchain }}-${{ steps.cache-key.outputs.hash }}
           restore-keys: |
             ${{ runner.os }}-contracts-wasm-${{ steps.cache-key.outputs.toolchain }}-
@@ -238,7 +258,7 @@ jobs:
 
       - name: "[contracts] Validate restored artifacts"
         if: matrix.package == 'contracts'
-        run: bash scripts/ci-contract-cache.sh validate contracts/target/wasm32-unknown-unknown/release
+        run: bash scripts/ci-contract-cache.sh validate contracts/target/wasm32v1-none/release
 
       # ── Per-package checks ──────────────────────────────────────
 
@@ -316,16 +336,16 @@ jobs:
       - name: "[contracts] WASM build"
         if: matrix.package == 'contracts'
         working-directory: contracts
-        run: cargo build --target wasm32-unknown-unknown --release
+        run: cargo build --target wasm32v1-none --release
 
       - name: "[contracts] Verify artifacts"
         if: matrix.package == 'contracts'
-        run: bash scripts/ci-contract-cache.sh verify contracts/target/wasm32-unknown-unknown/release
+        run: bash scripts/ci-contract-cache.sh verify contracts/target/wasm32v1-none/release
 
       - name: "[contracts] Save artifact cache"
         if: matrix.package == 'contracts' && steps.cache-restore.outcome == 'success' && steps.cache-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         continue-on-error: true
         with:
-          path: contracts/target/wasm32-unknown-unknown/release
+          path: contracts/target/wasm32v1-none/release
           key: ${{ steps.cache-restore.outputs.cache-primary-key }}

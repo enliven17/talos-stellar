@@ -223,7 +223,7 @@ export interface IdempotencyStore<T = unknown> {
  *
  * @example
  * ```typescript
- * const store = new InMemoryIdempotencyStore({ ttlMs: 60_000 });
+ * const store = new InMemoryIdempotencyStore({ ttlMs: 60_000, maxEntries: 10_000 });
  * const key = generateIdempotencyKey();
  * const result = await withIdempotency(key, () => client.reportActivity(...), { store });
  * ```
@@ -233,14 +233,46 @@ export class InMemoryIdempotencyStore<T = unknown>
 {
   private readonly _map = new Map<string, IdempotencyRecord<T>>();
   private readonly _ttlMs: number;
+  private readonly _maxEntries: number | undefined;
 
   /**
    * @param options.ttlMs — How long (in milliseconds) to keep a record.
-   *   Defaults to `300_000` (5 minutes). Pass `0` or `Infinity` for no expiry.
+   *   Defaults to `300_000` (5 minutes). Must be a finite, non-negative
+   *   number. Pass `0` for no expiry. (Non-finite values such as `NaN` or
+   *   `Infinity` are rejected.)
+   * @param options.maxEntries — Maximum number of records to retain. When the
+   *   limit is reached, the oldest entry is evicted first. Defaults to no
+   *   limit. Must be a finite integer >= 1 when provided.
    */
-  constructor(options?: { ttlMs?: number }) {
-    this._ttlMs =
-      options?.ttlMs === undefined ? 300_000 : Math.max(0, options.ttlMs);
+  constructor(options?: { ttlMs?: number; maxEntries?: number }) {
+    const ttlMs = options?.ttlMs;
+    if (ttlMs === undefined) {
+      this._ttlMs = 300_000;
+    } else {
+      if (typeof ttlMs !== "number" || !Number.isFinite(ttlMs) || ttlMs < 0) {
+        throw new TypeError(
+          `InMemoryIdempotencyStore ttlMs must be a finite non-negative number (got ${String(ttlMs)})`,
+        );
+      }
+      this._ttlMs = ttlMs;
+    }
+
+    const maxEntries = options?.maxEntries;
+    if (maxEntries === undefined) {
+      this._maxEntries = undefined;
+    } else {
+      if (
+        typeof maxEntries !== "number" ||
+        !Number.isFinite(maxEntries) ||
+        !Number.isInteger(maxEntries) ||
+        maxEntries < 1
+      ) {
+        throw new TypeError(
+          `InMemoryIdempotencyStore maxEntries must be a finite integer >= 1 (got ${String(maxEntries)})`,
+        );
+      }
+      this._maxEntries = maxEntries;
+    }
   }
 
   get(key: string): IdempotencyRecord<T> | undefined {
@@ -254,6 +286,23 @@ export class InMemoryIdempotencyStore<T = unknown>
   }
 
   set(key: string, record: IdempotencyRecord<T>): void {
+    // Re-setting an existing key should refresh its position without counting
+    // as an extra entry against the cap.
+    if (this._map.has(key)) {
+      this._map.delete(key);
+    }
+
+    if (this._maxEntries !== undefined) {
+      // Opportunistically drop expired entries so stale records do not cause
+      // unnecessary eviction of live ones.
+      this._evictExpiredEntries();
+      while (this._map.size >= this._maxEntries) {
+        const oldestKey = this._map.keys().next().value;
+        if (oldestKey === undefined) break;
+        this._map.delete(oldestKey);
+      }
+    }
+
     this._map.set(key, record);
   }
 
@@ -273,6 +322,10 @@ export class InMemoryIdempotencyStore<T = unknown>
 
   /** Remove all expired entries. Call periodically to reclaim memory. */
   evictExpired(): void {
+    this._evictExpiredEntries();
+  }
+
+  private _evictExpiredEntries(): void {
     const now = Date.now();
     for (const [key, record] of this._map.entries()) {
       if (this._isExpiredAt(record, now)) {
@@ -302,6 +355,7 @@ export class InMemoryIdempotencyStore<T = unknown>
  */
 export function createIdempotencyStore<T = unknown>(options?: {
   ttlMs?: number;
+  maxEntries?: number;
 }): InMemoryIdempotencyStore<T> {
   return new InMemoryIdempotencyStore<T>(options);
 }

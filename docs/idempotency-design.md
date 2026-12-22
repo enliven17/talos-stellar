@@ -179,6 +179,11 @@ The expiry instant is *derived*, not stored: a terminal row is never written aga
 column would duplicate that completion timestamp — the same parallel-source-of-truth problem
 the persistence model already avoids.
 
+Configuration values read from the environment (`IDEMPOTENCY_KEY_RETENTION_MS`,
+`IDEMPOTENCY_CLEANUP_BATCH_SIZE`) are parsed strictly as positive integers. A malformed
+value (for example `10abc`, `1e3`, `0`, or a negative number) falls back to the documented
+default and logs a warning that never includes the raw environment value.
+
 Reclamation runs through `cleanupExpiredIdempotencyKeys()` in
 `web/src/lib/idempotency/store.ts`, triggered by `POST /api/internal/idempotency/cleanup`:
 
@@ -190,6 +195,14 @@ Reclamation runs through `cleanupExpiredIdempotencyKeys()` in
   and left untouched. Missing tables/columns are reported as `table_missing` / `column_missing`
   rather than thrown.
 - Re-running is idempotent; a run with nothing expired is a cheap no-op `SELECT`.
+
+The same authenticated maintenance request also prunes consumed transfer nonces from
+`tls_consumed_nonces`. Each run processes at most the shared cleanup limit (default 500,
+hard-capped at 5,000) and reports the removed nonce count as `noncesDeleted`. A nonce is
+retained until its signed authorization expiry plus `NONCE_RETENTION_SECONDS` (one hour);
+nonces at the boundary or with a still-open authorization window are not deleted. Configure
+the scheduler with the existing `INTERNAL_IDEMPOTENCY_SECRET` header as documented in
+`web/.env.example`.
 
 ---
 

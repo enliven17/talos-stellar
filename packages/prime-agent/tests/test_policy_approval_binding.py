@@ -69,8 +69,12 @@ def _make_engine(threshold: float = 100.0, enabled: bool = True) -> PolicyEngine
 
 
 def test_compute_action_digest_deterministic():
-    digest1 = compute_action_digest("transfer_xlm", {"amount": 50, "to": "GB123"}, {"budget": 1000})
-    digest2 = compute_action_digest("transfer_xlm", {"amount": 50, "to": "GB123"}, {"budget": 1000})
+    digest1 = compute_action_digest(
+        "transfer_xlm", {"amount": 50, "to": "GB123"}, {"budget": 1000}
+    )
+    digest2 = compute_action_digest(
+        "transfer_xlm", {"amount": 50, "to": "GB123"}, {"budget": 1000}
+    )
     assert digest1 == digest2
     assert len(digest1) == 64
 
@@ -123,7 +127,9 @@ def test_policy_digest_changes_on_new_rule():
     new_rule = PolicyRule(
         rule_id="airdrop-limit",
         description="Limit airdrop",
-        conditions=(MatchCondition(field="action", operator="eq", value="airdrop_pulse"),),
+        conditions=(
+            MatchCondition(field="action", operator="eq", value="airdrop_pulse"),
+        ),
         decision=PolicyDecision.DENY,
         severity=Severity.BLOCKER,
         reason="No airdrops",
@@ -205,7 +211,9 @@ def test_verify_approved_execution_happy_path():
     _, approval = sim.create_approval(action, params)
 
     # Reviewer approves
-    approval.approve(decided_by="admin_alice", reason="Approved for dividend distribution")
+    approval.approve(
+        decided_by="admin_alice", reason="Approved for dividend distribution"
+    )
     assert approval.is_approved
 
     # Execution matches exact action, params, and policy
@@ -228,7 +236,10 @@ def test_verify_approved_execution_rejects_unapproved_status():
     with pytest.raises(ApprovalStatusError) as exc_info:
         engine.verify_approved_execution(approval, spec)
     assert "cannot be executed with status 'pending'" in str(exc_info.value)
-    assert engine.verify_approved_execution(approval, spec, raise_on_mismatch=False) is False
+    assert (
+        engine.verify_approved_execution(approval, spec, raise_on_mismatch=False)
+        is False
+    )
 
     # Reviewer rejected
     approval.reject(decided_by="admin_bob", reason="Too high")
@@ -250,14 +261,21 @@ def test_verify_approved_execution_rejects_action_name_tampering():
     with pytest.raises(ActionDigestMismatchError) as exc_info:
         engine.verify_approved_execution(approval, tampered_spec)
     assert "Action or parameters changed after review" in str(exc_info.value)
-    assert engine.verify_approved_execution(approval, tampered_spec, raise_on_mismatch=False) is False
+    assert (
+        engine.verify_approved_execution(
+            approval, tampered_spec, raise_on_mismatch=False
+        )
+        is False
+    )
 
 
 def test_verify_approved_execution_rejects_param_tampering():
     engine = _make_engine(threshold=100.0)
     sim = PolicySimulator(engine)
 
-    _, approval = sim.create_approval("transfer_xlm", {"amount": 150.0, "to": "G_LEGIT"})
+    _, approval = sim.create_approval(
+        "transfer_xlm", {"amount": 150.0, "to": "G_LEGIT"}
+    )
     approval.approve(decided_by="operator")
 
     # Attacker modifies amount from 150 to 1500
@@ -265,10 +283,17 @@ def test_verify_approved_execution_rejects_param_tampering():
     with pytest.raises(ActionDigestMismatchError) as exc_info:
         engine.verify_approved_execution(approval, tampered_spec)
     assert "Action or parameters changed after review" in str(exc_info.value)
-    assert engine.verify_approved_execution(approval, tampered_spec, raise_on_mismatch=False) is False
+    assert (
+        engine.verify_approved_execution(
+            approval, tampered_spec, raise_on_mismatch=False
+        )
+        is False
+    )
 
     # Attacker modifies recipient address
-    tampered_recipient = ActionSpec("transfer_xlm", {"amount": 150.0, "to": "G_ATTACKER"})
+    tampered_recipient = ActionSpec(
+        "transfer_xlm", {"amount": 150.0, "to": "G_ATTACKER"}
+    )
     with pytest.raises(ActionDigestMismatchError):
         engine.verify_approved_execution(approval, tampered_recipient)
 
@@ -295,7 +320,10 @@ def test_verify_approved_execution_rejects_policy_modified_after_review():
     with pytest.raises(PolicyDigestMismatchError) as exc_info:
         engine.verify_approved_execution(approval, spec)
     assert "Policies changed after review" in str(exc_info.value)
-    assert engine.verify_approved_execution(approval, spec, raise_on_mismatch=False) is False
+    assert (
+        engine.verify_approved_execution(approval, spec, raise_on_mismatch=False)
+        is False
+    )
     assert issubclass(PolicyDigestMismatchError, ApprovalBindingError)
 
 
@@ -324,7 +352,9 @@ def test_evaluate_approved_returns_denied_on_action_mismatch():
     engine = _make_engine(threshold=100.0)
     sim = PolicySimulator(engine)
 
-    _, approval = sim.create_approval("transfer_xlm", {"amount": 50.0}, approval_id="app-tamper")
+    _, approval = sim.create_approval(
+        "transfer_xlm", {"amount": 50.0}, approval_id="app-tamper"
+    )
     approval.approve(decided_by="operator")
 
     tampered_spec = ActionSpec("transfer_xlm", {"amount": 500.0})
@@ -338,7 +368,9 @@ def test_evaluate_approved_returns_denied_on_policy_mismatch():
     engine = _make_engine(threshold=100.0)
     sim = PolicySimulator(engine)
 
-    _, approval = sim.create_approval("transfer_xlm", {"amount": 50.0}, approval_id="app-policy-change")
+    _, approval = sim.create_approval(
+        "transfer_xlm", {"amount": 50.0}, approval_id="app-policy-change"
+    )
     approval.approve(decided_by="operator")
 
     # Modify policy
@@ -355,7 +387,9 @@ def test_evaluate_approved_returns_denied_on_unapproved_status():
     engine = _make_engine(threshold=100.0)
     sim = PolicySimulator(engine)
 
-    _, approval = sim.create_approval("transfer_xlm", {"amount": 50.0}, approval_id="app-pending")
+    _, approval = sim.create_approval(
+        "transfer_xlm", {"amount": 50.0}, approval_id="app-pending"
+    )
     spec = ActionSpec("transfer_xlm", {"amount": 50.0})
 
     result = engine.evaluate_approved(approval, spec)
@@ -414,7 +448,9 @@ def test_policy_approval_store_in_memory():
     assert fetched.action_digest == approval.action_digest
 
     assert len(store.list_pending()) == 1
-    updated = store.update_status("app-mem-1", "approved", decided_by="admin_carol", reason="looks good")
+    updated = store.update_status(
+        "app-mem-1", "approved", decided_by="admin_carol", reason="looks good"
+    )
     assert updated is not None
     assert updated.status == "approved"
     assert updated.decided_by == "admin_carol"
@@ -461,3 +497,25 @@ def test_localdb_policy_approval_persistence():
             assert store_fetched.action_digest == approval.action_digest
         finally:
             db.close()
+
+
+def test_policy_digest_tracks_reload_and_enabled_changes():
+    engine = _make_engine(threshold=100.0)
+    first = engine.policy_digest
+    assert engine.policy_digest == first  # cached value is stable
+
+    engine.reload(
+        [
+            Policy(
+                name="transfer-policy",
+                version="1.0.1",
+                priority=50,
+                rules=(_make_sample_rule(threshold=200.0),),
+            )
+        ]
+    )
+    after_reload = engine.policy_digest
+    assert after_reload != first
+
+    engine.enabled = False
+    assert engine.policy_digest not in (first, after_reload)

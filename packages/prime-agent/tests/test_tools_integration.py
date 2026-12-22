@@ -109,7 +109,7 @@ class TestCommercePurchaseFlow:
                 402,
                 json={
                     "price": 10.0,
-                    "payee": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+                    "payee": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
                     "token": "GBBD47UZQ5PBC4MUE4BBQWBW6IM5I46UYOWMUSFA67YPPY권",
                     "chainId": 280,
                 },
@@ -160,7 +160,7 @@ class TestCommercePurchaseFlow:
                 402,
                 json={
                     "price": 50.0,  # Above typical threshold
-                    "payee": "GBUQWP3BOUZX34ULNQG23RQ6F4YUSXHTQSXE7EV4EVOTVEVMHGHLJLMV",
+                    "payee": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
                 },
             )
         )
@@ -183,6 +183,16 @@ class TestCommercePurchaseFlow:
     @pytest.mark.asyncio
     async def test_purchase_service_budget_exceeded(self, mock_commerce_env: dict):
         """purchase_service rejects purchase if GTM budget exhausted."""
+        # The unit-based reservation is the budget gate, so it runs on the quote.
+        mock_commerce_env["api"].get_service = AsyncMock(
+            return_value=Response(
+                402,
+                json={
+                    "price": 5.0,
+                    "payee": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
+                },
+            )
+        )
         # Set up DB to show high spending
         mock_commerce_env["db"].get_spending_period = MagicMock(
             return_value=200.0  # Already spent full budget
@@ -471,8 +481,8 @@ class TestStellarPulseTokens:
         mock_api.request_transfer = AsyncMock(return_value={"status": "submitted"})
 
         recipients = json.dumps([
-            {"account": "GBUQWP3A", "amount": 10},
-            {"account": "GBUQWP3B", "amount": 20},
+            {"account": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX", "amount": 10},
+            {"account": "GAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPSABOV", "amount": 20},
         ])
 
         with patch(
@@ -498,8 +508,8 @@ class TestStellarPulseTokens:
         )
 
         recipients = json.dumps([
-            {"account": "GBUQWP3A", "amount": 100},
-            {"account": "GBUQWP3B", "amount": 100},
+            {"account": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX", "amount": 100},
+            {"account": "GAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPSABOV", "amount": 100},
         ])
 
         with patch(
@@ -758,8 +768,8 @@ class TestDeFiToolSpending:
             repay_res = await repay_loan(loan_id=loan_id, amount=150.0)
 
             assert repay_res["status"] == "repayment_recorded"
-            assert repay_res["amount"] == 150.0
-            assert repay_res["remaining"] == 350.0
+            assert repay_res["amount"] == "150.0000000"
+            assert repay_res["remaining"] == "350.0000000"
 
             # Spending period and today should increase by 150.0
             assert mock_db.get_spending_period(30) == 150.0

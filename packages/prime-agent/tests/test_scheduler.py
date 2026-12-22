@@ -43,7 +43,8 @@ def test_recurring_interval_accepts_supported_boundary():
     validate_recurring_task_interval(
         "dividend_distribution",
         MIN_RECURRING_TASK_INTERVAL_SECONDS,
-    )─
+    )
+
 
 def test_check_should_run_uses_clock_and_utc_boundaries():
     clock = FixedClock(datetime(2024, 1, 2, 6, 0, 0, tzinfo=timezone.utc))
@@ -76,13 +77,8 @@ def test_check_should_run_respects_configured_timezone_boundary():
 
 
 def test_check_should_run_handles_dst_gap_and_overlap():
-    try:
-        la_tz = ZoneInfo("America/Los_Angeles")
-        ny_tz = ZoneInfo("America/New_York")
-    except Exception:
-        pytest.skip("tzdata not available on this platform")
-    gap_now = datetime(2024, 3, 10, 3, 30, 0, tzinfo=la_tz)
-    overlap_now = datetime(2024, 11, 3, 1, 30, 0, tzinfo=ny_tz)
+    gap_now = datetime(2024, 3, 10, 3, 30, 0, tzinfo=ZoneInfo("America/Los_Angeles"))
+    overlap_now = datetime(2024, 11, 3, 1, 30, 0, tzinfo=ZoneInfo("America/New_York"))
 
     assert check_should_run(
         now=gap_now,
@@ -399,6 +395,11 @@ async def test_polling_wait_does_not_hold_task_slot(monkeypatch):
         def delay_until_next_attempt(self):
             return 3600
 
+        terminal = False
+
+        def cancel(self):
+            pass
+
     monkeypatch.setattr(scheduler_tasks, "DurableBackoff", NoWaitBackoff)
     shutdown = asyncio.Event()
     slots = asyncio.BoundedSemaphore(1)
@@ -462,6 +463,12 @@ async def test_task_list_gets_a_distinct_limiter_per_agent(monkeypatch):
             settings=SimpleNamespace(
                 scheduler_max_concurrent_tasks=2,
                 talos_id=agent_id,
+                # #1581 validates these before building tasks.
+                dividend_distribution_interval=3600,
+                agent_cycle_interval=60,
+                polling_interval=5,
+                heartbeat_interval=30,
+                job_heartbeat_interval=30,
             ),
             api=object(),
             db=object(),
@@ -756,7 +763,7 @@ async def test_loan_repayment_disabled_logs_warning_without_transfer():
         "id": 1,
         "outstanding_amount": 25.0,
         "loan_asset": "XLM",
-        "repayment_address": "G" + "A" * 55,
+        "repayment_address": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
     }
     settings, stellar_kit, api, db = _make_loan_deps(loans=[loan], auto_repay=False)
 
@@ -798,7 +805,7 @@ async def test_loan_repayment_requires_valid_repayment_address():
 
 @pytest.mark.asyncio
 async def test_loan_repayment_records_success_to_repayment_address():
-    repayment_address = "G" + "A" * 55
+    repayment_address = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
     loan = {
         "id": 3,
         "outstanding_amount": 40.0,
@@ -825,12 +832,38 @@ async def test_loan_repayment_records_success_to_repayment_address():
 
 
 @pytest.mark.asyncio
+async def test_loan_repayment_rejects_bad_checksum_address():
+    """A 56-char G-prefixed address that fails the StrKey checksum must not trigger a transfer."""
+    # This address has the right length and prefix but an invalid checksum.
+    bad_checksum_address = "GBADCHECKSUM" + "A" * 44  # 56 chars, starts with G, invalid checksum
+    loan = {
+        "id": 5,
+        "outstanding_amount": 30.0,
+        "loan_asset": "XLM",
+        "repayment_address": bad_checksum_address,
+    }
+    settings, stellar_kit, api, db = _make_loan_deps(loans=[loan])
+
+    result = await run_loan_repayment(
+        settings=settings,
+        stellar_kit=stellar_kit,
+        api=api,
+        db=db,
+    )
+
+    assert result["warnings"] == 1
+    api.request_transfer.assert_not_called()
+    db.record_repayment.assert_not_called()
+    db.update_schedule.assert_called_once_with("loan_repayment")
+
+
+@pytest.mark.asyncio
 async def test_loan_repayment_transfer_failure_does_not_record_repayment():
     loan = {
         "id": 4,
         "outstanding_amount": 40.0,
         "loan_asset": "XLM",
-        "repayment_address": "G" + "A" * 55,
+        "repayment_address": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
     }
     settings, stellar_kit, api, db = _make_loan_deps(
         loans=[loan],

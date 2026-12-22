@@ -75,6 +75,10 @@ Returns `BoundsError` for invalid bounds; a valid request never causes an unboun
 
 ---
 
+### `bounded_range_with_cursor(start_id, limit, bounds, end_exclusive) -> Result<(Range<u32>, Option<u32>), BoundsError>`
+
+Same range as `bounded_range`, plus a resume cursor: `Some(next_start)` when IDs remain before `end_exclusive` (pass it as the next `start_id`), or `None` when the sweep has reached the end. `ttl_batch` event topics are unchanged.
+
 ### `needs_touch(last_touched, current_ledger) -> bool`
 
 Convenience helper — returns `true` when `current_ledger - last_touched >= RENEWAL_THRESHOLD`.
@@ -114,11 +118,22 @@ pub struct KeyHealth {
 
 Accumulator tracking the outcome of a bounded batch sweep. Record each entry with `record(EntryOutcome)`, then call `emit(env)` to publish a `ttl_batch` event.
 
+```rust
+pub struct BatchSweep {
+    pub total: u32,   // existing entries visited (touched + skipped)
+    pub touched: u32, // existing entries whose TTL was bumped
+    pub skipped: u32, // existing entries outside the age window
+    pub absent: u32,  // ids with no entry (excluded from `total` and `ttl_batch`)
+}
+```
+
+Use `visited() -> u32` for the total number of ids visited (`total + absent`, saturating at `u32::MAX`).
+
 | `EntryOutcome` variant | Meaning |
 |------------------------|---------|
 | `Touched` | Entry existed and was re-written (TTL bumped) |
 | `Skipped` | Entry existed but fell outside the bounds window |
-| `Absent` | No entry for this ID |
+| `Absent` | No entry for this ID (counted in `absent`, excluded from `total` and `ttl_batch`) |
 
 ---
 

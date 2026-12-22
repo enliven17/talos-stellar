@@ -454,6 +454,14 @@ export const deleteAgentSchema = z.object({
   reason: z.string().min(1).max(1000),
   stellarPublicKey: z.string().min(1),
   signature: z.string().min(1),
+  /**
+   * Signed owner-proof message. Must be in the form:
+   *   talos:delete-agent:<talosId>:<isoTimestamp>
+   *
+   * The message binds the signature to the delete-agent action, the specific
+   * TALOS, and a freshness timestamp. Proofs older than 5 minutes or signed
+   * for a different action are rejected.
+   */
   message: z.string().min(1),
 });
 

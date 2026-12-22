@@ -564,7 +564,8 @@ describe("GET /api/leaderboard", () => {
     expect(found).toBeDefined();
     expect(found.name).toBe("E2E Test Agent");
     expect(typeof found.totalRevenue).toBe("number");
-    expect(typeof found.marketCap).toBe("number");
+    expect(typeof found.marketCap).toBe("string");
+    expect(found.marketCap).toMatch(/^-?\d+(\.\d+)?$/);
   });
 });
 
@@ -821,7 +822,8 @@ describe("GET /api/leaderboard", () => {
     expect(typeof found.patronCount).toBe("number");
     expect(typeof found.activityCount).toBe("number");
     expect(typeof found.totalRevenue).toBe("number");
-    expect(typeof found.marketCap).toBe("number");
+    expect(typeof found.marketCap).toBe("string");
+    expect(found.marketCap).toMatch(/^-?\d+(\.\d+)?$/);
   });
 });
 

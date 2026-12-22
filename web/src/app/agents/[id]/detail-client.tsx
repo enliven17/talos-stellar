@@ -16,8 +16,9 @@ import {
   useFinancialActionAnnouncement,
 } from "@/components/financial-action-announcement";
 import { TransactionReviewSheet, type TransactionPayload } from "@/components/transaction-review-sheet";
-import { TransactionReviewSheet, type TransactionPayload } from "@/components/transaction-review-sheet";
-import { OPERATOR_PUBLIC_KEY, USDC_ISSUER as STELLAR_USDC_ISSUER } from "@/lib/stellar-config";
+import { OPERATOR_PUBLIC_KEY, STELLAR_NETWORK, USDC_ISSUER as STELLAR_USDC_ISSUER } from "@/lib/stellar-config";
+import { computeExpectedUsdcStroops, formatUsdcUnits } from "@/lib/parse-price";
+import { useTranslation } from "@/lib/i18n";
 import {
   TabActivity,
   TabPatrons,
@@ -28,8 +29,6 @@ import {
   type DistPreview,
   type BuybackPreview,
 } from "./components";
-import { TransactionReviewSheet } from "@/components/agents/transaction-review-sheet";
-import { STELLAR_NETWORK } from "@/lib/stellar-config";
 
 
 interface ServiceInfo {
@@ -106,14 +105,40 @@ const TYPE_ICONS: Record<string, string> = {
   approval: "!!",
 };
 
+// The buy/service transactions below and the distribute/buyback routes all build
+// against Networks.TESTNET, so that is what the review sheet must report.
+const SUBMIT_NETWORK = "testnet" as const;
+
+const EMPTY_PAYLOAD: TransactionPayload = { amount: null, destination: null, network: null };
+
+type ReviewState = {
+  title: string;
+  payload: TransactionPayload;
+  run: () => Promise<void>;
+};
+
 const JOB_STATUS_STYLES: Record<string, string> = {
   completed: "text-accent font-bold",
   pending: "text-muted",
   failed: "text-red-600",
 };
 
+type ActionNotice = {
+  tone: "success" | "error";
+  message: string;
+};
+
+function asErrorMessage(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const text = value.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  if (!text) return null;
+  return text.length > 200 ? `${text.slice(0, 197)}...` : text;
+}
+
 export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
+  const { t } = useTranslation();
   const { announcement, announce } = useFinancialActionAnnouncement();
+  const [actionNotice, setActionNotice] = useState<ActionNotice | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const prevFocusedRef = useRef<HTMLElement | null>(null);
 
@@ -133,25 +158,17 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
     prevFocusedRef.current = null;
   }, [talos]);
   const [tab, setTab] = useState<Tab>("Overview");
-  const [reviewOpen, setReviewOpen] = useState<null | { kind: "buy" | "service"; payload: TransactionPayload }>(null);
-  const [reviewOpen, setReviewOpen] = useState<null | { kind: "buy" | "service"; payload: TransactionPayload }>(null);
   const [patronStatus, setPatronStatus] = useState<"none" | "loading" | "patron">("none");
+  // Review gate for agent-owner financial actions (#1470).
+  const [review, setReview] = useState<ReviewState | null>(null);
   const { isConnected, connect, address, signTransaction, signMessage } = useWallet();
+
+  const showNotice = useCallback((notice: ActionNotice) => {
+    setActionNotice(notice);
+  }, []);
+  const clearNotice = useCallback(() => setActionNotice(null), []);
   const isAgentOwner = Boolean(
     address && (address === talos.creatorPublicKey || address === talos.walletPublicKey)
-  const { isConnected, connect, address, signTransaction } = useWallet();
-  // Review gate for agent-owner financial actions (issue #1470).
-  const [reviewState, setReviewState] = useState<{
-    title: string;
-    detail?: string;
-    action: { amount: string; destination: string; network: "testnet" | "mainnet" };
-    onConfirm: () => Promise<void> | void;
-  } | null>(null);
-
-  const minRequired = talos.minPatronPulse ?? Math.floor(talos.totalSupply * 0.001);
-
-  const isPatron = talos.patrons.some(
-    (p) => p.stellarPublicKey === address && p.status === "active"
   );
 
   const minRequired =
@@ -188,19 +205,19 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
       if (res.ok) {
         setPatronStatus("patron");
       } else {
-        let msg = "Failed to register as Patron";
+        let msg = t("agentDetail.notices.patronRegisterFailed");
         try {
           const err = await res.json();
-          msg = err.error || msg;
+          msg = asErrorMessage(err?.error) ?? msg;
         } catch { /* non-JSON */ }
-        alert(msg);
+        showNotice({ tone: "error", message: msg });
         setPatronStatus("none");
       }
     } catch {
-      alert("Network error. Please try again.");
+      showNotice({ tone: "error", message: t("agentDetail.notices.networkError") });
       setPatronStatus("none");
     }
-  }, [address, talos.id, isPatron, myPulseBalance]);
+  }, [address, talos.id, isPatron, myPulseBalance, showNotice, t]);
 
   // ─── Buy Token modal ──────────────────────────────────────────────────────
   const [buyOpen, setBuyOpen] = useState(false);
@@ -209,39 +226,21 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
   const [buyResult, setBuyResult] = useState<{ txHash: string; message: string } | null>(null);
   const buyInputRef = useRef<HTMLInputElement>(null);
 
-  const priceNum = parseFloat(talos.pulsePrice.replace("$", "")) || 0;
+  const cleanPulsePrice = talos.pulsePrice.replace("$", "").trim();
+  const priceNum = parseFloat(cleanPulsePrice) || 0;
   const buyQty = Math.max(0, parseInt(buyAmount, 10) || 0);
-  const buyCost = Math.round(buyQty * priceNum * 100) / 100;
+  const buyCostStroops =
+    buyQty > 0 ? computeExpectedUsdcStroops(cleanPulsePrice, buyQty) : null;
+  const buyCost =
+    buyCostStroops !== null
+      ? Number(formatUsdcUnits(buyCostStroops))
+      : Math.round(buyQty * priceNum * 100) / 100;
+  const buyPaymentAmount =
+    buyCostStroops !== null
+      ? formatUsdcUnits(buyCostStroops, { fixed: true })
+      : buyCost.toFixed(7);
 
-  const handleBuyToken = useCallback(() => {
-    setReviewOpen({
-      kind: "buy",
-      payload: {
-        amount:
-          buyAmount && !Number.isNaN(Number(buyAmount))
-            ? (Number(buyAmount) * talos.pulsePrice).toFixed(2)
-            : null,
-        destination: talos.walletPublicKey ?? talos.creatorPublicKey ?? null,
-        network: process.env.NEXT_PUBLIC_STELLAR_NETWORK === "mainnet" ? "mainnet" : "testnet",
-      },
-    });
-  }, [buyAmount, talos.pulsePrice, talos.walletPublicKey, talos.creatorPublicKey]);
-
-  const submitBuyToken = useCallback(() => {
-    setReviewOpen({
-      kind: "buy",
-      payload: {
-        amount:
-          buyAmount && !Number.isNaN(Number(buyAmount))
-            ? (Number(buyAmount) * talos.pulsePrice).toFixed(2)
-            : null,
-        destination: talos.walletPublicKey ?? talos.creatorPublicKey ?? null,
-        network: process.env.NEXT_PUBLIC_STELLAR_NETWORK === "mainnet" ? "mainnet" : "testnet",
-      },
-    });
-  }, [buyAmount, talos.pulsePrice, talos.walletPublicKey, talos.creatorPublicKey]);
-
-  const submitBuyToken = useCallback(async () => {
+  const handleBuyTokenInner = useCallback(async () => {
     if (!address || buyQty <= 0) return;
     const actionId = `${talos.id}:buy-token:${Date.now()}`;
     setBuyStatus("buying");
@@ -288,7 +287,7 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
         Operation.payment({
           destination: recipient,
           asset: usdc,
-          amount: buyCost.toFixed(7),
+          amount: buyPaymentAmount,
         }),
       );
 
@@ -316,17 +315,23 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
         setBuyStatus("success");
         announce({ actionId, label: "Token purchase", outcome: "confirmed" });
       } else {
-        alert(data.error || "Purchase failed");
+        showNotice({
+          tone: "error",
+          message: asErrorMessage(data?.error) ?? t("agentDetail.notices.purchaseFailed"),
+        });
         setBuyStatus("error");
         announce({ actionId, label: "Token purchase", outcome: "failed" });
       }
     } catch (err: unknown) {
       console.error("[buy-token]", err);
-      alert(err instanceof Error ? err.message : "Transaction failed");
+      showNotice({
+        tone: "error",
+        message: asErrorMessage(err instanceof Error ? err.message : null) ?? t("agentDetail.notices.transactionFailed"),
+      });
       setBuyStatus("error");
       announce({ actionId, label: "Token purchase", outcome: "failed" });
     }
-  }, [address, buyQty, buyCost, talos.id, talos.agentWalletAddress, talos.stellarAssetCode, signTransaction, announce]);
+  }, [address, buyQty, buyPaymentAmount, talos.id, talos.agentWalletAddress, talos.stellarAssetCode, signTransaction, announce, showNotice, t]);
 
   const closeBuyModal = useCallback(() => {
     setBuyOpen(false);
@@ -352,56 +357,7 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
   const retryIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
-        return (
-    <>
-      <TransactionReviewSheet
-        open={reviewOpen !== null}
-        title={
-          reviewOpen?.kind === "buy"
-            ? "Buy PULSE tokens"
-            : "Pay for agent service"
-        }
-        payload={
-          reviewOpen?.payload ?? { amount: null, destination: null, network: null }
-        }
-        expectedNetwork={
-          (process.env.NEXT_PUBLIC_STELLAR_NETWORK === "mainnet" ? "mainnet" : "testnet") as
-            | "mainnet"
-            | "testnet"
-        }
-        onDismiss={() => setReviewOpen(null)}
-        onConfirm={async () => {
-          const pending = reviewOpen;
-          setReviewOpen(null);
-          if (pending?.kind === "buy") return handleBuyToken();
-          if (pending?.kind === "service") return handleServicePayment();
-        }}
-      />
-    <>
-      <TransactionReviewSheet
-        open={reviewOpen !== null}
-        title={
-          reviewOpen?.kind === "buy"
-            ? "Buy PULSE tokens"
-            : "Pay for agent service"
-        }
-        payload={
-          reviewOpen?.payload ?? { amount: null, destination: null, network: null }
-        }
-        expectedNetwork={
-          (process.env.NEXT_PUBLIC_STELLAR_NETWORK === "mainnet" ? "mainnet" : "testnet") as
-            | "mainnet"
-            | "testnet"
-        }
-        onDismiss={() => setReviewOpen(null)}
-        onConfirm={async () => {
-          const pending = reviewOpen;
-          setReviewOpen(null);
-          if (pending?.kind === "buy") return handleBuyToken();
-          if (pending?.kind === "service") return handleServicePayment();
-        }}
-      />
- => {
+    return () => {
       if (retryIntervalRef.current !== null) {
         clearInterval(retryIntervalRef.current);
       }
@@ -551,10 +507,13 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
           ),
         );
       } else {
-        alert(data.error || "Vote failed");
+        showNotice({
+          tone: "error",
+          message: asErrorMessage(data?.error) ?? t("agentDetail.notices.voteFailed"),
+        });
       }
     },
-    [address, talos.id],
+    [address, talos.id, showNotice, t],
   );
 
   const handlePropose = useCallback(async () => {
@@ -576,57 +535,20 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
         setProposeOpen(false);
         setProposeForm({ type: "strategy", title: "", description: "", amount: "" });
       } else {
-        alert(data.error || "Proposal failed");
+        showNotice({
+          tone: "error",
+          message: asErrorMessage(data?.error) ?? t("agentDetail.notices.proposalFailed"),
+        });
       }
     } finally {
       setProposeLoading(false);
     }
-  }, [address, talos.id, proposeForm]);
+  }, [address, talos.id, proposeForm, showNotice, t]);
 
   // ─── Revenue distribution ─────────────────────────────────────────────────
   const [distLoading, setDistLoading] = useState(false);
   const [distPreview, setDistPreview] = useState<DistPreview | null>(null);
   const [distError, setDistError] = useState<string | null>(null);
-  const [distPreview, setDistPreview] = useState<{
-    totalRevenue: number;
-    distributableAmount: number;
-    investorSharePercent: number;
-    breakdown: { stellarPublicKey: string; pulseAmount: number; sharePercent: string; estimatedUsdc: string }[];
-  } | null>(null);
-
-  // ─── Buyback state ───────────────────────────────────
-  const [buybackPreview, setBuybackPreview] = useState<{
-    totalRevenue: number; treasuryBalance: number; treasurySharePercent: number;
-    totalBuybackExecuted: number; operatorMitosBalance: number; circulatingSupply: number;
-  } | null>(null);
-  const [buybackLoading, setBuybackLoading] = useState(false);
-  const [buybackForm, setBuybackForm] = useState({ usdcAmount: "", mitosAmount: "" });
-
-  const loadBuybackPreview = useCallback(async () => {
-    const res = await fetch(`/api/talos/${talos.id}/revenue/buyback`);
-    if (res.ok) setBuybackPreview(await res.json());
-  }, [talos.id]);
-
-  const handleBuybackInner = useCallback(async () => {
-    if (!address) return;
-    setBuybackLoading(true);
-    try {
-      const res = await fetch(`/api/talos/${talos.id}/revenue/buyback`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          requesterPublicKey: address,
-          usdcAmount: Number(buybackForm.usdcAmount),
-          mitosAmount: Number(buybackForm.mitosAmount),
-        }),
-      });
-      const data = await res.json();
-      if (res.ok) { alert(data.message); loadBuybackPreview(); }
-      else alert(data.error || "Buyback failed");
-    } finally {
-      setBuybackLoading(false);
-    }
-  }, [address, talos.id, buybackForm, loadBuybackPreview]);
 
   const loadDistPreview = useCallback(async () => {
     setDistLoading(true);
@@ -659,20 +581,28 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
       });
       const data = await res.json();
       if (res.ok) {
-        alert(`Distributed! ${data.message}`);
+        showNotice({
+          tone: "success",
+          message: t("agentDetail.notices.distributeSuccess", {
+            message: asErrorMessage(data?.message) ?? "",
+          }).trim(),
+        });
         loadDistPreview();
         announce({ actionId, label: "Revenue distribution", outcome: "confirmed" });
       } else {
-        alert(data.error || "Distribution failed");
+        showNotice({
+          tone: "error",
+          message: asErrorMessage(data?.error) ?? t("agentDetail.notices.distributeFailed"),
+        });
         announce({ actionId, label: "Revenue distribution", outcome: "failed" });
       }
     } catch (error) {
       announce({ actionId, label: "Revenue distribution", outcome: "failed" });
-      throw error;
+      showNotice({ tone: "error", message: t("agentDetail.notices.networkError") });
     } finally {
       setDistLoading(false);
     }
-  }, [address, talos.id, loadDistPreview, announce]);
+  }, [address, talos.id, loadDistPreview, announce, showNotice, t]);
 
   // ─── Buyback ──────────────────────────────────────────────────────────────
   const [buybackPreview, setBuybackPreview] = useState<BuybackPreview | null>(null);
@@ -686,82 +616,6 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
   const loadBuybackPreview = useCallback(async () => {
     setBuybackLoading(true);
     setBuybackError(null);
-  // ─── Transaction review wrappers (issue #1470) ─────────────────
-  const handleBuyToken = useCallback(() => {
-    setReviewState({
-      title: "Buy Token",
-      detail: `${buyQty.toLocaleString()} ${talos.tokenSymbol} for $${buyCost.toFixed(2)}`,
-      action: {
-        amount: buyCost.toFixed(2),
-        destination:
-          talos.agentWalletAddress ?? OPERATOR_PUBLIC_KEY,
-        network: STELLAR_NETWORK,
-      },
-      onConfirm: () => {
-        setReviewState(null);
-        return handleBuyTokenInner();
-      },
-    });
-  }, [buyQty, buyCost, talos.agentWalletAddress, talos.tokenSymbol, handleBuyTokenInner]);
-
-  const handleRequestService = useCallback(() => {
-    if (!talos.service) return;
-    setReviewState({
-      title: "Request Service",
-      detail: talos.service.name,
-      action: {
-        amount: String(talos.service.price),
-        destination:
-          talos.service.stellarPublicKey || talos.agentWalletAddress || OPERATOR_PUBLIC_KEY,
-        network: STELLAR_NETWORK,
-      },
-      onConfirm: () => {
-        setReviewState(null);
-        return handleRequestServiceInner();
-      },
-    });
-  }, [talos.service, talos.agentWalletAddress, handleRequestServiceInner]);
-
-  const handleBuyback = useCallback(() => {
-    setReviewState({
-      title: "Treasury Buyback",
-      detail: `Burn ${buybackForm.mitosAmount || "0"} ${talos.tokenSymbol}`,
-      action: {
-        amount: Number(buybackForm.usdcAmount || "0").toFixed(2),
-        destination: talos.agentWalletAddress ?? OPERATOR_PUBLIC_KEY,
-        network: STELLAR_NETWORK,
-      },
-      onConfirm: () => {
-        setReviewState(null);
-        return handleBuybackInner();
-      },
-    });
-  }, [buybackForm, talos.agentWalletAddress, talos.tokenSymbol, handleBuybackInner]);
-
-  const handleDistribute = useCallback(() => {
-    const amount = distPreview?.distributableAmount ?? 0;
-    setReviewState({
-      title: "Revenue Distribution",
-      detail: `${distPreview?.breakdown.length ?? 0} holder(s)`,
-      action: {
-        amount: amount.toFixed(2),
-        destination: talos.agentWalletAddress ?? OPERATOR_PUBLIC_KEY,
-        network: STELLAR_NETWORK,
-      },
-      onConfirm: () => {
-        setReviewState(null);
-        return handleDistributeInner();
-      },
-    });
-  }, [distPreview, talos.agentWalletAddress, handleDistributeInner]);
-
-  const priceNum = parseFloat(talos.pulsePrice.replace("$", "")) || 0;
-  const buyQty = Math.max(0, parseInt(buyAmount, 10) || 0);
-  const buyCost = Math.round(buyQty * priceNum * 100) / 100;
-
-  const handleBuyTokenInner = useCallback(async () => {
-    if (!address || buyQty <= 0) return;
-    setBuyStatus("buying");
     try {
       const res = await fetch(`/api/talos/${talos.id}/revenue/buyback`);
       if (res.ok) {
@@ -777,7 +631,7 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
     }
   }, [talos.id]);
 
-  const handleBuyback = useCallback(async () => {
+  const handleBuybackInner = useCallback(async () => {
     if (!address) return;
     const actionId = `${talos.id}:buyback:${Date.now()}`;
     setBuybackLoading(true);
@@ -794,100 +648,94 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
       });
       const data = await res.json();
       if (res.ok) {
-        alert(data.message);
+        showNotice({
+          tone: "success",
+          message: asErrorMessage(data?.message) ?? t("agentDetail.notices.buybackSuccess", { message: "" }).trim(),
+        });
         loadBuybackPreview();
         announce({ actionId, label: "Treasury buyback", outcome: "confirmed" });
       } else {
-        alert(data.error || "Buyback failed");
+        showNotice({
+          tone: "error",
+          message: asErrorMessage(data?.error) ?? t("agentDetail.notices.buybackFailed"),
+        });
         announce({ actionId, label: "Treasury buyback", outcome: "failed" });
       }
     } catch (error) {
       announce({ actionId, label: "Treasury buyback", outcome: "failed" });
-      throw error;
+      showNotice({ tone: "error", message: t("agentDetail.notices.networkError") });
     } finally {
       setBuybackLoading(false);
     }
-  }, [address, talos.id, buybackForm, loadBuybackPreview, announce]);
-  }, [address, buyQty, buyCost, talos.id, talos.agentWalletAddress, talos.stellarAssetCode, signTransaction]);
+  }, [address, talos.id, buybackForm, loadBuybackPreview, announce, showNotice, t]);
 
-  // ─── Transaction review wrappers (issue #1470) ─────────────────
+  // ─── Transaction review wrappers (#1470) ──────────────────────────────────
+  // Each wrapper only opens the sheet; the sheet's confirm runs the original handler.
   const handleBuyToken = useCallback(() => {
-    setReviewState({
-      title: "Buy Token",
-      detail: `${buyQty.toLocaleString()} ${talos.tokenSymbol} for $${buyCost.toFixed(2)}`,
-      action: {
+    if (!address || buyQty <= 0) return;
+    setReview({
+      title: `Buy ${buyQty.toLocaleString()} ${talos.tokenSymbol}`,
+      payload: {
         amount: buyCost.toFixed(2),
-        destination:
-          talos.agentWalletAddress ?? OPERATOR_PUBLIC_KEY,
-        network: STELLAR_NETWORK,
+        destination: talos.agentWalletAddress ?? OPERATOR_PUBLIC_KEY,
+        network: SUBMIT_NETWORK,
       },
-      onConfirm: () => {
-        setReviewState(null);
-        return handleBuyTokenInner();
-      },
+      run: handleBuyTokenInner,
     });
-  }, [buyQty, buyCost, talos.agentWalletAddress, talos.tokenSymbol, handleBuyTokenInner]);
+  }, [address, buyQty, buyCost, talos.tokenSymbol, talos.agentWalletAddress, handleBuyTokenInner]);
 
   const handleRequestService = useCallback(() => {
-    if (!talos.service) return;
-    setReviewState({
-      title: "Request Service",
-      detail: talos.service.name,
-      action: {
+    if (!address || !talos.service) return;
+    setReview({
+      title: `Pay for ${talos.service.name}`,
+      payload: {
         amount: String(talos.service.price),
         destination:
           talos.service.stellarPublicKey || talos.agentWalletAddress || OPERATOR_PUBLIC_KEY,
-        network: STELLAR_NETWORK,
+        network: SUBMIT_NETWORK,
       },
-      onConfirm: () => {
-        setReviewState(null);
-        return handleRequestServiceInner();
-      },
+      run: handleRequestServiceInner,
     });
-  }, [talos.service, talos.agentWalletAddress, handleRequestServiceInner]);
-
-  const handleBuyback = useCallback(() => {
-    setReviewState({
-      title: "Treasury Buyback",
-      detail: `Burn ${buybackForm.mitosAmount || "0"} ${talos.tokenSymbol}`,
-      action: {
-        amount: Number(buybackForm.usdcAmount || "0").toFixed(2),
-        destination: talos.agentWalletAddress ?? OPERATOR_PUBLIC_KEY,
-        network: STELLAR_NETWORK,
-      },
-      onConfirm: () => {
-        setReviewState(null);
-        return handleBuybackInner();
-      },
-    });
-  }, [buybackForm, talos.agentWalletAddress, talos.tokenSymbol, handleBuybackInner]);
+  }, [address, talos.service, talos.agentWalletAddress, handleRequestServiceInner]);
 
   const handleDistribute = useCallback(() => {
-    const amount = distPreview?.distributableAmount ?? 0;
-    setReviewState({
-      title: "Revenue Distribution",
-      detail: `${distPreview?.breakdown.length ?? 0} holder(s)`,
-      action: {
-        amount: amount.toFixed(2),
-        destination: talos.agentWalletAddress ?? OPERATOR_PUBLIC_KEY,
-        network: STELLAR_NETWORK,
+    if (!address || !distPreview) return;
+    setReview({
+      title: "Distribute revenue to holders",
+      payload: {
+        amount: distPreview.distributableAmount.toFixed(2),
+        // The route pays every holder in the breakdown, not a single account.
+        destination: `${distPreview.breakdown.length} holders`,
+        network: SUBMIT_NETWORK,
       },
-      onConfirm: () => {
-        setReviewState(null);
-        return handleDistributeInner();
-      },
+      run: handleDistributeInner,
     });
-  }, [distPreview, talos.agentWalletAddress, handleDistributeInner]);
+  }, [address, distPreview, handleDistributeInner]);
 
-  const closeBuyModal = useCallback(() => {
-    setBuyOpen(false);
-    setBuyAmount("");
-    setBuyStatus("idle");
-    setBuyResult(null);
-  }, []);
+  const handleBuyback = useCallback(() => {
+    if (!address) return;
+    const usdc = Number(buybackForm.usdcAmount);
+    const [, mitosIssuer] = talos.stellarAssetCode.includes(":")
+      ? talos.stellarAssetCode.split(":")
+      : [];
+    setReview({
+      title: `Treasury buyback of ${buybackForm.mitosAmount || "0"} ${talos.tokenSymbol}`,
+      payload: {
+        amount: buybackForm.usdcAmount.trim() !== "" && Number.isFinite(usdc) ? String(usdc) : null,
+        // The buyback route pays the Mitos issuer.
+        destination: mitosIssuer ?? null,
+        network: SUBMIT_NETWORK,
+      },
+      run: handleBuybackInner,
+    });
+  }, [address, buybackForm, talos.stellarAssetCode, talos.tokenSymbol, handleBuybackInner]);
 
-  const REVENUE_HISTORY = talos.revenueHistory ?? [];
-  const maxRevenue = Math.max(...REVENUE_HISTORY.map((r) => r.amount), 1);
+  const dismissReview = useCallback(() => setReview(null), []);
+  const confirmReview = useCallback(async () => {
+    const pending = review;
+    setReview(null);
+    await pending?.run();
+  }, [review]);
 
   // ── Render ────────────────────────────────────────────────────────────────
   return (
@@ -899,6 +747,29 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
       >
         &larr; Agent Directory
       </Link>
+      {actionNotice ? (
+        <div
+          role={actionNotice.tone === "error" ? "alert" : "status"}
+          aria-live={actionNotice.tone === "error" ? "assertive" : "polite"}
+          aria-atomic="true"
+          data-testid="agent-action-notice"
+          className={`mt-4 border px-4 py-3 text-sm flex items-start justify-between gap-4 ${
+            actionNotice.tone === "error"
+              ? "border-red-400/40 text-red-400 bg-red-400/5"
+              : "border-accent/40 text-accent bg-accent/5"
+          }`}
+        >
+          <span className="min-w-0 break-words">{actionNotice.message}</span>
+          <button
+            type="button"
+            onClick={clearNotice}
+            className="shrink-0 text-xs underline underline-offset-2 hover:opacity-80"
+            aria-label={t("agentDetail.notices.dismiss")}
+          >
+            {t("agentDetail.notices.dismiss")}
+          </button>
+        </div>
+      ) : null}
 
       {/* Header */}
       <div className="mt-6 mb-8 flex flex-col md:flex-row md:items-start md:justify-between gap-4">
@@ -1264,7 +1135,7 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
                 <div className="flex justify-between gap-2">
                   <span className="text-muted shrink-0">Asset Code</span>
                   <span className="text-foreground font-mono truncate text-right">
-                    {talos.stellarAssetCode?.includes(":")
+                    {talos.stellarAssetCode.includes(":")
                       ? `${talos.stellarAssetCode.split(":")[0]}:${talos.stellarAssetCode.split(":")[1].slice(0, 6)}…`
                       : talos.stellarAssetCode || talos.tokenSymbol}
                   </span>
@@ -1526,23 +1397,6 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
 
 
       {/* Buy Token Modal */}
-      {/* ─── Transaction Review Sheet (issue #1470) ────────── */}
-      {reviewState && (
-        <TransactionReviewSheet
-          key={`${reviewState.title}-${reviewState.action.amount}-${reviewState.action.destination}-${reviewState.action.network}`}
-          action={reviewState.action}
-          title={reviewState.title}
-          detail={reviewState.detail}
-          onConfirm={() => {
-            const cb = reviewState.onConfirm;
-            setReviewState(null);
-            void cb();
-          }}
-          onDismiss={() => setReviewState(null)}
-        />
-      )}
-
-      {/* ─── Buy Token Modal ──────────────────────────────── */}
       {buyOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center">
           <div className="absolute inset-0 bg-black/60" onClick={closeBuyModal} />
@@ -1794,8 +1648,14 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
           </div>
         </div>
       )}
+      <TransactionReviewSheet
+        open={review !== null}
+        title={review?.title ?? ""}
+        payload={review?.payload ?? EMPTY_PAYLOAD}
+        expectedNetwork={STELLAR_NETWORK}
+        onConfirm={confirmReview}
+        onDismiss={dismissReview}
+      />
     </div>
-    </>
-    </>
   );
 }

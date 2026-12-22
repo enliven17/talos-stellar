@@ -48,6 +48,24 @@ describe("Deterministic HTTP Transcript Recorder & Replayer", () => {
       expect(sanitized["content-type"]).toBe("application/json");
       expect(sanitized["x-request-id"]).toBe("req-123");
     });
+
+    it("redacts signature headers by segment match", () => {
+      const sanitized = sanitizeTranscriptHeaders({
+        "x-talos-signature": "sig_talos_secret",
+        "x-webhook-signature": "sig_webhook_secret",
+        "x-signature": "sig_generic_secret",
+        "x-request-signature-sha256": "sig_prefixed_secret",
+        "x-signature-timestamp": "1700000000",
+        "content-type": "application/json",
+      });
+
+      expect(sanitized["x-talos-signature"]).toBe("[REDACTED]");
+      expect(sanitized["x-webhook-signature"]).toBe("[REDACTED]");
+      expect(sanitized["x-signature"]).toBe("[REDACTED]");
+      expect(sanitized["x-request-signature-sha256"]).toBe("[REDACTED]");
+      expect(sanitized["x-signature-timestamp"]).toBe("[REDACTED]");
+      expect(sanitized["content-type"]).toBe("application/json");
+    });
   });
 
   describe("TranscriptRecorder unit tests", () => {

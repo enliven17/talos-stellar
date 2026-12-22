@@ -27,6 +27,31 @@ describe('withTimeout utility', () => {
     await expect(timeoutPromise).rejects.toThrow('Custom timeout message');
   });
 
+  describe('AbortSignal cancellation (new behavior)', () => {
+    it('passes the AbortSignal to the operation', async () => {
+      const fn = vi.fn().mockResolvedValue('success');
+      await withTimeout(fn as any, 1000);
+      expect(fn).toHaveBeenCalledWith(expect.any(AbortSignal));
+      expect((fn.mock.calls[0][0] as AbortSignal).aborted).toBe(false);
+    });
+
+    it('rejects with TimeoutError when the operation times out', async () => {
+      const hangingFn = () => new Promise<never>(() => {});
+      await expect(withTimeout(hangingFn as any, 50)).rejects.toThrow(TimeoutError);
+    });
+
+    it('resolves successfully when the operation completes before the timeout', async () => {
+      const resolved = vi.fn().mockResolvedValue('success');
+      const result = await withTimeout(resolved as any, 1000);
+      expect(result).toBe('success');
+    });
+
+    it('rejects with the original error when the underlying promise rejects before timeout', async () => {
+      const rejectingFn = () => Promise.reject(new Error('upstream failure'));
+      await expect(withTimeout(rejectingFn as any, 1000)).rejects.toThrow('upstream failure');
+    });
+  });
+
   describe('timer cleanup (fake timers)', () => {
     beforeEach(() => {
       vi.useFakeTimers();

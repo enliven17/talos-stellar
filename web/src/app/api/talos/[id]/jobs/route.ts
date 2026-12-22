@@ -7,6 +7,8 @@ import { tlsTalos, tlsCommerceServices, tlsCommerceJobs, tlsRevenues } from "@/d
 import { eq, and } from "drizzle-orm";
 import { fulfillInstant } from "@/lib/fulfillment";
 import { OPERATOR_PUBLIC_KEY, USDC_ISSUER } from "@/lib/stellar-config";
+import { getNetworkPassphrase } from "@/lib/stellar";
+import { isSignedForNetwork } from "@/lib/tx-network";
 import { ingestJobToLedger } from "@/lib/reputation-ledger";
 import { applyQuotaHeaders, checkAndIncrementQuota, quotaExceededResponse } from "@/lib/quota";
 import { registerTx } from "@/lib/reconciler";
@@ -89,14 +91,33 @@ class PaymentVerificationError extends Error {
   }
 }
 
+/** Thrown when the XDR cannot be decoded with the configured network passphrase. */
+class NetworkPassphraseMismatchError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NetworkPassphraseMismatchError";
+  }
+}
+
 async function submitAndVerifyPayment(
   signedXdr: string,
   expectedAmount: string,
   expectedRecipient: string,
 ): Promise<{ txHash: string }> {
-  const { TransactionBuilder, Horizon, Networks, Asset } = await import("@stellar/stellar-sdk");
-  const server = new Horizon.Server("https://horizon-testnet.stellar.org");
-  const tx = TransactionBuilder.fromXDR(signedXdr, Networks.TESTNET);
+  const { TransactionBuilder, Horizon, Asset } = await import("@stellar/stellar-sdk");
+  const networkPassphrase = getNetworkPassphrase();
+  const server = new Horizon.Server(process.env.STELLAR_HORIZON_URL ?? "https://horizon-testnet.stellar.org");
+  let tx: ReturnType<typeof TransactionBuilder.fromXDR>;
+  try {
+    tx = TransactionBuilder.fromXDR(signedXdr, networkPassphrase);
+  } catch {
+    throw new NetworkPassphraseMismatchError("Signed transaction XDR could not be decoded.");
+  }
+  if (!isSignedForNetwork(tx)) {
+    throw new NetworkPassphraseMismatchError(
+      "Transaction was signed for a different network. Check STELLAR_NETWORK configuration.",
+    );
+  }
 
   // Any error thrown here (network outage, node error, XDR parse failure)
   // means the transaction has NOT landed on-chain — the user was NOT charged
@@ -293,6 +314,9 @@ async function _POST(
         // PaymentVerificationError: the TX was submitted and funds were
         // transferred, but the operations did not match the expected payment
         // terms.  The user's payment cannot be undone — NOT retryable.
+        if (err instanceof NetworkPassphraseMismatchError) {
+          return Response.json({ error: err.message }, { status: 400 });
+        }
         if (err instanceof PaymentVerificationError) {
           return Response.json(
             {

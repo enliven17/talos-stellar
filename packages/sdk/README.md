@@ -786,6 +786,7 @@ The table below catalogs all 28 exported error classes, when they occur, whether
 | 502/503/504 | `TalosServerRetryableError` | `server_error` | yes | — |
 | network | `TalosTransportError` | `transport_error` | yes | `cause?: unknown` |
 | abort/timeout | `TalosTimeoutError` | `timeout_error` | yes | — |
+| retry cannot fit request deadline | `TalosDeadlineExceededError` | `deadline_exceeded` | no | `retryDelayMs`, `remainingMs`, and final response metadata |
 | 2xx (negotiation) | `TalosCapabilityError` | `capability_error` | no | `required`, `available` |
 
 Every error also exposes:
@@ -1036,10 +1037,84 @@ switch (error.code) {
   case "forbidden":            return alertForbidden();
   case "transport_error":      return scheduleRetry(2000);
   case "timeout_error":        return scheduleRetry(2000);
+  case "capability_error":     return failFast(error); // endpoint can't serve this call
   default:
     throw error;
 }
 ```
+
+### Per-request endpoint capability negotiation
+
+Every read/write/list call accepts an optional `requireCapabilities` field on
+its per-call options (`ReadOptions`, `WriteOptions`, `CursorRequestOptions`).
+After a 2xx response, the client reads a **bounded** capability snapshot from
+the response headers and fails explicitly when a required capability is not
+advertised — before the body is consumed, so a caller never acts on a response
+from an endpoint it cannot safely talk to.
+
+The endpoint advertises capabilities via two response headers:
+
+- `x-talos-api-version` — a single version string (e.g. `"v1"`).
+- `x-talos-features` — a comma-separated list of feature flags.
+
+Both are trimmed on read; feature flags are deduplicated and bounded in count
+and length so a hostile or misconfigured endpoint cannot exhaust memory.
+Matching is exact and case-sensitive after trimming. A mismatch throws a
+`TalosCapabilityError` (code `capability_error`, not retryable) carrying the
+`required` constraints and the bounded `available` snapshot the endpoint
+actually returned.
+
+```typescript
+import { TalosCapabilityError } from "@talos-protocol/sdk";
+
+try {
+  const talos = await client.getTalos("talos-1", {
+    requireCapabilities: {
+      apiVersion: "v1",          // single version, or ["v1", "v2"]
+      features: ["streaming"],   // every flag must be advertised
+    },
+  });
+} catch (error) {
+  if (error instanceof TalosCapabilityError) {
+    // Deterministic endpoint state — do not retry.
+    log.error("endpoint missing capability:", error.message, error.available);
+  }
+}
+```
+
+`requireCapabilities` is purely opt-in: omit it to preserve the prior
+accept-any-2xx behavior. A capability mismatch is never retried and never
+routed to the `onError` observer (the endpoint returned a usable 2xx). The
+pure parsers `parseEndpointCapabilities`, `satisfiesCapabilities`, and
+`describeCapabilityMismatch` are exported for direct testing.
+
+---
+
+### Synthetic event-stream fault fixtures
+
+The SDK exports a deterministic, network-free fixture kit for exercising SSE
+and reconnect behavior:
+
+```typescript
+import {
+  getEventStreamFaultFixture,
+  createSyntheticEventStreamTransport,
+  TalosEventStream,
+} from "@talos-protocol/sdk";
+
+const fixture = getEventStreamFaultFixture("reconnect-race")!;
+const transport = createSyntheticEventStreamTransport(fixture);
+const stream = new TalosEventStream("http://synthetic.invalid", {
+  fetch: transport.fetch,
+  maxReconnectAttempts: 1,
+  jitter: false,
+});
+```
+
+The kit includes `truncated-frame`, `history-gap`, and `reconnect-race`
+fixtures. Fixtures are immutable, deterministic, and contain no secrets or
+network endpoints. History gaps expose missing numeric event IDs; reconnect
+fixtures replay synthetic frames and verify `Last-Event-ID` handling.
 
 ---
 
@@ -1074,6 +1149,15 @@ disables the deadline for that call.
      `metadata` is secret-free (`code`, `status`, `isRetryable`, and optional `retryAfterMs`);
      the compatibility `error` and `delayMs` fields are redacted, and no Authorization
      headers, request/response bodies, payment payloads, or cause values are exposed.
+
+3. **Client-wide Retry Budget (`retryBudget`)** — opt-in token bucket shared by
+   all requests made through one `TalosClient`. It starts empty, adds
+   `retryRatio` tokens for each first attempt, and refills at
+   `minRetriesPerSecond`, up to `capacity`. The defaults are `0.1`, `0.1`, and
+   `10`, respectively. A request that has an eligible retry but cannot acquire
+   a token returns its original error without retrying; the retry observer
+   receives `reason: "budget-exhausted"` and `metadata.budgetExhausted: true`.
+   Omit `retryBudget` to retain the existing per-request retry behavior.
 
 ```typescript
 import {
@@ -1128,6 +1212,13 @@ const client = new TalosClient({
         `[Retry ${attempt}] ${reason} in ${nextDelayMs}ms due to ${metadata.code} (${metadata.status})`,
       );
     },
+  },
+
+  // Optional shared outage protection (tokens start empty):
+  retryBudget: {
+    retryRatio: 0.1,          // tokens granted per first attempt
+    minRetriesPerSecond: 0.1, // background refill rate
+    capacity: 10,             // maximum accumulated tokens
   },
 
   onError: ({ error, path, method, attempt, durationMs }) => {
@@ -1222,7 +1313,7 @@ For SDK support cases and reliable diagnostics, `TalosClient` supports recording
 ### Privacy & Safety Guarantees
 - **No private request bodies**: Request payloads are **never recorded** (omitted completely).
 - **Sanitized paths**: Sensitive credential parameters in query strings (`token`, `apiKey`, `signature`, `payment`, etc.) are automatically replaced with `[REDACTED]`.
-- **Sanitized headers**: Headers such as `Authorization`, `X-Api-Key`, `Cookie`, and `X-Payment` are redacted in both request and response records.
+- **Sanitized headers**: Sensitive headers are redacted in both request and response records, including `Authorization`, `X-Api-Key`, `Cookie`, `X-Payment`, and any header whose name contains a sensitive segment such as `signature` (for example `X-Talos-Signature` and `X-Webhook-Signature`).
 - **Accurate timings**: Records exact `durationMs` and ISO 8601 `startedAt` timestamps.
 
 ### Recording Transcripts

@@ -131,7 +131,7 @@ class TestEngineAccessors:
     def test_disabled_engine_short_circuit_message(self):
         engine = PolicyEngine()
         engine.enabled = False
-        result = engine.evaluate(ActionSpec(action="anything"))
+        result = engine.evaluate(ActionSpec(action="purchase_service"))
         assert result.decision.value == "approve"
         assert "disabled" in result.evidence[0]
 
@@ -142,7 +142,7 @@ class TestEngineAccessors:
 
     def test_evaluate_sync_alias(self):
         engine = PolicyEngine()
-        result = engine.evaluate_sync(ActionSpec(action="anything"))
+        result = engine.evaluate_sync(ActionSpec(action="purchase_service"))
         assert result.decision.value == "approve"
 
 

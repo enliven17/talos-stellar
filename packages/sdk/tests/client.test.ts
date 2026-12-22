@@ -755,6 +755,61 @@ it("should fetch one activity page with typed cursor response", async () => {
   });
 
   describe("Request and Retry Policy", () => {
+    it("shares a retry budget across requests and refills it using the injected clock", async () => {
+      let now = 0;
+      const retryEvents: Array<{ reason: string; metadata: { budgetExhausted?: boolean } }> = [];
+      const budgetClient = new TalosClient({
+        baseUrl: "http://localhost:3000",
+        retryPolicy: {
+          maxAttempts: 3,
+          baseDelayMs: 0,
+          maxDelayMs: 0,
+          jitter: false,
+          onRetry: (event) => retryEvents.push(event),
+        },
+        retryBudget: {
+          retryRatio: 0.5,
+          minRetriesPerSecond: 0.5,
+          capacity: 1,
+          now: () => now,
+        },
+      });
+      const unavailable = () => ({
+        ok: false,
+        status: 503,
+        headers: new Headers(),
+        text: async () => "Service unavailable",
+      }) as Response;
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(unavailable())
+        .mockResolvedValueOnce(unavailable())
+        .mockResolvedValueOnce(unavailable())
+        .mockResolvedValueOnce(unavailable())
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ id: "recovered" }),
+        } as Response);
+
+      await expect(budgetClient.getTalos("first")).rejects.toBeInstanceOf(TalosServerRetryableError);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(retryEvents[retryEvents.length - 1]).toMatchObject({
+        reason: "budget-exhausted",
+        metadata: { budgetExhausted: true },
+      });
+
+      await expect(budgetClient.getTalos("second")).rejects.toBeInstanceOf(TalosServerRetryableError);
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(retryEvents[retryEvents.length - 1]).toMatchObject({
+        reason: "budget-exhausted",
+        metadata: { budgetExhausted: true },
+      });
+
+      now = 2_000;
+      await expect(budgetClient.getTalos("third")).resolves.toEqual({ id: "recovered" });
+      expect(fetch).toHaveBeenCalledTimes(5);
+      expect(retryEvents.some((event) => event.reason === "status-code")).toBe(true);
+    });
+
     it("rejects a retry delay that exceeds the remaining deadline and preserves response metadata", async () => {
       const deadlineClient = new TalosClient({
         baseUrl: "http://localhost:3000",
@@ -1863,7 +1918,7 @@ describe("Typed SDK Error Hierarchy", () => {
         nextDelayMs: 0,
         delayMs: 0,
         metadata: {
-          code: "server_retryable_error",
+          code: "server_error",
           status: 503,
           isRetryable: true,
         },

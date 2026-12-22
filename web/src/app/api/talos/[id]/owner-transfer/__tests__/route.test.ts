@@ -15,6 +15,11 @@ const mocks = vi.hoisted(() => {
 
 vi.mock("@/db", () => ({ db: mocks.mockDb }));
 
+const verifyMock = vi.hoisted(() => vi.fn(() => true));
+vi.mock("@stellar/stellar-sdk", () => ({
+  Keypair: { fromPublicKey: vi.fn(() => ({ verify: verifyMock })) },
+}));
+
 vi.mock("@/lib/tracing", () => ({
   withTraceContext:
     (fn: (...args: unknown[]) => unknown) =>
@@ -57,7 +62,10 @@ function makePostRequest(id: string, body: Record<string, unknown>) {
 // ─── GET tests ────────────────────────────────────────────────────────────────
 
 describe("GET /api/talos/[id]/owner-transfer", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    verifyMock.mockReturnValue(true);
+  });
 
   it("returns 200 with preview shape for an active agent", async () => {
     mocks.selectMock
@@ -84,7 +92,7 @@ describe("GET /api/talos/[id]/owner-transfer", () => {
     expect(Array.isArray(body.affectedPermissions)).toBe(true);
     expect(body.affectedPermissions.length).toBeGreaterThan(0);
     expect(body.pendingObligations.pendingJobs).toBe(2);
-    expect(body.pendingObligations.undistributedRevenueUSDC).toBeCloseTo(20, 4);
+    expect(body.pendingObligations.undistributedRevenueUSDC).toBe("20");
     expect(body.pendingObligations.activePatronCount).toBe(5);
     expect(typeof body.previewedAt).toBe("string");
   });
@@ -133,13 +141,84 @@ describe("GET /api/talos/[id]/owner-transfer", () => {
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.currentOwner).toBeNull();
+    expect(body.pendingObligations.undistributedRevenueUSDC).toBe("0");
+  });
+
+  it.each([
+    ["0.300000", "0.100000", "0.2"],
+    ["9007199254740993.000001", "0.000001", "9007199254740993"],
+    ["1000000000.0000001", "1000000000.0000000", "0.0000001"],
+  ])(
+    "serializes exact undistributedRevenueUSDC string for %s - %s -> %s",
+    async (revenueTotal, dividendTotal, expected) => {
+      mocks.selectMock
+        .mockReturnValueOnce(makeSelectChain([{ id: "talos_prec", creatorPublicKey: VALID_OWNER, retiredAt: null }]))
+        .mockReturnValueOnce(makeSelectChain([{ count: 1 }]))
+        .mockReturnValueOnce(makeSelectChain([{ total: revenueTotal }]))
+        .mockReturnValueOnce(makeSelectChain([{ total: dividendTotal }]))
+        .mockReturnValueOnce(makeSelectChain([{ count: 2 }]));
+
+      const { GET } = await import("../route");
+      const res = await GET(makeGetRequest("talos_prec"), {
+        params: Promise.resolve({ id: "talos_prec" }),
+      });
+
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(typeof body.pendingObligations.undistributedRevenueUSDC).toBe("string");
+      expect(body.pendingObligations.undistributedRevenueUSDC).toBe(expected);
+    },
+  );
+
+  it("clamps undistributedRevenueUSDC to \"0\" when dividends exceed revenue", async () => {
+    mocks.selectMock
+      .mockReturnValueOnce(makeSelectChain([{ id: "talos_over", creatorPublicKey: VALID_OWNER, retiredAt: null }]))
+      .mockReturnValueOnce(makeSelectChain([{ count: 0 }]))
+      .mockReturnValueOnce(makeSelectChain([{ total: "10.000000" }]))
+      .mockReturnValueOnce(makeSelectChain([{ total: "25.000000" }]))
+      .mockReturnValueOnce(makeSelectChain([{ count: 1 }]));
+
+    const { GET } = await import("../route");
+    const res = await GET(makeGetRequest("talos_over"), {
+      params: Promise.resolve({ id: "talos_over" }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.pendingObligations.undistributedRevenueUSDC).toBe("0");
+  });
+
+  it("fails closed with 500 when aggregated amounts cannot be parsed as exact USDC decimals", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      mocks.selectMock
+        .mockReturnValueOnce(makeSelectChain([{ id: "talos_bad", creatorPublicKey: VALID_OWNER, retiredAt: null }]))
+        .mockReturnValueOnce(makeSelectChain([{ count: 0 }]))
+        .mockReturnValueOnce(makeSelectChain([{ total: "1e5" }]))
+        .mockReturnValueOnce(makeSelectChain([{ total: "0" }]))
+        .mockReturnValueOnce(makeSelectChain([{ count: 0 }]));
+
+      const { GET } = await import("../route");
+      const res = await GET(makeGetRequest("talos_bad"), {
+        params: Promise.resolve({ id: "talos_bad" }),
+      });
+
+      expect(res.status).toBe(500);
+      const body = await res.json();
+      expect(body).toEqual({ error: "Internal server error" });
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });
 
 // ─── POST tests ───────────────────────────────────────────────────────────────
 
 describe("POST /api/talos/[id]/owner-transfer", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    verifyMock.mockReturnValue(true);
+  });
 
   it("returns 400 when newOwner is missing", async () => {
     const { POST } = await import("../route");
@@ -165,6 +244,7 @@ describe("POST /api/talos/[id]/owner-transfer", () => {
       makePostRequest("talos_1", {
         newOwner: VALID_OWNER,
         expectedOwner: VALID_OWNER,
+        signature: "c2ln",
         requestedBy: VALID_OWNER,
       }),
       { params: Promise.resolve({ id: "talos_1" }) },
@@ -180,6 +260,7 @@ describe("POST /api/talos/[id]/owner-transfer", () => {
       makePostRequest("talos_1", {
         newOwner: "not-stellar",
         expectedOwner: VALID_OWNER,
+        signature: "c2ln",
         requestedBy: VALID_OWNER,
       }),
       { params: Promise.resolve({ id: "talos_1" }) },
@@ -200,11 +281,43 @@ describe("POST /api/talos/[id]/owner-transfer", () => {
       makePostRequest("missing", {
         newOwner: VALID_NEW,
         expectedOwner: VALID_OWNER,
+        signature: "c2ln",
         requestedBy: VALID_OWNER,
       }),
       { params: Promise.resolve({ id: "missing" }) },
     );
     expect(res.status).toBe(404);
+  });
+
+  it("returns 401 without touching the database when the signature is missing", async () => {
+    const { POST } = await import("../route");
+    const res = await POST(
+      makePostRequest("talos_1", { expectedOwner: VALID_OWNER, newOwner: VALID_NEW, requestedBy: VALID_OWNER }),
+      { params: Promise.resolve({ id: "talos_1" }) },
+    );
+    expect(res.status).toBe(401);
+    expect(mocks.transactionMock).not.toHaveBeenCalled();
+  });
+
+  it("returns 401 when the signature does not verify for requestedBy over the exact transfer", async () => {
+    verifyMock.mockReturnValue(false);
+    const { POST } = await import("../route");
+    const { ownerTransferMessage } = await import("@/lib/governance/owner-transfer");
+    const res = await POST(
+      makePostRequest("talos_1", {
+        expectedOwner: VALID_OWNER,
+        newOwner: VALID_NEW,
+        signature: "c2ln",
+        requestedBy: VALID_OWNER,
+      }),
+      { params: Promise.resolve({ id: "talos_1" }) },
+    );
+    expect(res.status).toBe(401);
+    expect(mocks.transactionMock).not.toHaveBeenCalled();
+    expect(verifyMock).toHaveBeenCalledWith(
+      Buffer.from(ownerTransferMessage("talos_1", VALID_OWNER, VALID_NEW), "utf8"),
+      Buffer.from("c2ln", "base64"),
+    );
   });
 
   it("returns 403 when requestedBy does not match current owner", async () => {
@@ -222,6 +335,7 @@ describe("POST /api/talos/[id]/owner-transfer", () => {
       makePostRequest("talos_1", {
         newOwner: VALID_NEW,
         expectedOwner: VALID_OWNER,
+        signature: "c2ln",
         requestedBy: VALID_OTHER, // different from current owner
       }),
       { params: Promise.resolve({ id: "talos_1" }) },
@@ -245,6 +359,7 @@ describe("POST /api/talos/[id]/owner-transfer", () => {
       makePostRequest("talos_1", {
         newOwner: VALID_NEW,
         expectedOwner: VALID_OWNER, // stale — owner already changed
+        signature: "c2ln",
         requestedBy: VALID_OWNER,
       }),
       { params: Promise.resolve({ id: "talos_1" }) },
@@ -257,7 +372,7 @@ describe("POST /api/talos/[id]/owner-transfer", () => {
   it("returns 200 with transfer details on success", async () => {
     const transferredAt = new Date("2025-06-01T12:00:00.000Z");
     mocks.transactionMock.mockImplementationOnce(async (fn: (tx: unknown) => unknown) => {
-      let callCount = 0;
+      const callCount = 0;
       const fakeTx = {
         select: vi.fn().mockReturnValue(
           makeSelectChain([{ id: "talos_1", creatorPublicKey: VALID_OWNER, retiredAt: null }]),
@@ -280,6 +395,7 @@ describe("POST /api/talos/[id]/owner-transfer", () => {
       makePostRequest("talos_1", {
         newOwner: VALID_NEW,
         expectedOwner: VALID_OWNER,
+        signature: "c2ln",
         requestedBy: VALID_OWNER,
       }),
       { params: Promise.resolve({ id: "talos_1" }) },

@@ -5,7 +5,14 @@ import { tlsTalos, tlsPatrons, tlsRevenues, tlsTokenPurchases } from "@/db/schem
 import { eq, and } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { getAccountInfo, getNetworkPassphrase, getUSDCIssuer } from "@/lib/stellar";
+import { isSignedForNetwork } from "@/lib/tx-network";
 import { OPERATOR_PUBLIC_KEY } from "@/lib/stellar-config";
+import {
+  computeExpectedUsdcStroops,
+  formatUsdcUnits,
+  parseUsdcUnits,
+  USDC_DECIMALS,
+} from "@/lib/parse-price";
 import { logger } from "@/lib/logger";
 import { registerTx } from "@/lib/reconciler";
 
@@ -29,9 +36,11 @@ import { registerTx } from "@/lib/reconciler";
  *
  * Flow:
  * 1. Validate request body
- * 2. Fetch Talos, compute cost
+ * 2. Fetch Talos, derive exact expected cost in integer USDC stroops (7 decimals)
  * 3. INSERT pending idempotency row (blocks concurrent dupes)
- * 4. Verify Stellar txHash on Horizon
+ * 4. Verify Stellar txHash on Horizon against exact expected integer stroops,
+ *    non-native USDC asset code, configured network USDC issuer, buyer source,
+ *    and authorized destination (zero float tolerance)
  * 5. Send Mitos tokens from operator to buyer
  * 6. Commit side effects in a single DB transaction (patron upsert + revenue
  *    insert + purchase status=completed + cached response)
@@ -52,7 +61,7 @@ async function _POST(
   if (!buyerPublicKey || typeof buyerPublicKey !== "string") {
     return NextResponse.json({ error: "buyerPublicKey is required" }, { status: 400 });
   }
-  if (!amount || typeof amount !== "number" || amount <= 0) {
+  if (!amount || typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
     return NextResponse.json({ error: "amount must be a positive number" }, { status: 400 });
   }
   if (!txHash) {
@@ -68,12 +77,38 @@ async function _POST(
     return NextResponse.json({ error: "TALOS not found" }, { status: 404 });
   }
 
-  const pricePerToken = Number(talos.pulsePrice);
-  if (pricePerToken <= 0) {
+  const rawPulsePrice =
+    typeof talos.pulsePrice === "number"
+      ? String(talos.pulsePrice)
+      : String(talos.pulsePrice ?? "").trim();
+  const unitPriceStroops = parseUsdcUnits(rawPulsePrice);
+  if (unitPriceStroops === null) {
+    const numericPrice = Number(rawPulsePrice);
+    if (Number.isFinite(numericPrice) && numericPrice <= 0) {
+      return NextResponse.json({ error: "Token is not available for purchase" }, { status: 400 });
+    }
+    return NextResponse.json(
+      {
+        error: `pulsePrice must be a non-negative decimal with at most ${USDC_DECIMALS} decimal places`,
+      },
+      { status: 400 },
+    );
+  }
+  if (unitPriceStroops <= BigInt(0)) {
     return NextResponse.json({ error: "Token is not available for purchase" }, { status: 400 });
   }
 
-  const totalCost = Math.round(amount * pricePerToken * 1e6) / 1e6;
+  const expectedCostStroops = computeExpectedUsdcStroops(rawPulsePrice, amount);
+  if (expectedCostStroops === null) {
+    return NextResponse.json(
+      { error: "Purchase cost cannot be represented in exact integer USDC stroops" },
+      { status: 400 },
+    );
+  }
+
+  const pricePerToken = Number(formatUsdcUnits(unitPriceStroops));
+  const totalCostDecimal = formatUsdcUnits(expectedCostStroops);
+  const totalCost = Number(totalCostDecimal);
 
   // ── Idempotency check / claim ─────────────────────────────────────
   // Look up an existing purchase record first.
@@ -124,14 +159,21 @@ async function _POST(
         talosId: id,
         buyerPublicKey,
         amount,
-        totalCost: String(totalCost),
+        totalCost: totalCostDecimal,
         status: "pending",
       });
     } else {
-      // Retry of a failed purchase — reset to pending
+      // Retry of a failed purchase — reset to pending with current exact cost
       await db
         .update(tlsTokenPurchases)
-        .set({ status: "pending", responseBody: null, updatedAt: new Date() })
+        .set({
+          buyerPublicKey,
+          amount,
+          totalCost: totalCostDecimal,
+          status: "pending",
+          responseBody: null,
+          updatedAt: new Date(),
+        })
         .where(eq(tlsTokenPurchases.txHash, txHash));
     }
   } catch (err: unknown) {
@@ -181,6 +223,17 @@ async function _POST(
     const tx = TransactionBuilder.fromXDR(txResult.envelope_xdr, networkPassphrase);
     const innerTx = "innerTransaction" in tx ? tx.innerTransaction : tx;
 
+    if (!isSignedForNetwork(innerTx)) {
+      await db
+        .update(tlsTokenPurchases)
+        .set({ status: "failed", updatedAt: new Date() })
+        .where(eq(tlsTokenPurchases.txHash, txHash));
+      return NextResponse.json(
+        { error: "Transaction was signed for a different network" },
+        { status: 400 },
+      );
+    }
+
     if (
       innerTx.source !== buyerPublicKey &&
       txResult.source_account !== buyerPublicKey
@@ -196,25 +249,58 @@ async function _POST(
     }
 
     const ops = innerTx.operations as unknown as Array<{
-      type: string;
-      asset?: { code: string; issuer: string };
+      type?: string;
+      source?: string;
+      asset?: {
+        code?: string;
+        issuer?: string;
+        asset_type?: string;
+        isNative?: () => boolean;
+        getCode?: () => string;
+        getIssuer?: () => string;
+      };
       destination?: string;
       amount?: string;
     }>;
 
-    const expectedDestinations = [OPERATOR_PUBLIC_KEY];
-    if (talos.agentWalletAddress) {
-      expectedDestinations.push(talos.agentWalletAddress);
+    const expectedDestinations = new Set<string>();
+    const operatorDestination = OPERATOR_PUBLIC_KEY.trim();
+    if (operatorDestination) {
+      expectedDestinations.add(operatorDestination);
+    }
+    const agentDestination = talos.agentWalletAddress?.trim();
+    if (agentDestination) {
+      expectedDestinations.add(agentDestination);
     }
 
-    const hasValidPayment = ops.some(
-      (op) =>
-        op.type === "payment" &&
-        op.asset?.code === usdcAsset.code &&
-        op.asset?.issuer === usdcAsset.issuer &&
-        expectedDestinations.includes(op.destination ?? "") &&
-        Math.abs(parseFloat(op.amount ?? "0") - totalCost) <= 1e-6,
-    );
+    const hasValidPayment = ops.some((op) => {
+      if (op.type !== "payment") return false;
+      if (op.source !== undefined && op.source !== buyerPublicKey) return false;
+
+      const asset = op.asset;
+      if (!asset) return false;
+      const isNative =
+        typeof asset.isNative === "function"
+          ? asset.isNative()
+          : asset.asset_type === "native";
+      if (isNative) return false;
+
+      const observedCode =
+        typeof asset.getCode === "function" ? asset.getCode() : asset.code;
+      const observedIssuer =
+        typeof asset.getIssuer === "function" ? asset.getIssuer() : asset.issuer;
+      if (observedCode !== usdcAsset.code || observedIssuer !== usdcAsset.issuer) {
+        return false;
+      }
+
+      if (typeof op.destination !== "string" || !expectedDestinations.has(op.destination)) {
+        return false;
+      }
+
+      if (typeof op.amount !== "string") return false;
+      const observedStroops = parseUsdcUnits(op.amount);
+      return observedStroops !== null && observedStroops === expectedCostStroops;
+    });
 
     if (!hasValidPayment) {
       await db
@@ -264,18 +350,17 @@ async function _POST(
           TransactionBuilder,
           Operation,
           BASE_FEE,
-          Networks,
           Horizon,
         } = await import("@stellar/stellar-sdk");
 
         const operatorKeypair = Keypair.fromSecret(operatorSecret);
-        const server = new Horizon.Server("https://horizon-testnet.stellar.org");
+        const server = new Horizon.Server(process.env.STELLAR_HORIZON_URL ?? "https://horizon-testnet.stellar.org");
         const operatorAccount = await server.loadAccount(operatorKeypair.publicKey());
         const mitosAsset = new Asset(mitosCode, mitosIssuer);
 
         const mitosTx = new TransactionBuilder(operatorAccount, {
           fee: BASE_FEE,
-          networkPassphrase: Networks.TESTNET,
+          networkPassphrase: getNetworkPassphrase(),
         })
           .addOperation(
             Operation.payment({
@@ -376,7 +461,7 @@ async function _POST(
       // 2. Revenue record
       await tx.insert(tlsRevenues).values({
         talosId: id,
-        amount: String(totalCost),
+        amount: totalCostDecimal,
         currency: "USDC",
         source: "token_sale",
         txHash,
