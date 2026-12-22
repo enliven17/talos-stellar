@@ -393,7 +393,7 @@ def _make_loan_deps(*, transfer_result):
                 "id": 7,
                 "outstanding_amount": 40.0,
                 "loan_asset": "XLM",
-                "repayment_address": "G" + "A" * 55,
+                "repayment_address": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
             }
         ]
     )
