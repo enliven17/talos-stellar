@@ -273,6 +273,7 @@ class TestBrowsePageSSRFGuard:
 
         mock_browser = MagicMock()
         mock_browser.goto = AsyncMock(return_value=None)
+        mock_browser.url = AsyncMock(return_value="https://example.com/")
         mock_browser.extract = AsyncMock(return_value="page content")
 
         original_browser = browser_module._browser
@@ -289,5 +290,167 @@ class TestBrowsePageSSRFGuard:
             assert result.get("data") == "page content"
             mock_browser.goto.assert_called_once_with("https://example.com/")
 
+        finally:
+            browser_module._browser = original_browser
+
+
+class TestBrowsePageRedirectSSRFGuard:
+    """browse_page must re-check the SSRF guard after navigation/redirects."""
+
+    def _make_mock_browser(self, final_url):
+        mock_browser = MagicMock()
+        mock_browser.goto = AsyncMock(return_value=None)
+        if isinstance(final_url, Exception):
+            mock_browser.url = AsyncMock(side_effect=final_url)
+        else:
+            mock_browser.url = AsyncMock(return_value=final_url)
+        mock_browser.extract = AsyncMock(return_value="page content")
+        return mock_browser
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("final_url", [
+        "http://127.0.0.1/admin",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/internal",
+        "http://[::1]/",
+        "file:///etc/passwd",
+    ])
+    async def test_redirect_to_non_public_url_blocks_extraction(self, final_url: str):
+        """A public URL redirecting to a non-public address must not be extracted."""
+        import talos_agent.tools.browser as browser_module
+
+        mock_browser = self._make_mock_browser(final_url)
+        original_browser = browser_module._browser
+        try:
+            browser_module._browser = mock_browser
+            with patch("talos_agent.security.ssrf.socket.getaddrinfo",
+                       side_effect=_make_getaddrinfo_mock("93.184.216.34")):
+                result = await browser_module.browse_page(
+                    "https://example.com/redirect", "Extract page content"
+                )
+
+            assert result.get("error") == "blocked_url"
+            assert result.get("url") == final_url
+            assert result.get("reason")
+            mock_browser.goto.assert_awaited_once_with("https://example.com/redirect")
+            mock_browser.extract.assert_not_called()
+        finally:
+            browser_module._browser = original_browser
+
+    @pytest.mark.asyncio
+    async def test_redirect_to_hostname_resolving_private_blocks_extraction(self):
+        """A redirect to a hostname that resolves to a private IP must be blocked."""
+        import talos_agent.tools.browser as browser_module
+
+        final_url = "https://internal.example/secret"
+
+        def _dns(host, port, **kwargs):  # noqa: ANN001
+            if host == "example.com":
+                return _make_getaddrinfo_mock("93.184.216.34")(host, port, **kwargs)
+            return _make_getaddrinfo_mock("10.0.0.5")(host, port, **kwargs)
+
+        mock_browser = self._make_mock_browser(final_url)
+        original_browser = browser_module._browser
+        try:
+            browser_module._browser = mock_browser
+            with patch("talos_agent.security.ssrf.socket.getaddrinfo", side_effect=_dns):
+                result = await browser_module.browse_page(
+                    "https://example.com/redirect", "Extract page content"
+                )
+
+            assert result.get("error") == "blocked_url"
+            assert result.get("url") == final_url
+            assert "restricted range" in result.get("reason", "")
+            mock_browser.extract.assert_not_called()
+        finally:
+            browser_module._browser = original_browser
+
+    @pytest.mark.asyncio
+    async def test_redirect_dns_failure_blocks_extraction(self):
+        """An unresolvable final hostname must fail closed."""
+        import socket
+
+        import talos_agent.tools.browser as browser_module
+
+        final_url = "https://unresolvable.invalid/"
+
+        def _dns(host, port, **kwargs):  # noqa: ANN001
+            if host == "example.com":
+                return _make_getaddrinfo_mock("93.184.216.34")(host, port, **kwargs)
+            raise socket.gaierror("Name or service not known")
+
+        mock_browser = self._make_mock_browser(final_url)
+        original_browser = browser_module._browser
+        try:
+            browser_module._browser = mock_browser
+            with patch("talos_agent.security.ssrf.socket.getaddrinfo", side_effect=_dns):
+                result = await browser_module.browse_page(
+                    "https://example.com/redirect", "Extract page content"
+                )
+
+            assert result.get("error") == "blocked_url"
+            assert result.get("url") == final_url
+            assert "DNS resolution failed" in result.get("reason", "")
+            mock_browser.extract.assert_not_called()
+        finally:
+            browser_module._browser = original_browser
+
+    @pytest.mark.asyncio
+    async def test_redirect_to_public_url_still_extracts(self):
+        """Public-to-public redirects keep the existing response shape."""
+        import talos_agent.tools.browser as browser_module
+
+        mock_browser = self._make_mock_browser("https://example.org/final")
+        original_browser = browser_module._browser
+        try:
+            browser_module._browser = mock_browser
+            with patch("talos_agent.security.ssrf.socket.getaddrinfo",
+                       side_effect=_make_getaddrinfo_mock("93.184.216.34")):
+                result = await browser_module.browse_page(
+                    "https://example.com/redirect", "Extract page content"
+                )
+
+            assert result == {
+                "url": "https://example.com/redirect",
+                "data": "page content",
+            }
+            mock_browser.goto.assert_awaited_once_with("https://example.com/redirect")
+            mock_browser.extract.assert_awaited_once_with("Extract page content")
+        finally:
+            browser_module._browser = original_browser
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "url_behavior",
+        ["empty", "none", "whitespace", "error"],
+    )
+    async def test_unavailable_final_url_blocks_extraction(self, url_behavior: str):
+        """If the final URL cannot be verified, extraction must not run."""
+        import talos_agent.tools.browser as browser_module
+
+        if url_behavior == "error":
+            final_url = RuntimeError("page url unavailable")
+        elif url_behavior == "empty":
+            final_url = ""
+        elif url_behavior == "none":
+            final_url = None
+        else:
+            final_url = "   "
+
+        mock_browser = self._make_mock_browser(final_url)
+        original_browser = browser_module._browser
+        try:
+            browser_module._browser = mock_browser
+            with patch("talos_agent.security.ssrf.socket.getaddrinfo",
+                       side_effect=_make_getaddrinfo_mock("93.184.216.34")):
+                result = await browser_module.browse_page(
+                    "https://example.com/", "Extract page content"
+                )
+
+            assert result.get("error") == "blocked_url"
+            assert result.get("url") == "https://example.com/"
+            assert "could not be determined" in result.get("reason", "")
+            mock_browser.goto.assert_awaited_once_with("https://example.com/")
+            mock_browser.extract.assert_not_called()
         finally:
             browser_module._browser = original_browser
