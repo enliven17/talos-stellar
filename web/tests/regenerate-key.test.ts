@@ -10,7 +10,7 @@
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { Keypair } from "@stellar/stellar-sdk";
-import { createOwnerProofMessage } from "@/lib/api-key-owner-message";
+import { createVersionedOwnerProofMessage } from "@/lib/api-key-owner-message";
 
 const BASE = process.env.TEST_BASE_URL || "http://localhost:3000";
 
@@ -64,7 +64,7 @@ beforeAll(async () => {
 
 describe("POST /api/talos/:id/regenerate-key — Valid regeneration", () => {
   it("regenerates key with valid timestamped owner-proof signature", async () => {
-    const message = createOwnerProofMessage("regenerate-key", talosId);
+    const message = createVersionedOwnerProofMessage("regenerate-key", talosId);
     const signature = creatorKeypair.sign(Buffer.from(message, "utf-8")).toString("base64");
 
     const res = await api(`/api/talos/${talosId}/regenerate-key`, {
@@ -102,7 +102,7 @@ describe("POST /api/talos/:id/regenerate-key — Valid regeneration", () => {
 
 describe("POST /api/talos/:id/regenerate-key — Unauthorized attempts", () => {
   it("rejects regeneration from unauthorized wallet", async () => {
-    const message = createOwnerProofMessage("regenerate-key", talosId);
+    const message = createVersionedOwnerProofMessage("regenerate-key", talosId);
     const signature = unauthorizedKeypair.sign(Buffer.from(message, "utf-8")).toString("base64");
 
     const res = await api(`/api/talos/${talosId}/regenerate-key`, {
@@ -120,7 +120,7 @@ describe("POST /api/talos/:id/regenerate-key — Unauthorized attempts", () => {
   });
 
   it("rejects regeneration with invalid signature", async () => {
-    const message = createOwnerProofMessage("regenerate-key", talosId);
+    const message = createVersionedOwnerProofMessage("regenerate-key", talosId);
     const invalidSignature = "invalid_signature_base64";
 
     const res = await api(`/api/talos/${talosId}/regenerate-key`, {
@@ -157,7 +157,7 @@ describe("POST /api/talos/:id/regenerate-key — Unauthorized attempts", () => {
   });
 
   it("rejects cross-resource proof (signed for a different resource)", async () => {
-    const message = createOwnerProofMessage("retire", talosId);
+    const message = createVersionedOwnerProofMessage("retire", talosId);
     const signature = creatorKeypair.sign(Buffer.from(message, "utf-8")).toString("base64");
 
     const res = await api(`/api/talos/${talosId}/regenerate-key`, {
@@ -176,7 +176,7 @@ describe("POST /api/talos/:id/regenerate-key — Unauthorized attempts", () => {
 
   it("rejects cross-talos proof (signed for a different TALOS ID)", async () => {
     const otherTalosId = "cm_other_talos_id";
-    const message = createOwnerProofMessage("regenerate-key", otherTalosId);
+    const message = createVersionedOwnerProofMessage("regenerate-key", otherTalosId);
     const signature = creatorKeypair.sign(Buffer.from(message, "utf-8")).toString("base64");
 
     const res = await api(`/api/talos/${talosId}/regenerate-key`, {
@@ -195,7 +195,7 @@ describe("POST /api/talos/:id/regenerate-key — Unauthorized attempts", () => {
 
   it("rejects regeneration for non-existent TALOS", async () => {
     const fakeId = "cm1234567890abcdef";
-    const message = createOwnerProofMessage("regenerate-key", fakeId);
+    const message = createVersionedOwnerProofMessage("regenerate-key", fakeId);
     const signature = creatorKeypair.sign(Buffer.from(message, "utf-8")).toString("base64");
 
     const res = await api(`/api/talos/${fakeId}/regenerate-key`, {
@@ -230,7 +230,7 @@ describe("POST /api/talos/:id/regenerate-key — Concurrent regeneration", () =>
   it("handles concurrent regeneration requests safely", async () => {
     // Create multiple concurrent requests
     const requests = Array.from({ length: 5 }, () => {
-      const message = createOwnerProofMessage("regenerate-key", talosId);
+      const message = createVersionedOwnerProofMessage("regenerate-key", talosId);
       const signature = creatorKeypair.sign(Buffer.from(message, "utf-8")).toString("base64");
       return api(`/api/talos/${talosId}/regenerate-key`, {
         method: "POST",
@@ -261,7 +261,7 @@ describe("POST /api/talos/:id/regenerate-key — Concurrent regeneration", () =>
 
   it("concurrent requests from unauthorized wallet all fail", async () => {
     const requests = Array.from({ length: 3 }, () => {
-      const message = createOwnerProofMessage("regenerate-key", talosId);
+      const message = createVersionedOwnerProofMessage("regenerate-key", talosId);
       const signature = unauthorizedKeypair.sign(Buffer.from(message, "utf-8")).toString("base64");
       return api(`/api/talos/${talosId}/regenerate-key`, {
         method: "POST",
@@ -287,7 +287,7 @@ describe("POST /api/talos/:id/regenerate-key — Concurrent regeneration", () =>
 
 describe("POST /api/talos/:id/regenerate-key — Audit logging", () => {
   it("writes audit log on successful regeneration", async () => {
-    const message = createOwnerProofMessage("regenerate-key", talosId);
+    const message = createVersionedOwnerProofMessage("regenerate-key", talosId);
     const signature = creatorKeypair.sign(Buffer.from(message, "utf-8")).toString("base64");
 
     const res = await api(`/api/talos/${talosId}/regenerate-key`, {

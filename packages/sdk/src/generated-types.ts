@@ -1597,7 +1597,10 @@ export interface components {
             stellarPublicKey: string;
             /** @description Base64-encoded ED25519 signature of `message` */
             signature: string;
-            /** @description Must include the TALOS ID to prevent replay attacks */
+            /**
+             * @description Timestamped owner-proof message in the format: `talos-owner-proof:v1:regenerate-key:<talosId>:<unixTimestampSeconds>`  The message is bound to the `regenerate-key` resource and to the target TALOS ID, and expires after 5 minutes. Build it with `createVersionedOwnerProofMessage('regenerate-key', talosId)` (`web/src/lib/api-key-owner-message.ts`) or construct it manually, immediately before signing.
+             * @example talos-owner-proof:v1:regenerate-key:cm1abc123:1715000000
+             */
             message: string;
         };
         DeleteAgentRequest: {

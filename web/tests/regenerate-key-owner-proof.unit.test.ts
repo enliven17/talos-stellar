@@ -19,7 +19,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { NextRequest } from "next/server";
 import { Keypair } from "@stellar/stellar-sdk";
 import {
-  createOwnerProofMessage,
+  createVersionedOwnerProofMessage,
   parseOwnerProofMessage,
   OWNER_PROOF_MAX_AGE_SECONDS,
   OWNER_PROOF_VERSION,
@@ -69,11 +69,11 @@ function routeParams() {
 
 // ── parseOwnerProofMessage unit tests ────────────────────────────────────────
 
-describe("createOwnerProofMessage / parseOwnerProofMessage", () => {
+describe("createVersionedOwnerProofMessage / parseOwnerProofMessage", () => {
   const now = 1_715_000_000;
 
   it("roundtrips a fresh proof successfully", () => {
-    const msg = createOwnerProofMessage("regenerate-key", TALOS_ID, now);
+    const msg = createVersionedOwnerProofMessage("regenerate-key", TALOS_ID, now);
     const result = parseOwnerProofMessage(msg, "regenerate-key", TALOS_ID, now);
     expect(result.ok).toBe(true);
     if (result.ok) {
@@ -84,14 +84,14 @@ describe("createOwnerProofMessage / parseOwnerProofMessage", () => {
   });
 
   it("produces the expected canonical format", () => {
-    const msg = createOwnerProofMessage("regenerate-key", TALOS_ID, now);
+    const msg = createVersionedOwnerProofMessage("regenerate-key", TALOS_ID, now);
     expect(msg).toBe(
       `${OWNER_PROOF_VERSION}:regenerate-key:${TALOS_ID}:${now}`
     );
   });
 
   it("accepts a proof at the boundary of the freshness window", () => {
-    const msg = createOwnerProofMessage("regenerate-key", TALOS_ID, now);
+    const msg = createVersionedOwnerProofMessage("regenerate-key", TALOS_ID, now);
     // Exactly at the edge — still valid
     const result = parseOwnerProofMessage(
       msg,
@@ -103,7 +103,7 @@ describe("createOwnerProofMessage / parseOwnerProofMessage", () => {
   });
 
   it("rejects a proof one second past the freshness window (expired)", () => {
-    const msg = createOwnerProofMessage("regenerate-key", TALOS_ID, now);
+    const msg = createVersionedOwnerProofMessage("regenerate-key", TALOS_ID, now);
     const result = parseOwnerProofMessage(
       msg,
       "regenerate-key",
@@ -115,21 +115,21 @@ describe("createOwnerProofMessage / parseOwnerProofMessage", () => {
   });
 
   it("rejects a proof with a future timestamp beyond clock drift (future-dated)", () => {
-    const msg = createOwnerProofMessage("regenerate-key", TALOS_ID, now + OWNER_PROOF_MAX_AGE_SECONDS + 1);
+    const msg = createVersionedOwnerProofMessage("regenerate-key", TALOS_ID, now + OWNER_PROOF_MAX_AGE_SECONDS + 1);
     const result = parseOwnerProofMessage(msg, "regenerate-key", TALOS_ID, now);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toBe("future-dated");
   });
 
   it("rejects a proof bound to a different resource (cross-resource replay)", () => {
-    const msg = createOwnerProofMessage("retire", TALOS_ID, now);
+    const msg = createVersionedOwnerProofMessage("retire", TALOS_ID, now);
     const result = parseOwnerProofMessage(msg, "regenerate-key", TALOS_ID, now);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toBe("wrong-resource");
   });
 
   it("rejects a proof bound to a different TALOS ID (cross-agent replay)", () => {
-    const msg = createOwnerProofMessage("regenerate-key", "cm_other_talos", now);
+    const msg = createVersionedOwnerProofMessage("regenerate-key", "cm_other_talos", now);
     const result = parseOwnerProofMessage(msg, "regenerate-key", TALOS_ID, now);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toBe("wrong-talos");
@@ -184,7 +184,7 @@ describe("POST /api/talos/:id/regenerate-key — owner-proof validation (unit)",
   it("returns 400 for an expired proof", async () => {
     // Timestamp 10 minutes in the past
     const staleTs = Math.floor(Date.now() / 1000) - 10 * 60;
-    const message = createOwnerProofMessage("regenerate-key", TALOS_ID, staleTs);
+    const message = createVersionedOwnerProofMessage("regenerate-key", TALOS_ID, staleTs);
     const req = signedRequest(message);
     const res = await regenerateKeyHandler(req, routeParams());
 
@@ -194,7 +194,7 @@ describe("POST /api/talos/:id/regenerate-key — owner-proof validation (unit)",
   });
 
   it("returns 400 for a cross-resource proof (retire instead of regenerate-key)", async () => {
-    const message = createOwnerProofMessage("retire", TALOS_ID);
+    const message = createVersionedOwnerProofMessage("retire", TALOS_ID);
     const req = signedRequest(message);
     const res = await regenerateKeyHandler(req, routeParams());
 
@@ -204,7 +204,7 @@ describe("POST /api/talos/:id/regenerate-key — owner-proof validation (unit)",
   });
 
   it("returns 400 for a cross-TALOS proof", async () => {
-    const message = createOwnerProofMessage("regenerate-key", "cm_other_talos");
+    const message = createVersionedOwnerProofMessage("regenerate-key", "cm_other_talos");
     const req = signedRequest(message);
     const res = await regenerateKeyHandler(req, routeParams());
 
@@ -216,7 +216,7 @@ describe("POST /api/talos/:id/regenerate-key — owner-proof validation (unit)",
   it("returns 404 when TALOS does not exist", async () => {
     vi.mocked(db.query.tlsTalos.findFirst).mockResolvedValue(undefined);
 
-    const message = createOwnerProofMessage("regenerate-key", TALOS_ID);
+    const message = createVersionedOwnerProofMessage("regenerate-key", TALOS_ID);
     const req = signedRequest(message);
     const res = await regenerateKeyHandler(req, routeParams());
 
@@ -233,7 +233,7 @@ describe("POST /api/talos/:id/regenerate-key — owner-proof validation (unit)",
       walletPublicKey: otherOwnerKey,
     } as any);
 
-    const message = createOwnerProofMessage("regenerate-key", TALOS_ID);
+    const message = createVersionedOwnerProofMessage("regenerate-key", TALOS_ID);
     const req = signedRequest(message);
     const res = await regenerateKeyHandler(req, routeParams());
 
@@ -260,7 +260,7 @@ describe("POST /api/talos/:id/regenerate-key — owner-proof validation (unit)",
       }),
     }));
 
-    const message = createOwnerProofMessage("regenerate-key", TALOS_ID);
+    const message = createVersionedOwnerProofMessage("regenerate-key", TALOS_ID);
     const req = signedRequest(message);
     const res = await regenerateKeyHandler(req, routeParams());
 

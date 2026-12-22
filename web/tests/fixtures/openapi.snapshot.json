@@ -1293,7 +1293,7 @@
           },
           "message": {
             "type": "string",
-            "description": "Timestamped owner-proof message in the format: `talos-owner-proof:v1:regenerate-key:<talosId>:<unixTimestampSeconds>`  The message is bound to the `regenerate-key` resource and to the target TALOS ID, and expires after 5 minutes. Use `createOwnerProofMessage('regenerate-key', talosId)` from `@talos/sdk` (or construct it manually) immediately before signing.",
+            "description": "Timestamped owner-proof message in the format: `talos-owner-proof:v1:regenerate-key:<talosId>:<unixTimestampSeconds>`  The message is bound to the `regenerate-key` resource and to the target TALOS ID, and expires after 5 minutes. Build it with `createVersionedOwnerProofMessage('regenerate-key', talosId)` (`web/src/lib/api-key-owner-message.ts`) or construct it manually, immediately before signing.",
             "example": "talos-owner-proof:v1:regenerate-key:cm1abc123:1715000000"
           }
         }
