@@ -113,6 +113,10 @@ vi.mock("@/lib/fulfillment", () => ({
   fulfillInstant: (...a: any[]) => mocks.mockFulfillInstant(...a),
 }));
 
+// The fake transactions below carry no real signatures; signature/network
+// binding is covered by tests/network-passphrase.unit.test.ts.
+vi.mock("@/lib/tx-network", () => ({ isSignedForNetwork: () => true }));
+
 vi.mock("@stellar/stellar-sdk", () => ({
   Horizon: { Server: class { submitTransaction = vi.fn(); } },
   TransactionBuilder: { fromXDR: vi.fn() },
