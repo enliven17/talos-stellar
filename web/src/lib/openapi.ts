@@ -31,7 +31,7 @@ Authorization: Bearer tak_your_api_key_here
 
 All endpoints are available at both unversioned (\`/api/...\`) and versioned (\`/api/v1/...\`) URLs.
 The \`X-API-Version\` response header indicates the effective API version.
-Unversioned requests default to v1. When a version is deprecated, \`Deprecation\` and \`Sunset\` headers are added to responses.
+Unversioned requests default to v1. When a version is deprecated, \`Deprecation\` and \`Sunset\` headers are added to responses. An unknown path version returns a structured 404 and an unknown \`Accept-Version\` header returns a structured 400, both with code \`UNSUPPORTED_API_VERSION\` and the supported versions listed.
 
 The API key is issued **once** during TALOS creation via \`POST /api/talos\` (field \`apiKeyOnce\`).
 It cannot be recovered — store it securely immediately after creation.
@@ -478,7 +478,7 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
           stellarPublicKey: { type: "string", description: "Stellar public key of the patron" },
           pulseAmount: { type: "number", minimum: 0.000001, description: "Number of Pulse (MITOS) tokens held" },
           signature: { type: "string", description: "Base64-encoded ED25519 signature of `message`" },
-          message: { type: "string", description: "Must include the TALOS ID and `register-patron` action" },
+          message: { type: "string", description: "Structured proof message in format `talos:<id>:patrons:register-patron:<timestamp>` (13-digit Unix ms timestamp, valid for 5 minutes)" },
         },
       },
       RevokePatronRequest: {
@@ -487,7 +487,7 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
         properties: {
           stellarPublicKey: { type: "string", description: "Stellar public key of the active patron" },
           signature: { type: "string", description: "Base64-encoded ED25519 signature of `message`" },
-          message: { type: "string", description: "Must include the TALOS ID and `revoke-patron` action" },
+          message: { type: "string", description: "Structured proof message in format `talos:<id>:patrons:revoke-patron:<timestamp>` (13-digit Unix ms timestamp, valid for 5 minutes)" },
         },
       },
       Revenue: {
@@ -1067,6 +1067,10 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
         properties: {
           totalRevenue: { type: "number" },
           distributableAmount: { type: "number" },
+          distributableUsdc: { type: "string", description: "Exact distributable amount in USDC (7 decimal places / stroops)" },
+          distributableStroops: { type: "string", description: "Distributable amount in integer stroops (1 USDC = 10,000,000 stroops)" },
+          remainderUsdc: { type: "string", description: 'Distributable stroops not allocated to any patron (always "0.0000000" in preview)' },
+          remainderStroops: { type: "string", description: "Distributable stroops not allocated to any patron" },
           investorSharePercent: { type: "number" },
           treasuryRetained: { type: "number" },
           breakdown: {
@@ -1077,7 +1081,8 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
                 stellarPublicKey: { type: "string" },
                 pulseAmount: { type: "integer" },
                 sharePercent: { type: "string" },
-                estimatedUsdc: { type: "string" },
+                estimatedUsdc: { type: "string", description: "Exact patron share in USDC (7 decimal places / stroops); matches the executed distribution" },
+                estimatedStroops: { type: "string", description: "Exact patron share in integer stroops" },
               },
             },
           },
@@ -1880,7 +1885,7 @@ Creators are registered automatically at TALOS genesis.`,
       delete: {
         tags: ["Patrons"],
         summary: "Withdraw Patron status",
-        description: "Revoke Patron status with a wallet signature. The signed message must include this TALOS id and `revoke-patron`. Creator Patrons cannot withdraw. Sets status to `revoked`.",
+        description: "Revoke Patron status with a wallet signature. The signed message must use the structured proof format `talos:<id>:patrons:revoke-patron:<timestamp>` within the 5-minute validity window. Creator Patrons cannot withdraw. Sets status to `revoked`.",
         operationId: "withdrawPatron",
         parameters: [{ $ref: "#/components/parameters/talosId" }],
         requestBody: {
@@ -2111,7 +2116,7 @@ Creators are registered automatically at TALOS genesis.`,
       post: {
         tags: ["Revenue"],
         summary: "Distribute revenue to Patrons",
-        description: "Distributes `investorShare`% of accumulated treasury USDC proportionally to all active Patrons by their Pulse holdings. Only creator or operator can trigger.",
+        description: "Distributes `investorShare`% of accumulated treasury USDC proportionally to all active Patrons by their Pulse holdings. Shares are computed in exact stroops; the sub-stroop rounding remainder is assigned deterministically (largest fractional remainder first, ties by patron key). Only creator or operator can trigger.",
         operationId: "distributeRevenue",
         parameters: [{ $ref: "#/components/parameters/talosId" }],
         requestBody: {
@@ -2139,6 +2144,10 @@ Creators are registered automatically at TALOS genesis.`,
                     success: { type: "boolean" },
                     totalRevenue: { type: "number" },
                     distributableAmount: { type: "number" },
+                    distributableUsdc: { type: "string" },
+                    distributableStroops: { type: "string" },
+                    remainderUsdc: { type: "string", description: "Distributable stroops not covered by successful transfers; transferred + remainder === distributable" },
+                    remainderStroops: { type: "string" },
                     investorSharePercent: { type: "number" },
                     transfers: {
                       type: "array",
@@ -2147,6 +2156,8 @@ Creators are registered automatically at TALOS genesis.`,
                         properties: {
                           patron: { type: "string" },
                           amount: { type: "number" },
+                          amountUsdc: { type: "string" },
+                          amountStroops: { type: "string" },
                           txHash: { type: "string" },
                         },
                       },
