@@ -264,6 +264,45 @@ class TestRequestWithRetry:
         assert route.call_count == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error_type",
+        [httpx.ConnectError, httpx.ProxyError],
+    )
+    @respx.mock
+    async def test_connection_errors_retry_then_succeed(self, error_type):
+        """Connection-establishment failures retry before request transmission."""
+        route = respx.get("https://api.example.com/connect").mock(
+            side_effect=[
+                error_type("connection unavailable"),
+                Response(200, json={"ok": True}),
+            ]
+        )
+
+        async with httpx.AsyncClient() as client:
+            response = await request_with_retry(
+                lambda: client.get("https://api.example.com/connect")
+            )
+
+        assert response.status_code == 200
+        assert route.call_count == 2
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_read_error_is_not_retried(self):
+        """Read failures can follow transmission and remain non-retryable."""
+        route = respx.get("https://api.example.com/read-error").mock(
+            side_effect=httpx.ReadError("connection closed while reading")
+        )
+
+        async with httpx.AsyncClient() as client:
+            with pytest.raises(httpx.ReadError):
+                await request_with_retry(
+                    lambda: client.get("https://api.example.com/read-error")
+                )
+
+        assert route.call_count == 1
+
+    @pytest.mark.asyncio
     @respx.mock
     async def test_persistent_timeout_raises(self):
         """Persistent timeouts propagate after exhausting retries."""
