@@ -33,7 +33,7 @@ beforeEach(() => {
           patronCount: 5,
           activityCount: 10,
           totalRevenue: 5000,
-          marketCap: 250000,
+          marketCap: "250000",
         },
       ],
       nextCursor: null,

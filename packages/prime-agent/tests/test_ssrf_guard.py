@@ -25,7 +25,7 @@ from talos_agent.security.ssrf import (
 
 def _make_getaddrinfo_mock(ip: str):
     """Return a mock that mimics socket.getaddrinfo resolving to *ip*."""
-    def _mock(host, port, **kwargs):  # noqa: ANN001
+    def _mock(host, port, *args, **kwargs):  # noqa: ANN001
         # getaddrinfo returns list of (family, type, proto, canonname, sockaddr)
         # sockaddr for IPv4 is (address, port); for IPv6 (address, port, flow, scope)
         if ":" in ip:
@@ -344,7 +344,7 @@ class TestBrowsePageRedirectSSRFGuard:
 
         final_url = "https://internal.example/secret"
 
-        def _dns(host, port, **kwargs):  # noqa: ANN001
+        def _dns(host, port, *args, **kwargs):  # noqa: ANN001
             if host == "example.com":
                 return _make_getaddrinfo_mock("93.184.216.34")(host, port, **kwargs)
             return _make_getaddrinfo_mock("10.0.0.5")(host, port, **kwargs)
@@ -374,7 +374,7 @@ class TestBrowsePageRedirectSSRFGuard:
 
         final_url = "https://unresolvable.invalid/"
 
-        def _dns(host, port, **kwargs):  # noqa: ANN001
+        def _dns(host, port, *args, **kwargs):  # noqa: ANN001
             if host == "example.com":
                 return _make_getaddrinfo_mock("93.184.216.34")(host, port, **kwargs)
             raise socket.gaierror("Name or service not known")

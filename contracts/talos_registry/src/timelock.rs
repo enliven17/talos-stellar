@@ -14,8 +14,7 @@ use crate::{
         emit_timelock_cancelled, emit_timelock_config_changed, emit_timelock_executed,
         emit_timelock_scheduled,
     },
-    AdminAction, DataKey, ProposalStatus, TimelockConfig, TimelockProposal,
-    DEFAULT_GRACE_PERIOD,
+    AdminAction, DataKey, ProposalStatus, TimelockConfig, TimelockProposal, DEFAULT_GRACE_PERIOD,
 };
 
 /// Read the current timelock config from storage, returning a safe default
@@ -51,6 +50,10 @@ pub(crate) fn set_timelock_config_internal(e: &Env, min_delay: u64, grace_period
 /// Create a new timelock proposal, persist it, and emit `tl_sch`.
 /// Delegates delay validation to `admin_controls::validate_delay`.
 /// Returns the new proposal ID.
+///
+/// # Panics
+/// - `"Timelock ETA overflow"` — `now + delay` exceeds `u64::MAX`
+/// - any validation panic from `admin_controls::validate_delay`
 pub(crate) fn schedule_action_internal(
     e: &Env,
     admin: Address,
@@ -67,7 +70,7 @@ pub(crate) fn schedule_action_internal(
         .unwrap_or(1);
 
     let now = e.ledger().timestamp();
-    let eta = now.saturating_add(delay);
+    let eta = now.checked_add(delay).expect("Timelock ETA overflow");
 
     let proposal = TimelockProposal {
         id,

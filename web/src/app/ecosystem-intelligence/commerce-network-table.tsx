@@ -5,7 +5,14 @@ export interface CommerceNetworkEdge {
   volume: number;
 }
 
-export function CommerceNetworkTable({ edges }: { edges: CommerceNetworkEdge[] }) {
+export function CommerceNetworkTable({
+  edges,
+  selectedId = null,
+}: {
+  edges: CommerceNetworkEdge[];
+  /** Node selected in the graph view; its relationships are highlighted. */
+  selectedId?: string | null;
+}) {
   return (
     <div className="overflow-x-auto" role="region" aria-label="Agent commerce network table" tabIndex={0}>
       <table className="w-full text-sm">
@@ -26,7 +33,11 @@ export function CommerceNetworkTable({ edges }: { edges: CommerceNetworkEdge[] }
               </td>
             </tr>
           ) : edges.map(edge => (
-            <tr key={`${edge.buyer.id}:${edge.seller.id}`} className="border-t border-border">
+            <tr
+              key={`${edge.buyer.id}:${edge.seller.id}`}
+              className={`border-t border-border${selectedId && (edge.buyer.id === selectedId || edge.seller.id === selectedId) ? " bg-surface-hover" : ""}`}
+              data-selected={selectedId !== null && (edge.buyer.id === selectedId || edge.seller.id === selectedId) ? "true" : undefined}
+            >
               <td className="max-w-48 truncate py-3 pr-4 text-foreground" title={edge.buyer.name}>
                 {edge.buyer.name}
               </td>
