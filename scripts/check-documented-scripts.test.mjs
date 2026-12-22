@@ -6,6 +6,8 @@ import { after, describe, it } from "node:test";
 import {
   checkDocumentedScripts,
   extractCodeSegments,
+  extractJustfileSegments,
+  formatReport,
   parseInvocationLine,
 } from "./check-documented-scripts.mjs";
 
@@ -239,6 +241,128 @@ describe("checkDocumentedScripts", () => {
       ["alpha", "zeta"],
     );
   });
+
+  it("checks pnpm and npm invocations in justfile recipes", async () => {
+    const rootDir = await makeRepo({
+      files: {
+        justfile: [
+          'shell_var := "bash"',
+          "",
+          "test-web:",
+          '    @echo "Running web tests..."',
+          "    cd web && pnpm lint",
+          "    cd web && pnpm test:unit",
+          "",
+          "test-sdk:",
+          "    cd packages/sdk && npm run build",
+          "    cd packages/sdk && npm test",
+          "",
+          "stack-up *args:",
+          "    @pnpm stack:up {{args}}",
+          "",
+          "test-all: test-web test-sdk",
+          "    cargo test",
+          "",
+        ].join("\n"),
+      },
+    });
+
+    const result = await checkDocumentedScripts({ rootDir });
+    assert.equal(result.missing.length, 0, JSON.stringify(result.missing, null, 2));
+
+    const justEntries = result.entries.filter((entry) => entry.file === "justfile");
+    assert.equal(justEntries.length, 5);
+    assert.deepEqual(
+      justEntries.map((entry) => ({
+        recipe: entry.recipe,
+        script: entry.script,
+        workspace: entry.workspace,
+      })),
+      [
+        { recipe: "test-web", script: "lint", workspace: "web/package.json" },
+        { recipe: "test-web", script: "test:unit", workspace: "web/package.json" },
+        { recipe: "test-sdk", script: "build", workspace: "packages/sdk/package.json" },
+        { recipe: "test-sdk", script: "test", workspace: "packages/sdk/package.json" },
+        { recipe: "stack-up", script: "stack:up", workspace: "package.json" },
+      ],
+    );
+  });
+
+  it("reports the recipe name and missing script for invalid justfile invocations", async () => {
+    const rootDir = await makeRepo({
+      files: {
+        justfile: [
+          "test-web:",
+          "    cd web && pnpm test:missing",
+          "",
+          "root-check:",
+          "    pnpm nope",
+          "",
+        ].join("\n"),
+      },
+    });
+
+    const result = await checkDocumentedScripts({ rootDir });
+    assert.equal(result.missing.length, 2);
+    assert.deepEqual(
+      result.missing.map((entry) => ({
+        file: entry.file,
+        recipe: entry.recipe,
+        script: entry.script,
+        workspace: entry.workspace,
+      })),
+      [
+        {
+          file: "justfile",
+          recipe: "test-web",
+          script: "test:missing",
+          workspace: "web/package.json",
+        },
+        {
+          file: "justfile",
+          recipe: "root-check",
+          script: "nope",
+          workspace: "package.json",
+        },
+      ],
+    );
+
+    const report = formatReport(result);
+    assert.match(report, /MISSING justfile:2 \(recipe test-web\)/);
+    assert.match(report, /MISSING justfile:5 \(recipe root-check\)/);
+  });
+
+  it("resets cd state between justfile recipes and handles line continuations", async () => {
+    const rootDir = await makeRepo({
+      files: {
+        justfile: [
+          "first-recipe:",
+          "    cd web && \\",
+          "      pnpm lint",
+          "",
+          "second-recipe:",
+          "    pnpm doctor",
+          "",
+        ].join("\n"),
+      },
+    });
+
+    const result = await checkDocumentedScripts({ rootDir });
+    assert.equal(result.missing.length, 0, JSON.stringify(result.missing, null, 2));
+
+    const justEntries = result.entries.filter((entry) => entry.file === "justfile");
+    assert.deepEqual(
+      justEntries.map((entry) => ({
+        recipe: entry.recipe,
+        script: entry.script,
+        workspace: entry.workspace,
+      })),
+      [
+        { recipe: "first-recipe", script: "lint", workspace: "web/package.json" },
+        { recipe: "second-recipe", script: "doctor", workspace: "package.json" },
+      ],
+    );
+  });
 });
 
 describe("parseInvocationLine", () => {
@@ -285,6 +409,36 @@ describe("extractCodeSegments", () => {
     assert.deepEqual(
       segments.map((segment) => segment.text),
       ["pnpm doctor", "pnpm test"],
+    );
+  });
+});
+
+describe("extractJustfileSegments", () => {
+  it("extracts recipe commands, strips @/- prefixes, and ignores assignments and comments", () => {
+    const segments = extractJustfileSegments(
+      [
+        "# Top-level comment",
+        'export FOO := "bar"',
+        "",
+        "@lint-web:",
+        "    # comment inside recipe",
+        "    -@cd web && pnpm lint",
+        "",
+        "stack-reset-data *args:",
+        "    pnpm stack:reset-data {{args}}",
+      ].join("\n"),
+    );
+
+    assert.deepEqual(
+      segments.map((segment) => ({
+        line: segment.line,
+        recipe: segment.recipe,
+        text: segment.text,
+      })),
+      [
+        { line: 6, recipe: "lint-web", text: "cd web && pnpm lint" },
+        { line: 9, recipe: "stack-reset-data", text: "pnpm stack:reset-data {{args}}" },
+      ],
     );
   });
 });

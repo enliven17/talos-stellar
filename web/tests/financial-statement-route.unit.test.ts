@@ -108,7 +108,7 @@ describe("GET /api/talos/[id]/financial-statement", () => {
     expect(response.headers.get("cache-control")).toContain("no-store");
     expect(statement.talosId).toBe("talos-1");
     expect(statement.entries).toHaveLength(2);
-    expect(statement.entries[0].amountUsdc).toBe("12.345678");
+    expect(statement.entries[0].amountUsdc).toBe("12.3456780");
     expect(statement.entries[1].status).toBe("approved");
     expect(text).not.toContain("apiKey");
   });
@@ -126,7 +126,8 @@ describe("GET /api/talos/[id]/financial-statement", () => {
     expect(response.headers.get("content-disposition")).toContain(
       'attachment; filename="talos-talos-1-financial-statement.csv"',
     );
-    expect(text).toContain("12.345678");
+    expect(text).toContain("amount_usdc_7dp");
+    expect(text).toContain("12.3456780");
     expect(text).toContain("approved");
   });
 
