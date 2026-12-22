@@ -1472,10 +1472,7 @@ async def _reserve_budget_units(amount_units: int) -> tuple[bool, int, int]:
             )
         except ValueError:
             gtm_budget_units = price_to_usdc_units("200")
-        try:
-            spent_units = price_to_usdc_units(str(deps.db.get_spending_period(30)))
-        except ValueError:
-            spent_units = 0
+        spent_units = price_to_usdc_units(str(deps.db.get_spending_period(30)))
         aggregate_units = spent_units + deps.budget_reserved_units
         if aggregate_units + amount_units > gtm_budget_units:
             return False, gtm_budget_units, aggregate_units
