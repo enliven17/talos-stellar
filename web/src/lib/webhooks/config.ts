@@ -156,6 +156,20 @@ export const WEBHOOK_SIGNATURE_HEADER = "X-Webhook-Signature";
 /** HTTP header carrying the comma-separated signing key identifier(s). */
 export const WEBHOOK_KEY_ID_HEADER = "X-Webhook-Key-Id";
 
+/**
+ * HTTP header carrying the type of the delivered event (e.g. `revenue.recorded`).
+ * The same value is the `event` field of the JSON body.
+ */
+export const WEBHOOK_EVENT_HEADER = "X-Webhook-Event";
+
+/**
+ * HTTP header carrying an opaque, retry-stable identifier derived from the
+ * emitted payload (the first 16 hex characters of its SHA-256). Receivers can
+ * use it to recognise redeliveries of the same event. It is NOT a hash of the
+ * request body, because retries send a reconstructed body.
+ */
+export const WEBHOOK_PAYLOAD_HASH_HEADER = "X-Webhook-Payload-Hash";
+
 // ─── Secret rotation ─────────────────────────────────────────────
 
 /** Minimum allowed grace window (5 minutes). */

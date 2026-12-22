@@ -9,7 +9,7 @@
  *
  * Response shapes
  * ───────────────
- *   GET  200  OwnerTransferPreview
+ *   GET  200  OwnerTransferPreview  (pendingObligations.undistributedRevenueUSDC is an exact decimal string)
  *   GET  404  { error: "TALOS not found" }
  *   GET  409  { error: "...", code: "LIFECYCLE_TERMINAL_STATE" }  — retired
  *
@@ -26,7 +26,11 @@ import { db } from "@/db";
 import { tlsTalos, tlsCommerceJobs, tlsRevenues, tlsDividends, tlsPatrons } from "@/db/schema";
 import { and, eq, not, inArray, sql, gt } from "drizzle-orm";
 import { withTraceContext } from "@/lib/tracing";
-import { buildOwnerTransferPreview, ownerTransferMessage } from "@/lib/governance/owner-transfer";
+import {
+  buildOwnerTransferPreview,
+  computeUndistributedRevenueUSDC,
+  ownerTransferMessage,
+} from "@/lib/governance/owner-transfer";
 
 async function signatureIsValid(publicKey: string, message: string, signature: string): Promise<boolean> {
   try {
@@ -103,9 +107,9 @@ async function handleGet(
       .from(tlsDividends)
       .where(and(eq(tlsDividends.talosId, id), eq(tlsDividends.status, "completed")));
 
-    const undistributedRevenueUSDC = Math.max(
-      0,
-      Number(revenueRow?.total ?? "0") - Number(dividendRow?.total ?? "0"),
+    const undistributedRevenueUSDC = computeUndistributedRevenueUSDC(
+      revenueRow?.total ?? "0",
+      dividendRow?.total ?? "0",
     );
 
     // Active patron count (patrons with a non-zero pulse balance)
