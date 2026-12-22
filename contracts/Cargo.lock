@@ -933,6 +933,7 @@ dependencies = [
  "admin-controls",
  "pause-control",
  "soroban-sdk",
+ "storage-migration",
  "talos-governance",
  "talos-name-service",
  "talos-registry",
