@@ -19,7 +19,8 @@ Design notes
   ``tools/call`` returns a structured ``UNKNOWN_TOOL`` error.
 * **Secrets never reach the wire.`` Tool outputs are sanitised before
   serialisation: values matching credential patterns are replaced with
-  ``[REDACTED]``.
+  ``[REDACTED]``. Unexpected internal errors return only a generic
+  message with the error class while logging redacted details locally.
 * **Policy enforcement is reused.`` Every call goes through
   ``ToolRegistry.execute`` which already runs the permission enforcer
   and policy middleware — the MCP layer does not duplicate that logic.
@@ -29,13 +30,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, TextIO
 
+from talos_agent.redact import redact_text
 from talos_agent.tools.registry import ToolRegistry
+
+logger = logging.getLogger(__name__)
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
@@ -132,6 +137,28 @@ def _response(
     return resp
 
 
+def _internal_error_response(
+    req_id: Any, method: str, exc: Exception
+) -> dict[str, Any]:
+    """Log redacted error details locally and return a generic client error."""
+    error_class = type(exc).__name__
+    redacted_detail = redact_text(_redact_secrets(str(exc)))
+    logger.error(
+        "MCP internal error in %s (%s): %s",
+        redact_text(method),
+        error_class,
+        redacted_detail,
+    )
+    return _response(
+        req_id,
+        error=_error(
+            INTERNAL_ERROR,
+            f"Internal error ({error_class})",
+            data={"error_class": error_class},
+        ),
+    )
+
+
 # ── MCP server ───────────────────────────────────────────────────────────────
 
 
@@ -189,9 +216,7 @@ class MCPServer:
         except _MCPError as exc:
             return _response(req_id, error=_error(exc.code, exc.message, exc.data))
         except Exception as exc:  # noqa: BLE001 - JSON-RPC boundary: catch-all
-            return _response(
-                req_id, error=_error(INTERNAL_ERROR, f"Internal error: {exc}")
-            )
+            return _internal_error_response(req_id, method, exc)
 
         if is_notification:
             return None
@@ -223,9 +248,7 @@ class MCPServer:
         except _MCPError as exc:
             return _response(req_id, error=_error(exc.code, exc.message, exc.data))
         except Exception as exc:  # noqa: BLE001 - JSON-RPC boundary: catch-all
-            return _response(
-                req_id, error=_error(INTERNAL_ERROR, f"Internal error: {exc}")
-            )
+            return _internal_error_response(req_id, method, exc)
 
         if is_notification:
             return None

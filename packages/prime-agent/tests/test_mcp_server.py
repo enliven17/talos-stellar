@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import threading
 
 import pytest
@@ -321,7 +322,9 @@ class TestToolsCallPolicyDenial:
 
 class TestSecretRedaction:
     def test_redact_openai_key(self):
-        result = _redact_secrets({"key": "sk-abc123def456ghi789jkl012mno345pqr"})  # gitleaks:allow
+        result = _redact_secrets(
+            {"key": "sk-abc123def456ghi789jkl012mno345pqr"}
+        )  # gitleaks:allow
         assert "[REDACTED]" in result["key"]
 
     def test_redact_stellar_secret(self):
@@ -387,21 +390,149 @@ class TestErrorHandling:
         assert resp["error"]["code"] == INVALID_REQUEST
 
     @pytest.mark.asyncio
-    async def test_internal_error_caught(self):
+    async def test_internal_error_caught(self, caplog):
         reg = _make_registry([])
         server = MCPServer(registry=reg)
 
         # Force an internal error by monkey-patching _handle_tools_list
         def _boom():
-            raise RuntimeError("boom")
+            raise RuntimeError("boom: internal database path /var/lib/secret.db")
 
         server._handle_tools_list = _boom  # type: ignore[method-assign]
 
-        resp = await server.handle_request_async(
-            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
-        )
+        with caplog.at_level(logging.ERROR, logger="talos_agent.mcp_server"):
+            resp = await server.handle_request_async(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+            )
+
         assert resp["error"]["code"] == INTERNAL_ERROR
-        assert "boom" in resp["error"]["message"]
+        assert resp["error"]["message"] == "Internal error (RuntimeError)"
+        assert resp["error"]["data"] == {"error_class": "RuntimeError"}
+        assert "boom" not in json.dumps(resp)
+        assert "/var/lib/secret.db" not in json.dumps(resp)
+        assert len(caplog.records) == 1
+        assert "RuntimeError" in caplog.text
+        assert "boom: internal database path /var/lib/secret.db" in caplog.text
+
+    def test_sync_internal_error_hides_raw_text_and_logs_redacted_detail(self, caplog):
+        reg = _make_registry([])
+        server = MCPServer(registry=reg)
+        stellar_secret = "S" + "A" * 55
+        openai_key = "sk-" + "z" * 30
+        bearer_secret = "tok_super_secret_value_12345"
+
+        def _boom():
+            raise ValueError(
+                f"failed connecting with {stellar_secret}, {openai_key}, "
+                f"Bearer {bearer_secret}, api_key=my_secret_api_key_999"
+            )
+
+        server._handle_tools_list = _boom  # type: ignore[method-assign]
+
+        with caplog.at_level(logging.ERROR, logger="talos_agent.mcp_server"):
+            resp = server.handle_request(
+                {"jsonrpc": "2.0", "id": 7, "method": "tools/list"}
+            )
+
+        assert resp["error"]["code"] == INTERNAL_ERROR
+        assert resp["error"]["message"] == "Internal error (ValueError)"
+        assert resp["error"]["data"] == {"error_class": "ValueError"}
+
+        wire = json.dumps(resp)
+        for secret in (
+            stellar_secret,
+            openai_key,
+            bearer_secret,
+            "my_secret_api_key_999",
+            "failed connecting",
+        ):
+            assert secret not in wire
+
+        assert len(caplog.records) == 1
+        assert "ValueError" in caplog.text
+        assert "[REDACTED]" in caplog.text
+        for secret in (
+            stellar_secret,
+            openai_key,
+            bearer_secret,
+            "my_secret_api_key_999",
+        ):
+            assert secret not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_async_tools_call_internal_error_redacts_logged_secrets(self, caplog):
+        tool = _make_tool("get_xlm_balance")
+        reg = _make_registry([tool])
+        stellar_secret = "S" + "B" * 55
+        enc_blob = "ENC::dGFsb3Mtc2VjcmV0LW1hdGVyaWFs"
+
+        async def _raising_execute(name, arguments, **kwargs):
+            raise OSError(f"signer failed for {stellar_secret} ({enc_blob})")
+
+        reg.execute = _raising_execute  # type: ignore[method-assign]
+        server = MCPServer(registry=reg, allowlist=frozenset({"get_xlm_balance"}))
+
+        with caplog.at_level(logging.ERROR, logger="talos_agent.mcp_server"):
+            resp = await server.handle_request_async(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {"name": "get_xlm_balance", "arguments": {}},
+                }
+            )
+
+        assert resp["error"]["code"] == INTERNAL_ERROR
+        assert resp["error"]["message"] == "Internal error (OSError)"
+        assert resp["error"]["data"] == {"error_class": "OSError"}
+
+        wire = json.dumps(resp)
+        assert "signer failed" not in wire
+        assert stellar_secret not in wire
+        assert enc_blob not in wire
+
+        assert len(caplog.records) == 1
+        assert "OSError" in caplog.text
+        assert "tools/call" in caplog.text
+        assert "[REDACTED]" in caplog.text
+        assert stellar_secret not in caplog.text
+        assert enc_blob not in caplog.text
+
+    def test_internal_error_boundary_empty_message_and_control_chars(self, caplog):
+        reg = _make_registry([])
+        server = MCPServer(registry=reg)
+
+        def _empty_boom():
+            raise KeyError()
+
+        server._handle_tools_list = _empty_boom  # type: ignore[method-assign]
+
+        with caplog.at_level(logging.ERROR, logger="talos_agent.mcp_server"):
+            resp_empty = server.handle_request(
+                {"jsonrpc": "2.0", "id": 10, "method": "tools/list"}
+            )
+
+        assert resp_empty["error"]["code"] == INTERNAL_ERROR
+        assert resp_empty["error"]["message"] == "Internal error (KeyError)"
+        assert resp_empty["error"]["data"] == {"error_class": "KeyError"}
+
+        def _ctrl_boom():
+            raise RuntimeError("bad input\nforged_entry=true\r\n")
+
+        server._handle_tools_list = _ctrl_boom  # type: ignore[method-assign]
+        caplog.clear()
+
+        with caplog.at_level(logging.ERROR, logger="talos_agent.mcp_server"):
+            resp_ctrl = server.handle_request(
+                {"jsonrpc": "2.0", "id": 11, "method": "tools/list"}
+            )
+
+        assert resp_ctrl["error"]["code"] == INTERNAL_ERROR
+        assert resp_ctrl["error"]["message"] == "Internal error (RuntimeError)"
+        assert "forged_entry" not in json.dumps(resp_ctrl)
+        assert len(caplog.records) == 1
+        assert "\n" not in caplog.records[0].getMessage()
+        assert "\r" not in caplog.records[0].getMessage()
 
 
 # ══════════════════════════════════════════════════════════════════════════════

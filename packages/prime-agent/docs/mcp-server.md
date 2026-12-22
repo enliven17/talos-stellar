@@ -91,6 +91,10 @@ Tool outputs are sanitised before serialisation:
 - No secret material appears in `tools/list` output.
 - Policy denial errors include only decision metadata, never argument
   values.
+- Unexpected internal errors (`-32603`) return only a generic message with
+  the exception class name (for example, `Internal error (RuntimeError)`)
+  and `data.error_class`, never raw exception text; redacted details are
+  logged locally.
 
 ## Protocol
 
@@ -133,7 +137,7 @@ The server speaks JSON-RPC 2.0 over line-delimited stdio:
 | -32600 | Invalid request (missing method) |
 | -32601 | Method not found |
 | -32602 | Invalid params (missing tool name) |
-| -32603 | Internal error |
+| -32603 | Internal error (generic message with error class; redacted detail logged locally) |
 | -32001 | Unknown tool (not in allowlist) |
 | -32002 | Tool denied (permission or policy) |
 
