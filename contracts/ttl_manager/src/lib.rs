@@ -275,6 +275,22 @@ pub fn bounded_range(
     Ok(start_id..end_exclusive.min(start_id.saturating_add(capped)))
 }
 
+/// Like [`bounded_range`], but also returns a resume cursor.
+///
+/// The cursor is `Some(next_start)` when ids remain before `end_exclusive`,
+/// so the next sweep can start there, or `None` once the domain is finished.
+/// Returns [`BoundsError`] for malformed bounds.
+pub fn bounded_range_with_cursor(
+    start_id: u32,
+    limit: u32,
+    bounds: &TtlBounds,
+    end_exclusive: u32,
+) -> Result<(Range<u32>, Option<u32>), BoundsError> {
+    let range = bounded_range(start_id, limit, bounds, end_exclusive)?;
+    let next_start = (range.end < end_exclusive).then_some(range.end);
+    Ok((range, next_start))
+}
+
 /// What happened to a single id during a sweep.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntryOutcome {
@@ -655,6 +671,84 @@ mod tests {
             bounded_range(u32::MAX, 10, &bounds, u32::MAX),
             Ok(u32::MAX..u32::MAX)
         );
+    }
+
+    #[test]
+    fn bounded_range_with_cursor_applies_limit_and_key_cap() {
+        let bounds = TtlBounds::new(0, u32::MAX, 3);
+
+        let (range, cursor) = bounded_range_with_cursor(1, 50, &bounds, 100).unwrap();
+        assert_eq!(range, 1..4);
+        assert_eq!(cursor, Some(4));
+
+        let (range, cursor) = bounded_range_with_cursor(1, 50, &bounds, 2).unwrap();
+        assert_eq!(range, 1..2);
+        assert_eq!(cursor, None);
+    }
+
+    #[test]
+    fn bounded_range_with_cursor_matches_bounded_range() {
+        let bounds = TtlBounds::new(0, u32::MAX, 3);
+        for (start, limit, end) in [(1, 50, 100), (1, 2, 100), (1, 50, 2), (100, 10, 50)] {
+            let (range, _) = bounded_range_with_cursor(start, limit, &bounds, end).unwrap();
+            assert_eq!(Ok(range), super::bounded_range(start, limit, &bounds, end));
+        }
+        assert_eq!(
+            bounded_range_with_cursor(1, 10, &TtlBounds::new(9_000, 100, 0), 100),
+            Err(BoundsError::InvertedAgeWindow)
+        );
+    }
+
+    #[test]
+    fn bounded_range_with_cursor_returns_resume_cursor_for_continuation() {
+        let bounds = TtlBounds::new(0, u32::MAX, 3);
+
+        let (first_range, first_cursor) =
+            bounded_range_with_cursor(1, 50, &bounds, 100).unwrap();
+        assert_eq!(first_range, 1..4);
+        assert_eq!(first_cursor, Some(4));
+
+        let (second_range, second_cursor) =
+            bounded_range_with_cursor(first_cursor.unwrap(), 50, &bounds, 100).unwrap();
+        assert_eq!(second_range, 4..7);
+        assert_eq!(second_cursor, Some(7));
+    }
+
+    #[test]
+    fn bounded_range_with_cursor_returns_none_when_sweep_is_complete() {
+        let bounds = TtlBounds::new(0, u32::MAX, 10);
+
+        let (range, cursor) = bounded_range_with_cursor(1, 10, &bounds, 5).unwrap();
+        assert_eq!(range, 1..5);
+        assert_eq!(cursor, None);
+
+        let (range, cursor) = bounded_range_with_cursor(5, 10, &bounds, 5).unwrap();
+        assert_eq!(range, 5..5);
+        assert_eq!(cursor, None);
+    }
+
+    #[test]
+    fn bounded_range_with_cursor_boundary_values() {
+        let bounds = TtlBounds::renewal();
+
+        let (range, cursor) = bounded_range_with_cursor(1, 0, &bounds, 100).unwrap();
+        assert_eq!(range, 1..1);
+        assert_eq!(cursor, Some(1));
+
+        let (range, cursor) = bounded_range_with_cursor(100, 10, &bounds, 50).unwrap();
+        assert_eq!(range, 100..50);
+        assert_eq!(range.count(), 0);
+        assert_eq!(cursor, None);
+
+        let (range, cursor) =
+            bounded_range_with_cursor(u32::MAX - 1, 10, &bounds, u32::MAX).unwrap();
+        assert_eq!(range, (u32::MAX - 1)..u32::MAX);
+        assert_eq!(cursor, None);
+
+        let (range, cursor) =
+            bounded_range_with_cursor(u32::MAX, 10, &bounds, u32::MAX).unwrap();
+        assert_eq!(range, u32::MAX..u32::MAX);
+        assert_eq!(cursor, None);
     }
 
     #[test]
