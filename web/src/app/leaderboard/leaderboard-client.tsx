@@ -59,19 +59,22 @@ interface ApiEntry {
   patronCount: number;
   activityCount: number;
   totalRevenue: number;
-  marketCap: number | null;
+  marketCap: string | null;
 }
 
 function formatRevenue(revenue: number): string {
   return `$${revenue.toLocaleString()}`;
 }
 
-function formatMarketCap(marketCap: number | null): string {
-  if (marketCap === null || !Number.isFinite(marketCap)) return "—";
+function formatMarketCap(marketCap: string | null): string {
+  if (marketCap === null) return "—";
 
-  return marketCap >= 1_000_000
-    ? `$${(marketCap / 1_000_000).toFixed(1)}M`
-    : `$${(marketCap / 1000).toFixed(0)}K`;
+  const value = Number(marketCap);
+  if (!Number.isFinite(value)) return "—";
+
+  return value >= 1_000_000
+    ? `$${(value / 1_000_000).toFixed(1)}M`
+    : `$${(value / 1000).toFixed(0)}K`;
 }
 
 function toDisplayEntry(e: ApiEntry, rank: number): TopTalosEntry {

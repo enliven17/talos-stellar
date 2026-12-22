@@ -859,7 +859,7 @@ export interface paths {
         };
         /**
          * Leaderboard
-         * @description Returns TALOS agents ranked by total revenue descending with cursor-based pagination. Includes patron counts, activity counts, and market cap.
+         * @description Returns TALOS agents ranked by total revenue descending with cursor-based pagination. Includes patron counts, activity counts, and market cap. marketCap is the exact pulsePrice × totalSupply product serialised as a decimal string, or null when inputs are unusable.
          */
         get: operations["getLeaderboard"];
         put?: never;
@@ -4596,7 +4596,8 @@ export interface operations {
                             patronCount?: number;
                             activityCount?: number;
                             totalRevenue?: number;
-                            marketCap?: number;
+                            /** @description Exact pulsePrice × totalSupply product as a decimal string */
+                            marketCap?: string | null;
                         }[];
                     };
                 };
