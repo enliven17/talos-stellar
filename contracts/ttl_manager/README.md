@@ -75,6 +75,10 @@ Returns `BoundsError` for invalid bounds; a valid request never causes an unboun
 
 ---
 
+### `bounded_range_with_cursor(start_id, limit, bounds, end_exclusive) -> Result<(Range<u32>, Option<u32>), BoundsError>`
+
+Same range as `bounded_range`, plus a resume cursor: `Some(next_start)` when IDs remain before `end_exclusive` (pass it as the next `start_id`), or `None` when the sweep has reached the end. `ttl_batch` event topics are unchanged.
+
 ### `needs_touch(last_touched, current_ledger) -> bool`
 
 Convenience helper — returns `true` when `current_ledger - last_touched >= RENEWAL_THRESHOLD`.
