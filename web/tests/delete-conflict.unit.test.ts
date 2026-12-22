@@ -51,7 +51,7 @@ describe("POST /api/talos/[id]/delete unit tests", () => {
         reason: "Repeated delete attempt",
         stellarPublicKey: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
         signature: "dummy-sig",
-        message: "Delete TALOS talos-123",
+        message: `talos:delete-agent:talos-123:${new Date().toISOString()}`,
       }),
     });
 
@@ -74,7 +74,7 @@ describe("POST /api/talos/[id]/delete unit tests", () => {
         reason: "Delete attempt",
         stellarPublicKey: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
         signature: "dummy-sig",
-        message: "Delete TALOS non-existent",
+        message: `talos:delete-agent:non-existent:${new Date().toISOString()}`,
       }),
     });
 

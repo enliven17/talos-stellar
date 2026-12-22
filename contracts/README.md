@@ -1221,7 +1221,7 @@ All three contracts implement scoped emergency pause controls for narrowly conta
 |------|--------------|
 | Scope per functional area | Each contract defines pause domains (e.g., talos creation, voting, config). Pausing one domain does not affect others. |
 | Admin-only activation | Only the protocol wallet (Registry) or admin (Name Service, Governance) can pause or unpause a domain. |
-| Auto-expiration | A duration can be set; the pause expires automatically after that time, restoring write access without any admin action. |
+| Auto-expiration | A duration can be set; the pause lapses once the ledger timestamp reaches `expires_at` (inclusive), restoring write access without any admin action. Read paths report the lapse immediately; guarded write paths normalize the stored record and emit `dom_expd`. |
 | Event visibility | Every pause, unpause, and expiry emits an event (`dom_paus`, `dom_resm`, `dom_expd`) for off-chain monitoring. |
 | Safe reads preserved | Read-only functions (`get_talos`, `resolve_name`, `get_proposal`, etc.) are never blocked. Only mutation paths are guarded. |
 | Backward-compatible default | All domains are unpaused by default. No migration or configuration change is required after upgrading. |
@@ -1234,9 +1234,9 @@ The pause control logic lives in a shared library crate (`pause-control`) used b
 - `pause_domain(env, domain_id, auth_addr, duration)` — pause a domain (requires admin auth)
 - `unpause_domain(env, domain_id, auth_addr)` — manually unpause
 - `check_not_paused(env, domain_id)` — guard: auto-expire if elapsed, then panic if still paused
-- `is_paused(env, domain_id)` — check current state
-- `get_domain_pause_status(env, domain_id)` — return full status struct
-- `expire_if_elapsed(env, domain_id)` — force expiry check (called automatically by `check_not_paused`)
+- `is_paused(env, domain_id)` — check current state; an elapsed timed pause reads as unpaused without rewriting storage
+- `get_domain_pause_status(env, domain_id)` — return the effective status struct (elapsed timed pauses are reported with `paused: false` and `expires_at: 0`)
+- `expire_if_elapsed(env, domain_id)` — force expiry check (called automatically by `check_not_paused`); normalizes the stored record and emits `dom_expd`
 
 ### Pause domains
 
@@ -1272,8 +1272,8 @@ Each contract exposes the same four entry-points:
 |-------------|------|-------------|
 | `pause_domain(domain_id, duration)` | Admin | Pause a domain. `duration` in seconds (0 = indefinite, manual unpause required). |
 | `unpause_domain(domain_id)` | Admin | Unpause a previously paused domain. |
-| `is_domain_paused(domain_id)` | None | Returns `true` if paused (also auto-expires if duration has passed). |
-| `get_domain_pause_status(domain_id)` | None | Returns `{ paused, paused_by, paused_at, expires_at }` or `None` if never paused. |
+| `is_domain_paused(domain_id)` | None | Returns `true` if the domain is paused. An elapsed timed pause reads as unpaused; storage normalization and the `dom_expd` event still happen on guarded write paths. |
+| `get_domain_pause_status(domain_id)` | None | Returns the effective status `{ paused, paused_by, paused_at, expires_at }` (elapsed timed pauses report `paused: false`, `expires_at: 0`) or `None` if never paused. |
 
 ### Events
 

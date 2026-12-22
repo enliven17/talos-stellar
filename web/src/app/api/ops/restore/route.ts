@@ -1,3 +1,4 @@
+import { getClientIp } from "@/lib/client-ip";
 /**
  * POST /api/ops/restore
  *
@@ -76,7 +77,7 @@ const rawPost = async (req: NextRequest): Promise<Response> => {
   const auth = await verifyOpsAdmin(req);
   if (!auth.ok) return auth.error;
 
-  const ip = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "anon";
+  const ip = getClientIp(req) ?? "anon";
   const rl = await rateLimit(`ops:restore:${ip}`, RATE_LIMIT);
   rl.policy = "ops-restore";
   if (!rl.ok) {

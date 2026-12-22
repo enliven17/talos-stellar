@@ -163,7 +163,43 @@ Returns comprehensive ecosystem metrics.
 - Screen reader support via `sr-only` descriptions
 - Live regions for dynamic content
 - Proper table semantics with scope attributes
-- Keyboard navigation support
+- Full keyboard navigation in the commerce network graph (see below)
+
+## Commerce Network Graph and Table
+
+### `commerce-network-graph.tsx`
+
+A canvas graph of buyer-to-seller commerce relationships. Pointer drag, pan
+and wheel zoom work as before.
+
+**Keyboard interaction:**
+
+| Key | Action |
+|-----|--------|
+| Tab | Focus the canvas |
+| ArrowRight / ArrowDown | Move to the next agent (wraps) |
+| ArrowLeft / ArrowUp | Move to the previous agent (wraps) |
+| Home / End | Move to the first / last agent |
+| Enter / Space | Select the focused agent |
+| Escape | Clear the selection |
+
+Agents are visited in first-seen edge order (`graphNodes(edges)`). The focused
+agent gets a ring on the canvas, and a polite live region announces the
+focused agent ("Beta, 2 of 3") or the selection ("Selected Beta").
+
+| Prop | Type | Description |
+|------|------|-------------|
+| `edges` | `CommerceNetworkEdge[]` | Relationships to draw |
+| `selectedId` | `string \| null` | Optional controlled selection |
+| `onSelectedChange` | `(id: string \| null) => void` | Called on select / clear (keyboard or pointer) |
+
+### `commerce-network-table.tsx`
+
+The table alternative accepts the same `selectedId` and highlights the rows
+that involve the selected agent (`data-selected="true"`).
+
+`commerce-network-client.tsx` keeps one `selectedNode` state and passes it to
+both views, so switching between graph and table keeps the selection.
 
 ## Charts and Visualizations
 

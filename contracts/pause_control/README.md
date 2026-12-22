@@ -47,7 +47,8 @@ Pause a domain for `duration` seconds. Pass `0` for an indefinite pause.
 | `duration` | `u64` | Seconds until auto-expiry. `0` = indefinite |
 
 - Calls `auth_addr.require_auth()`.
-- Writes a `PauseStatus { paused: true, expires_at: now + duration }` to persistent storage.
+- Writes a `PauseStatus { paused: true, expires_at: now + duration }` to persistent storage using checked arithmetic.
+- Panics with `"Pause expiry overflows"` if a non-zero `duration` would make `now + duration` exceed `u64::MAX`.
 - Emits event `("dom_paus", auth_addr)` with data `(domain_id, duration)`.
 
 ---
@@ -117,6 +118,22 @@ Return the full `PauseStatus` record, or `None` if the domain has never been pau
 ### `require_not_paused(env, domain_id)`
 
 Low-level panic guard — panics with `"Domain is paused"` without running expiry first. Prefer `check_not_paused` for most use cases.
+
+---
+
+### `remaining_seconds(env, domain_id) -> Option<u64>`
+
+Read-only helper - returns how many seconds remain in the active pause on a domain, recomputed from `expires_at` and the current ledger timestamp:
+
+| Condition | Return |
+|-----------|--------|
+| No pause record, `paused == false`, or indefinite pause (`expires_at == 0`) | `None` |
+| Pause has elapsed (`now >= expires_at`) | `Some(0)` |
+| Time still remaining | `Some(expires_at - now)` |
+
+- Never writes storage, never clears the pause record, and never emits events - unlike `expire_if_elapsed`, an elapsed pause is **not** cleared by this call.
+- Callers that want an elapsed record cleared must call `expire_if_elapsed` or `check_not_paused` themselves.
+- `None` means "no finite deadline exists": either the domain is not paused or the pause is indefinite. Use `is_paused` / `get_pause_status` to distinguish those cases.
 
 ---
 
