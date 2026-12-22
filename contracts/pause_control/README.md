@@ -120,6 +120,22 @@ Low-level panic guard — panics with `"Domain is paused"` without running expir
 
 ---
 
+### `remaining_seconds(env, domain_id) -> Option<u64>`
+
+Read-only helper - returns how many seconds remain in the active pause on a domain, recomputed from `expires_at` and the current ledger timestamp:
+
+| Condition | Return |
+|-----------|--------|
+| No pause record, `paused == false`, or indefinite pause (`expires_at == 0`) | `None` |
+| Pause has elapsed (`now >= expires_at`) | `Some(0)` |
+| Time still remaining | `Some(expires_at - now)` |
+
+- Never writes storage, never clears the pause record, and never emits events - unlike `expire_if_elapsed`, an elapsed pause is **not** cleared by this call.
+- Callers that want an elapsed record cleared must call `expire_if_elapsed` or `check_not_paused` themselves.
+- `None` means "no finite deadline exists": either the domain is not paused or the pause is indefinite. Use `is_paused` / `get_pause_status` to distinguish those cases.
+
+---
+
 ## Emitted Events
 
 | Topic | Data | When |
