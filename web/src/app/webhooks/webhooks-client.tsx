@@ -32,6 +32,8 @@ import {
   type WebhookDelivery,
   type WebhookSubscription,
 } from "./webhook-api";
+import { useTranslation } from "@/lib/i18n/context";
+import type { MessageKey, TranslateFn } from "@/lib/i18n/translator";
 
 // Per-tab key storage. Deliberately separate from the admin pages' key so an
 // owner key is never reused against admin APIs.
@@ -98,14 +100,17 @@ export function webhookPageReducer(
 
 // ─── Helpers ───────────────────────────────────────────────────────
 
-function errorMessage(error: unknown): string {
+function errorMessage(error: unknown, t: TranslateFn): string {
   if (error instanceof WebhookApiError) {
     return error.issues.length > 0
-      ? `${error.message}: ${error.issues.join(", ")}`
+      ? t("webhooks.errors.withIssues", {
+          message: error.message,
+          issues: error.issues.join(", "),
+        })
       : error.message;
   }
   if (error instanceof Error) return error.message;
-  return "Something went wrong. Please try again.";
+  return t("webhooks.errors.generic");
 }
 
 function formatTimestamp(value: string | null | undefined): string {
@@ -121,6 +126,18 @@ function statusClass(status: string): string {
   return "text-muted";
 }
 
+const deliveryStatusMessageKeys: Record<string, MessageKey> = {
+  success: "webhooks.deliveries.statusValues.success",
+  delivered: "webhooks.deliveries.statusValues.delivered",
+  failed: "webhooks.deliveries.statusValues.failed",
+  dead_letter: "webhooks.deliveries.statusValues.deadLetter",
+};
+
+function deliveryStatusLabel(status: string, t: TranslateFn): string {
+  const messageKey = deliveryStatusMessageKeys[status];
+  return messageKey ? t(messageKey) : status;
+}
+
 // ─── One-time secret dialog ────────────────────────────────────────
 
 /**
@@ -134,6 +151,7 @@ export function OneTimeSecretDialog({
   revealed: RevealedSecret | null;
   onDismiss: () => void;
 }) {
+  const { t } = useTranslation();
   const [copyState, setCopyState] = useState<"idle" | "copied" | "error">(
     "idle",
   );
@@ -173,21 +191,21 @@ export function OneTimeSecretDialog({
         <div>
           <h2 id={titleId} className="text-lg font-bold text-foreground">
             {revealed.reason === "created"
-              ? "Copy your signing secret now"
-              : "New signing secret"}
+              ? t("webhooks.secretDialog.titleCreated")
+              : t("webhooks.secretDialog.titleRotated")}
           </h2>
           <p className="mt-2 text-sm text-muted">
-            This secret is shown <strong>only once</strong> and cannot be
-            retrieved later. Store it in your secret manager before closing this
-            dialog, then use it to verify the{" "}
-            <code className="text-accent">X-Webhook-Signature</code> header on
-            incoming deliveries.
+            {t("webhooks.secretDialog.descriptionBeforeOnce")}{" "}
+            <strong>{t("webhooks.secretDialog.onlyOnce")}</strong>{" "}
+            {t("webhooks.secretDialog.descriptionAfterOnce")}{" "}
+            <code className="text-accent">X-Webhook-Signature</code>{" "}
+            {t("webhooks.secretDialog.descriptionAfterHeader")}
           </p>
           {revealed.reason === "rotated" && revealed.graceSeconds ? (
             <p className="mt-2 text-sm text-muted">
-              The previous secret keeps signing deliveries for{" "}
-              {Math.max(1, Math.round(revealed.graceSeconds / 60))} more
-              minute(s), so you can deploy the new one without downtime.
+              {t("webhooks.secretDialog.previousSecretGrace", {
+                count: Math.max(1, Math.round(revealed.graceSeconds / 60)),
+              })}
             </p>
           ) : null}
         </div>
@@ -201,13 +219,12 @@ export function OneTimeSecretDialog({
 
         {copyState === "copied" && (
           <p role="status" className="text-sm text-emerald-500">
-            Copied to clipboard.
+            {t("webhooks.secretDialog.copied")}
           </p>
         )}
         {copyState === "error" && (
           <p role="alert" className="text-sm text-amber-500">
-            Clipboard access was blocked — select the value above and copy it
-            manually.
+            {t("webhooks.secretDialog.clipboardBlocked")}
           </p>
         )}
 
@@ -218,7 +235,7 @@ export function OneTimeSecretDialog({
             className="px-4 py-2 text-sm bg-accent text-background hover:bg-accent/90"
             data-testid="webhook-copy-secret"
           >
-            Copy secret
+            {t("webhooks.secretDialog.copy")}
           </button>
           <button
             type="button"
@@ -226,7 +243,7 @@ export function OneTimeSecretDialog({
             className="px-4 py-2 text-sm border border-border text-nav-foreground hover:bg-surface-hover"
             data-testid="webhook-dismiss-secret"
           >
-            I have saved it
+            {t("webhooks.secretDialog.saved")}
           </button>
         </div>
       </div>
@@ -237,6 +254,7 @@ export function OneTimeSecretDialog({
 // ─── Page component ────────────────────────────────────────────────
 
 export function WebhooksClient() {
+  const { t } = useTranslation();
   const [state, dispatch] = useReducer(
     webhookPageReducer,
     initialWebhookPageState,
@@ -279,7 +297,7 @@ export function WebhooksClient() {
 
   const load = useCallback(async () => {
     if (!apiKey.trim()) {
-      setError("Enter your TALOS API key to manage webhook subscriptions.");
+      setError(t("webhooks.apiKey.missingToLoad"));
       return;
     }
     setLoading(true);
@@ -297,11 +315,11 @@ export function WebhooksClient() {
       setDeliveries(recentDeliveries);
       setLoaded(true);
     } catch (err) {
-      setError(errorMessage(err));
+      setError(errorMessage(err, t));
     } finally {
       setLoading(false);
     }
-  }, [apiKey]);
+  }, [apiKey, t]);
 
   const allEventTypes = useMemo(() => {
     const presets: readonly string[] = WEBHOOK_EVENT_TYPE_PRESETS;
@@ -336,15 +354,15 @@ export function WebhooksClient() {
 
     const trimmedUrl = url.trim();
     if (!trimmedUrl) {
-      setCreateError("Enter the HTTPS endpoint that should receive events.");
+      setCreateError(t("webhooks.errors.endpointRequired"));
       return;
     }
     if (selectedTypes.length === 0) {
-      setCreateError("Select at least one event type.");
+      setCreateError(t("webhooks.errors.eventTypeRequired"));
       return;
     }
     if (!apiKey.trim()) {
-      setCreateError("Enter your TALOS API key first.");
+      setCreateError(t("webhooks.apiKey.missingToCreate"));
       return;
     }
 
@@ -353,9 +371,7 @@ export function WebhooksClient() {
     try {
       secret = generateWebhookSecret();
     } catch {
-      setCreateError(
-        "This browser cannot generate a secure secret. Use a modern browser over HTTPS.",
-      );
+      setCreateError(t("webhooks.errors.secureSecretUnavailable"));
       return;
     }
 
@@ -381,9 +397,14 @@ export function WebhooksClient() {
       setDescription("");
       setSelectedTypes(["activity.post"]);
       setLoaded(true);
-      setNotice(`Subscription created for ${created.url}.`);
+      setNotice(
+        t("webhooks.notices.created", {
+          url: created.url,
+          id: created.id,
+        }),
+      );
     } catch (err) {
-      setCreateError(errorMessage(err));
+      setCreateError(errorMessage(err, t));
     } finally {
       setCreating(false);
     }
@@ -393,7 +414,10 @@ export function WebhooksClient() {
     const confirmed =
       typeof window === "undefined" ||
       window.confirm(
-        `Rotate the signing secret for ${subscription.url}? The old secret keeps working during the grace window.`,
+        t("webhooks.confirmations.rotate", {
+          url: subscription.url,
+          id: subscription.id,
+        }),
       );
     if (!confirmed) return;
 
@@ -406,9 +430,7 @@ export function WebhooksClient() {
         subscription.id,
       );
       if (!result.secret) {
-        setError(
-          "Rotation succeeded but the server did not return the new secret.",
-        );
+        setError(t("webhooks.errors.rotationSecretMissing"));
         return;
       }
       dispatch({
@@ -422,13 +444,14 @@ export function WebhooksClient() {
         },
       });
       setNotice(
-        `Secret rotated for ${subscription.url}. Both secrets sign deliveries for ${Math.max(
-          1,
-          Math.round(result.graceSeconds / 60),
-        )} more minute(s).`,
+        t("webhooks.notices.rotated", {
+          url: subscription.url,
+          id: subscription.id,
+          count: Math.max(1, Math.round(result.graceSeconds / 60)),
+        }),
       );
     } catch (err) {
-      setError(errorMessage(err));
+      setError(errorMessage(err, t));
     } finally {
       setBusyId(null);
     }
@@ -438,7 +461,10 @@ export function WebhooksClient() {
     const confirmed =
       typeof window === "undefined" ||
       window.confirm(
-        `Delete the subscription for ${subscription.url}? Deliveries stop immediately.`,
+        t("webhooks.confirmations.delete", {
+          url: subscription.url,
+          id: subscription.id,
+        }),
       );
     if (!confirmed) return;
 
@@ -453,9 +479,14 @@ export function WebhooksClient() {
           (delivery) => delivery.subscriptionId !== subscription.id,
         ),
       );
-      setNotice(`Deleted the subscription for ${subscription.url}.`);
+      setNotice(
+        t("webhooks.notices.deleted", {
+          url: subscription.url,
+          id: subscription.id,
+        }),
+      );
     } catch (err) {
-      setError(errorMessage(err));
+      setError(errorMessage(err, t));
     } finally {
       setBusyId(null);
     }
@@ -465,12 +496,10 @@ export function WebhooksClient() {
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
       <div>
         <h1 className="text-2xl font-bold text-foreground">
-          Webhook subscriptions
+          {t("webhooks.title")}
         </h1>
         <p className="text-sm text-muted mt-1">
-          Register HTTPS endpoints that receive signed TALOS events. Secrets are
-          generated in your browser, shown once, and never returned by the API.
-          Requires your TALOS API key.
+          {t("webhooks.description")}
         </p>
       </div>
 
@@ -483,13 +512,13 @@ export function WebhooksClient() {
         data-testid="webhooks-key-form"
       >
         <label className="flex flex-col gap-1 text-xs text-muted">
-          TALOS API key
+          {t("webhooks.apiKey.label")}
           <input
             type="password"
             autoComplete="off"
             value={apiKey}
             onChange={(event) => persistKey(event.target.value)}
-            placeholder="Bearer token value"
+            placeholder={t("webhooks.apiKey.placeholder")}
             className="border border-border bg-background px-3 py-2 text-sm text-foreground font-mono"
             data-testid="webhooks-api-key"
           />
@@ -501,10 +530,10 @@ export function WebhooksClient() {
           data-testid="webhooks-load"
         >
           {loading
-            ? "Loading…"
+            ? t("webhooks.apiKey.loading")
             : loaded
-              ? "Refresh subscriptions"
-              : "Load subscriptions"}
+              ? t("webhooks.apiKey.refresh")
+              : t("webhooks.apiKey.load")}
         </button>
       </form>
 
@@ -534,29 +563,29 @@ export function WebhooksClient() {
         data-testid="webhook-create-form"
       >
         <h2 className="text-sm font-bold text-foreground">
-          Add a subscription
+          {t("webhooks.create.title")}
         </h2>
 
         <div className="grid gap-3 sm:grid-cols-2">
           <label className="flex flex-col gap-1 text-xs text-muted">
-            Callback URL
+            {t("webhooks.create.callbackUrl")}
             <input
               type="url"
               required
               value={url}
               onChange={(event) => setUrl(event.target.value)}
-              placeholder="https://example.com/webhooks/talos"
+              placeholder={t("webhooks.create.callbackPlaceholder")}
               className="border border-border bg-background px-3 py-2 text-sm text-foreground font-mono"
               data-testid="webhook-create-url"
             />
           </label>
           <label className="flex flex-col gap-1 text-xs text-muted">
-            Description (optional)
+            {t("webhooks.create.description")}
             <input
               type="text"
               value={description}
               onChange={(event) => setDescription(event.target.value)}
-              placeholder="e.g. Treasury alerts"
+              placeholder={t("webhooks.create.descriptionPlaceholder")}
               className="border border-border bg-background px-3 py-2 text-sm text-foreground"
               data-testid="webhook-create-description"
             />
@@ -564,12 +593,13 @@ export function WebhooksClient() {
         </div>
 
         <p className="text-xs text-muted">
-          Public HTTPS URLs only — loopback, private ranges and link-local
-          addresses are rejected by the API.
+          {t("webhooks.create.publicUrlNotice")}
         </p>
 
         <fieldset className="space-y-2">
-          <legend className="text-xs text-muted">Event types</legend>
+          <legend className="text-xs text-muted">
+            {t("webhooks.create.eventTypes")}
+          </legend>
           <div className="flex flex-wrap gap-2">
             {allEventTypes.map((type) => {
               const checked = selectedTypes.includes(type);
@@ -596,12 +626,12 @@ export function WebhooksClient() {
           </div>
           <div className="flex flex-wrap items-end gap-2">
             <label className="flex flex-col gap-1 text-xs text-muted">
-              Custom event type
+              {t("webhooks.create.customEventType")}
               <input
                 type="text"
                 value={customType}
                 onChange={(event) => setCustomType(event.target.value)}
-                placeholder="e.g. wallet.funded"
+                placeholder={t("webhooks.create.customEventPlaceholder")}
                 className="border border-border bg-background px-3 py-2 text-sm text-foreground font-mono"
                 data-testid="webhook-custom-event-type"
               />
@@ -612,7 +642,7 @@ export function WebhooksClient() {
               className="px-4 py-2 text-sm border border-border text-nav-foreground hover:bg-surface-hover"
               data-testid="webhook-add-event-type"
             >
-              Add event type
+              {t("webhooks.create.addEventType")}
             </button>
           </div>
         </fieldset>
@@ -633,7 +663,9 @@ export function WebhooksClient() {
           className="px-4 py-2 text-sm bg-accent text-background hover:bg-accent/90 disabled:opacity-50"
           data-testid="webhook-create-submit"
         >
-          {creating ? "Creating…" : "Create subscription"}
+          {creating
+            ? t("webhooks.create.creating")
+            : t("webhooks.create.submit")}
         </button>
       </form>
 
@@ -646,16 +678,18 @@ export function WebhooksClient() {
             id="webhook-subscriptions-heading"
             className="text-lg font-bold text-foreground"
           >
-            Subscriptions
+            {t("webhooks.subscriptions.title")}
           </h2>
           <span className="text-xs text-muted">
-            {state.subscriptions.length} configured
+            {t("webhooks.subscriptions.configured", {
+              count: state.subscriptions.length,
+            })}
           </span>
         </div>
 
         {!loaded && (
           <p className="text-sm text-muted" data-testid="webhooks-idle">
-            Enter your API key and load your subscriptions to get started.
+            {t("webhooks.subscriptions.idle")}
           </p>
         )}
 
@@ -664,8 +698,7 @@ export function WebhooksClient() {
             className="border border-border bg-surface px-4 py-6 text-sm text-muted"
             data-testid="webhooks-empty"
           >
-            No webhook subscriptions yet. Create one above to start receiving
-            events.
+            {t("webhooks.subscriptions.empty")}
           </p>
         )}
 
@@ -675,19 +708,19 @@ export function WebhooksClient() {
               <thead className="bg-surface border-b border-border text-muted">
                 <tr>
                   <th scope="col" className="px-3 py-2 font-medium">
-                    Endpoint
+                    {t("webhooks.subscriptions.endpoint")}
                   </th>
                   <th scope="col" className="px-3 py-2 font-medium">
-                    Events
+                    {t("webhooks.subscriptions.events")}
                   </th>
                   <th scope="col" className="px-3 py-2 font-medium">
-                    Status
+                    {t("webhooks.subscriptions.status")}
                   </th>
                   <th scope="col" className="px-3 py-2 font-medium">
-                    Created
+                    {t("webhooks.subscriptions.created")}
                   </th>
                   <th scope="col" className="px-3 py-2 font-medium">
-                    Actions
+                    {t("webhooks.subscriptions.actions")}
                   </th>
                 </tr>
               </thead>
@@ -728,7 +761,9 @@ export function WebhooksClient() {
                             : "text-muted"
                         }
                       >
-                        {subscription.active ? "active" : "paused"}
+                        {subscription.active
+                          ? t("webhooks.subscriptions.active")
+                          : t("webhooks.subscriptions.paused")}
                       </span>
                     </td>
                     <td className="px-3 py-3 align-top text-muted">
@@ -743,7 +778,7 @@ export function WebhooksClient() {
                           className="border border-border px-3 py-1 text-nav-foreground hover:bg-surface-hover disabled:opacity-50"
                           data-testid={`webhook-rotate-${subscription.id}`}
                         >
-                          Rotate secret
+                          {t("webhooks.subscriptions.rotate")}
                         </button>
                         <button
                           type="button"
@@ -752,7 +787,7 @@ export function WebhooksClient() {
                           className="border border-red-500/40 px-3 py-1 text-red-600 hover:bg-red-500/10 disabled:opacity-50"
                           data-testid={`webhook-delete-${subscription.id}`}
                         >
-                          Delete
+                          {t("webhooks.subscriptions.delete")}
                         </button>
                       </div>
                     </td>
@@ -770,11 +805,10 @@ export function WebhooksClient() {
             id="webhook-deliveries-heading"
             className="text-lg font-bold text-foreground"
           >
-            Recent deliveries
+            {t("webhooks.deliveries.title")}
           </h2>
           <p className="mt-1 text-xs text-muted">
-            The latest delivery attempts across your subscriptions. HTTP status
-            and error text come from the receiving endpoint.
+            {t("webhooks.deliveries.description")}
           </p>
         </div>
 
@@ -784,8 +818,8 @@ export function WebhooksClient() {
             data-testid="webhook-deliveries-empty"
           >
             {loaded
-              ? "No deliveries yet — attempts appear here once an event fires."
-              : "Load your subscriptions to see delivery attempts."}
+              ? t("webhooks.deliveries.empty")
+              : t("webhooks.deliveries.loadPrompt")}
           </p>
         ) : (
           <div className="overflow-x-auto border border-border">
@@ -793,22 +827,22 @@ export function WebhooksClient() {
               <thead className="bg-surface border-b border-border text-muted">
                 <tr>
                   <th scope="col" className="px-3 py-2 font-medium">
-                    Time
+                    {t("webhooks.deliveries.time")}
                   </th>
                   <th scope="col" className="px-3 py-2 font-medium">
-                    Event
+                    {t("webhooks.deliveries.event")}
                   </th>
                   <th scope="col" className="px-3 py-2 font-medium">
-                    Status
+                    {t("webhooks.deliveries.status")}
                   </th>
                   <th scope="col" className="px-3 py-2 font-medium">
-                    Attempts
+                    {t("webhooks.deliveries.attempts")}
                   </th>
                   <th scope="col" className="px-3 py-2 font-medium">
-                    HTTP
+                    {t("webhooks.deliveries.http")}
                   </th>
                   <th scope="col" className="px-3 py-2 font-medium">
-                    Last error
+                    {t("webhooks.deliveries.lastError")}
                   </th>
                 </tr>
               </thead>
@@ -827,7 +861,7 @@ export function WebhooksClient() {
                     </td>
                     <td className="px-3 py-3 align-top">
                       <span className={statusClass(delivery.status)}>
-                        {delivery.status}
+                        {deliveryStatusLabel(delivery.status, t)}
                       </span>
                     </td>
                     <td className="px-3 py-3 align-top text-muted">
