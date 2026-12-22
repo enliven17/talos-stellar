@@ -9,6 +9,10 @@ stdio:
     enforcing permission manifests and policy middleware on every call
   - ``ping`` — liveness probe
 
+JSON-RPC batches (arrays of requests) are accepted on every path, capped at
+``MAX_BATCH_SIZE`` entries. An empty batch is an invalid request, and
+notification entries produce no response.
+
 Design notes
 ------------
 * **No new runtime dependencies.** The server speaks line-delimited
@@ -118,6 +122,9 @@ TOOL_DENIED = -32002
 # Maximum decoded characters in one line, including its line terminator.
 MAX_LINE_LENGTH = 1_048_576
 
+#: Maximum number of requests accepted in one JSON-RPC batch.
+MAX_BATCH_SIZE = 20
+
 
 def _error(code: int, message: str, data: Any | None = None) -> dict[str, Any]:
     err: dict[str, Any] = {"code": code, "message": message}
@@ -184,12 +191,19 @@ class MCPServer:
     # ── Public API ─────────────────────────────────────────────────────────
 
     def handle_request(
-        self, request: dict[str, Any]
+        self, request: dict[str, Any] | list[Any]
     ) -> dict[str, Any] | list[dict[str, Any]] | None:
         """Dispatch a single JSON-RPC request (or batch) and return a response.
 
-        Returns ``None`` for notifications (requests without ``id``).
+        Returns ``None`` for notifications (requests without ``id``) and for
+        batches that contain only notifications.
         """
+        if isinstance(request, list):
+            rejected = _batch_rejection(request)
+            if rejected is not None:
+                return rejected
+            responses = [self.handle_request(item) for item in request]
+            return [r for r in responses if r is not None] or None  # type: ignore[misc]
         if not isinstance(request, dict):
             return _response(
                 None, error=_error(PARSE_ERROR, "Request must be a JSON object")
@@ -199,12 +213,6 @@ class MCPServer:
         method = request.get("method")
         params = request.get("params") or {}
         is_notification = req_id is None and "id" not in request
-
-        # Batch request
-        if isinstance(request, list):
-            return [
-                r for r in (self.handle_request(r) for r in request) if r is not None
-            ]  # type: ignore[arg-type]
 
         if not method or not isinstance(method, str):
             return _response(
@@ -223,9 +231,19 @@ class MCPServer:
         return _response(req_id, result=result)
 
     async def handle_request_async(
-        self, request: dict[str, Any]
+        self, request: dict[str, Any] | list[Any]
     ) -> dict[str, Any] | list[dict[str, Any]] | None:
-        """Async dispatch for tool calls that may be coroutines."""
+        """Async dispatch for tool calls that may be coroutines.
+
+        Batches are processed in order; notification entries produce no
+        response and an all-notification batch returns ``None``.
+        """
+        if isinstance(request, list):
+            rejected = _batch_rejection(request)
+            if rejected is not None:
+                return rejected
+            responses = [await self.handle_request_async(item) for item in request]
+            return [r for r in responses if r is not None] or None  # type: ignore[misc]
         if not isinstance(request, dict):
             return _response(
                 None, error=_error(PARSE_ERROR, "Request must be a JSON object")
@@ -382,6 +400,21 @@ class MCPServer:
 # ── Internal error type ─────────────────────────────────────────────────────
 
 
+def _batch_rejection(batch: list[Any]) -> dict[str, Any] | None:
+    """Return the error response for an empty or oversized batch, else None."""
+    if not batch:
+        return _response(None, error=_error(INVALID_REQUEST, "Empty batch"))
+    if len(batch) > MAX_BATCH_SIZE:
+        return _response(
+            None,
+            error=_error(
+                INVALID_REQUEST,
+                f"Batch size {len(batch)} exceeds limit of {MAX_BATCH_SIZE}",
+            ),
+        )
+    return None
+
+
 class _MCPError(Exception):
     """JSON-RPC error with a code, message, and optional data."""
 
@@ -471,17 +504,11 @@ async def run_stdio(
         if response is None:
             continue  # notification, no response
 
-        if isinstance(response, list):
-            for r in response:
-                out_line = json.dumps(r)
-                print(out_line, file=out_stream, flush=True)
-                if on_line:
-                    on_line(out_line)
-        else:
-            out_line = json.dumps(response)
-            print(out_line, file=out_stream, flush=True)
-            if on_line:
-                on_line(out_line)
+        # A batch response is written as one JSON array line (JSON-RPC 2.0).
+        out_line = json.dumps(response)
+        print(out_line, file=out_stream, flush=True)
+        if on_line:
+            on_line(out_line)
 
 
 def build_mcp_server(
