@@ -494,6 +494,18 @@ SSE_MAX_CONNECTIONS=100   # tune per deployment
 
 The cap is enforced per-process. On multi-container deployments each container maintains its own count independently.
 
+A second, optional cap limits how many concurrent streams a single client key
+(wallet) may hold: `SSE_MAX_CONNECTIONS_PER_KEY` (default: unlimited). It is
+enforced on top of the global cap for `/api/events`, which passes the wallet as
+the key; endpoints that stream without a stable client key (job progress) keep
+the global-only behaviour. The per-TALOS `sse_connections` quota window bounds
+how many streams a key may *open* per window.
+
+```
+SSE_MAX_CONNECTIONS=100            # global cap per process
+SSE_MAX_CONNECTIONS_PER_KEY=4       # concurrent streams per wallet
+```
+
 ### Deployment trade-offs
 
 | Deployment           | Behaviour                                                           | Recommendation                            |
@@ -516,8 +528,20 @@ Replace with `GET /api/events/poll` that returns `304 Not Modified` when nothing
 {
   activeConnections: number;
   totalDbQueries: number;
+  keysTracked: number;
+  globalCapRejections: number;
+  perKeyCapRejections: number;
 }
 ```
+
+Rejections are counted by reason. `globalCapRejections` increments when a
+request is refused because the process-wide `SSE_MAX_CONNECTIONS` cap is
+saturated (HTTP 503 + `Retry-After`). `perKeyCapRejections` increments when a
+client is refused because its key hit a per-key limit — either the concurrent
+`SSE_MAX_CONNECTIONS_PER_KEY` cap or the per-TALOS `sse_connections` quota
+window. `keysTracked` reports how many distinct client keys currently hold at
+least one stream. All counters are cumulative for the process lifetime and are
+reset only in tests via `__resetPool()`.
 
 Wire this into `/api/health` or a dedicated `/api/metrics` endpoint for monitoring.
 
