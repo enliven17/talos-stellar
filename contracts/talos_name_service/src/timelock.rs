@@ -3,7 +3,10 @@ use soroban_sdk::{symbol_short, Address, Env, Symbol};
 use crate::events::{emit_timelock_cancelled, emit_timelock_config_changed, emit_timelock_executed, emit_timelock_scheduled};
 use crate::pause::PAUSE_NAME_CONFIG;
 use crate::types::{DataKey, TransferRecord, MAX_TRANSFER_HISTORY};
-use crate::admin::{AdminAction, ProposalStatus, TimelockConfig, TimelockProposal, DEFAULT_GRACE_PERIOD, MAX_MIN_DELAY};
+use crate::admin::{
+    AdminAction, ProposalStatus, TimelockConfig, TimelockProposal, DEFAULT_GRACE_PERIOD, MAX_DELAY,
+    MAX_GRACE_PERIOD, MAX_MIN_DELAY,
+};
 use pause_control;
 
 /// Set or transfer admin role for TalosNameService.
@@ -74,6 +77,9 @@ pub fn set_timelock_config(e: &Env, min_delay: u64, grace_period: u64) {
     if grace_period == 0 {
         panic!("Grace period must be positive");
     }
+    if grace_period > MAX_GRACE_PERIOD {
+        panic!("Grace period exceeds maximum limit");
+    }
     if min_delay > MAX_MIN_DELAY {
         panic!("Min delay exceeds maximum limit");
     }
@@ -128,6 +134,9 @@ pub fn schedule_action(e: &Env, action: AdminAction, delay: u64) -> u64 {
     let config = get_timelock_config_owned(e.clone());
     if delay < config.min_delay {
         panic!("Delay less than minimum required delay");
+    }
+    if delay > MAX_DELAY {
+        panic!("Delay exceeds maximum limit");
     }
 
     let id: u64 = e

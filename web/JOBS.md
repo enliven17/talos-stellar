@@ -99,7 +99,8 @@ apply stale results.
 ## Retry classes
 
 Set per job at enqueue time (`retryClass`, default `transient`). Backoff is
-full-jitter exponential (`src/lib/jobs/retry.ts`):
+full-jitter exponential (`src/lib/jobs/retry.ts`) with a 250ms minimum delay
+floor (never retry immediately):
 
 | Class | Use for | Base | Cap |
 |---|---|---|---|
@@ -131,7 +132,10 @@ duplicate work.
 
 ## Configuration
 
-All read from the environment at process start (see `.env.example`):
+All read from the environment at process start (see `.env.example`). Integer-valued
+variables are parsed strictly as positive integers: a value such as `10abc`, `1e3`,
+`0`, or a negative number is treated as malformed, falls back to the documented
+default, and logs a warning that never includes the raw environment value.
 
 | Variable | Default | Meaning |
 |---|---|---|

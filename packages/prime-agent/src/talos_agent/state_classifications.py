@@ -1635,6 +1635,28 @@ register_field(
     ),
 )
 register_field(
+    "browser.BrowserSession._current_url",
+    _r(
+        StateCategory.LOCAL_ONLY,
+        "medium",
+        "runtime only",
+        "Current page URL after navigation; ephemeral",
+        "rebuilt",
+        "Used to re-check the SSRF guard after redirects; never checkpointed.",
+    ),
+)
+register_field(
+    "browser.BrowserSession._cdp_url",
+    _r(
+        StateCategory.LOCAL_ONLY,
+        "high",
+        "runtime only",
+        "Chrome DevTools Protocol websocket URL; ephemeral",
+        "rebuilt",
+        "Local browser debugging endpoint; never checkpointed.",
+    ),
+)
+register_field(
     "browser.BrowserSession.CHROME_PROFILE_DIR",
     _r(
         StateCategory.LOCAL_ONLY,
