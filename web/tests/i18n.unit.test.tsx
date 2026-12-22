@@ -148,6 +148,7 @@ describe("i18n translator & interpolation", () => {
     expect(translate("header.connectWallet")).toBe("Connect Wallet");
     expect(translate("launch.title")).toBe("Launch your TALOS");
     expect(translate("proposals.title")).toBe("Governance Proposals");
+    expect(translate("webhooks.title")).toBe("Webhook subscriptions");
   });
 
   it("translates swappable keys in test locale with [TEST] prefix", () => {
@@ -157,6 +158,7 @@ describe("i18n translator & interpolation", () => {
     expect(translate("header.connectWallet")).toBe("[TEST] Connect Wallet");
     expect(translate("launch.title")).toBe("[TEST] Launch your TALOS");
     expect(translate("proposals.title")).toBe("[TEST] Governance Proposals");
+    expect(translate("webhooks.title")).toBe("[TEST] Webhook subscriptions");
   });
 
   it("preserves interpolation placeholders in both en and test locales", () => {
@@ -171,6 +173,22 @@ describe("i18n translator & interpolation", () => {
 
     expect(translateEn("marketplace.pills.minPrice", { price: "10" })).toBe("Min: $10");
     expect(translateTest("marketplace.pills.minPrice", { price: "10" })).toBe("[TEST] Min: $10");
+
+    expect(
+      translateEn("webhooks.subscriptions.configured", { count: 3 }),
+    ).toBe("3 configured");
+    expect(
+      translateTest("webhooks.subscriptions.configured", { count: 3 }),
+    ).toBe("[TEST] 3 configured");
+
+    expect(
+      translateTest("webhooks.confirmations.delete", {
+        url: "https://example.test/hooks",
+        id: "sub_test_123",
+      }),
+    ).toBe(
+      "[TEST] Delete the subscription for https://example.test/hooks (ID: sub_test_123)? Deliveries stop immediately.",
+    );
   });
 
   describe("fallback and dev reporting", () => {
