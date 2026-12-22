@@ -66,6 +66,27 @@ class TestParsePerformanceReview:
         assert result["learnings"][1]["confidence"] == 0.0
         assert result["learnings"][2]["confidence"] == 0.5
 
+    def test_non_finite_scores_use_defaults(self):
+        raw = {
+            "learnings": [
+                {"insight": "nan", "confidence": float("nan")},
+                {"insight": "positive infinity", "confidence": float("inf")},
+                {"insight": "negative infinity", "confidence": float("-inf")},
+            ],
+            "audience_segments": [
+                {"segment": "nan", "engagement_score": float("nan")},
+                {"segment": "positive infinity", "engagement_score": float("inf")},
+                {"segment": "negative infinity", "engagement_score": float("-inf")},
+            ],
+        }
+
+        result = parse_performance_review(raw)
+
+        assert [item["confidence"] for item in result["learnings"]] == [0.5] * 3
+        assert [item["engagement_score"] for item in result["audience_segments"]] == [
+            0.0
+        ] * 3
+
     def test_unknown_category_falls_back_to_general(self):
         raw = {"learnings": [{"insight": "x", "category": "made_up_category"}]}
         result = parse_performance_review(raw)
@@ -90,6 +111,18 @@ class TestParsePerformanceReview:
         }
         result = parse_performance_review(raw)
         assert len(result["audience_segments"]) <= 20
+
+    def test_counts_entries_beyond_list_caps_as_dropped(self):
+        raw = {
+            "learnings": [{"insight": f"learning-{i}"} for i in range(52)],
+            "audience_segments": [{"segment": f"segment-{i}"} for i in range(21)],
+        }
+
+        result = parse_performance_review(raw)
+
+        assert len(result["learnings"]) == 50
+        assert len(result["audience_segments"]) == 20
+        assert result["dropped"] == 3
 
     def test_hostile_audience_segments_field(self):
         raw = {"audience_segments": "not a list"}
