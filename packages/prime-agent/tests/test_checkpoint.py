@@ -105,6 +105,26 @@ class TestKeyWrapping:
         with pytest.raises(MasterKeyError):
             _unwrap_key("raw_key_material", MASTER_PW)
 
+    @pytest.mark.parametrize("injected", ["!", " ", "\n", "-", "_", "é"])
+    def test_unwrap_rejects_injected_non_base64_characters(self, injected: str):
+        import os
+
+        raw = os.urandom(32)
+        blob = _wrap_key(raw, MASTER_PW)
+        mid = len("ENC::") + 8
+        corrupted = blob[:mid] + injected + blob[mid:]
+        with pytest.raises(MasterKeyError, match="Failed to unwrap key material"):
+            _unwrap_key(corrupted, MASTER_PW)
+
+    def test_unwrap_rejects_malformed_base64_padding(self):
+        import os
+
+        raw = os.urandom(32)
+        blob = _wrap_key(raw, MASTER_PW)
+        corrupted = blob.rstrip("=") + "==="
+        with pytest.raises(MasterKeyError, match="Failed to unwrap key material"):
+            _unwrap_key(corrupted, MASTER_PW)
+
     def test_different_salts_produce_different_blobs(self):
         import os
         raw = os.urandom(32)
@@ -398,6 +418,54 @@ class TestTamperDetection:
         env["v"] = 99
         self._tamper(store_with_key, conn, nonce, env)
         with pytest.raises(SchemaError):
+            store_with_key.open(nonce)
+
+    def test_open_rejects_corrupted_wrapped_key_non_base64(self, store_with_key, conn):
+        nonce, env = self._get_env(store_with_key, conn)
+        row = conn.execute(
+            "SELECT key_enc FROM checkpoint_keys WHERE key_id=?", (env["key_id"],)
+        ).fetchone()
+        wrapped = row["key_enc"]
+        corrupted = wrapped[:10] + "!" + wrapped[10:]
+        conn.execute(
+            "UPDATE checkpoint_keys SET key_enc=? WHERE key_id=?",
+            (corrupted, env["key_id"]),
+        )
+        conn.commit()
+        with pytest.raises(MasterKeyError, match="Failed to unwrap key material"):
+            store_with_key.open(nonce)
+        with pytest.raises(MasterKeyError, match="Failed to unwrap key material"):
+            store_with_key.open_latest(AGENT_A)
+
+    @pytest.mark.parametrize("field", ["ct", "ct_nonce"])
+    def test_open_rejects_envelope_non_base64_even_with_valid_hmac(
+        self, store_with_key, conn, field: str
+    ):
+        from talos_agent.checkpoint import _build_aad, _compute_hmac
+
+        nonce, env = self._get_env(store_with_key, conn)
+        key_row = conn.execute(
+            "SELECT key_hmac FROM checkpoint_keys WHERE key_id=?", (env["key_id"],)
+        ).fetchone()
+        hmac_key = _unwrap_key(key_row["key_hmac"], MASTER_PW)
+
+        val = env[field]
+        env[field] = val[:4] + "!" + val[4:]
+        aad = _build_aad(
+            agent_id=env["agent_id"],
+            namespace=env["ns"],
+            schema_version=env["schema"],
+            seq=env["seq"],
+            ts=env["ts"],
+            nonce=env["nonce"],
+            key_id=env["key_id"],
+            ct_b64=env["ct"],
+            ct_nonce_b64=env["ct_nonce"],
+        )
+        env["hmac"] = _compute_hmac(hmac_key, aad)
+        self._tamper(store_with_key, conn, nonce, env)
+
+        with pytest.raises(TamperError, match="Ciphertext decryption failed"):
             store_with_key.open(nonce)
 
 

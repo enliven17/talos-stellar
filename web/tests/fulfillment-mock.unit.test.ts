@@ -24,7 +24,8 @@ import { fulfillInstant, isMockMode } from "../src/lib/fulfillment/index";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-function withEnv(overrides: Record<string, string | undefined>, fn: () => void) {
+// Restores the environment after `fn` settles, including when it returns a promise.
+function withEnv<T>(overrides: Record<string, string | undefined>, fn: () => T): T {
   const saved: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(overrides)) {
     saved[key] = process.env[key];
@@ -34,9 +35,7 @@ function withEnv(overrides: Record<string, string | undefined>, fn: () => void) 
       process.env[key] = value;
     }
   }
-  try {
-    fn();
-  } finally {
+  const restore = () => {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) {
         delete process.env[key];
@@ -44,7 +43,17 @@ function withEnv(overrides: Record<string, string | undefined>, fn: () => void) 
         process.env[key] = value;
       }
     }
+  };
+  let result: T;
+  try {
+    result = fn();
+  } catch (error) {
+    restore();
+    throw error;
   }
+  if (result instanceof Promise) return result.finally(restore) as T;
+  restore();
+  return result;
 }
 
 // ── isMockMode ────────────────────────────────────────────────────────────────

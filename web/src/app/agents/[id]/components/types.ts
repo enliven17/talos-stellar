@@ -76,6 +76,7 @@ export interface TalosDetail {
   service: ServiceInfo | null;
   jobStats: JobStats;
   recentJobs: RecentJob[];
+  observedAt?: string | null;
 }
 
 export const TABS = [
@@ -120,13 +121,19 @@ export interface Approval {
 export interface DistPreview {
   totalRevenue: number;
   distributableAmount: number;
+  distributableUsdc?: string;
+  distributableStroops?: string;
+  remainderUsdc?: string;
+  remainderStroops?: string;
   investorSharePercent: number;
   breakdown: {
     stellarPublicKey: string;
     pulseAmount: number;
     sharePercent: string;
     estimatedUsdc: string;
+    estimatedStroops?: string;
   }[];
+  observedAt?: string | null;
 }
 
 /** Buyback stats preview */
@@ -137,4 +144,5 @@ export interface BuybackPreview {
   totalBuybackExecuted: number;
   operatorMitosBalance: number;
   circulatingSupply: number;
+  observedAt?: string | null;
 }

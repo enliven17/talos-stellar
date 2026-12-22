@@ -6,7 +6,11 @@ import { withTransactionRetry } from "@/db/db-retry";
 import { tlsTalos, tlsRevenues, tlsBuybackRequests } from "@/db/schema";
 import { and, eq, sum } from "drizzle-orm";
 import { verifyAgentApiKey } from "@/lib/auth";
-import { OPERATOR_PUBLIC_KEY } from "@/lib/stellar-config";
+import {
+  OPERATOR_PUBLIC_KEY,
+  getStellarNetworkConfig,
+  stellarNetworkConfigErrorBody,
+} from "@/lib/stellar-config";
 import { errorResponse } from "@/lib/api-response";
 import { parseBody, buybackSchema, idempotencyKeySchema, formatValidationIssues } from "@/lib/schemas";
 
@@ -31,6 +35,10 @@ import { parseBody, buybackSchema, idempotencyKeySchema, formatValidationIssues 
  *   - a transfer Horizon rejected is marked "failed" and may be retried; an
  *     ambiguous failure (e.g. timeout) stays "pending" so it can never be
  *     double-submitted.
+ *
+ * Network: the passphrase and Horizon endpoint come from the validated
+ * `stellar-config` (STELLAR_NETWORK / STELLAR_HORIZON_URL). An invalid config
+ * fails closed with 503 before any idempotency claim or signing.
  */
 async function _POST(
   request: NextRequest,
@@ -78,6 +86,14 @@ async function _POST(
     if (!operatorSecret) {
       return Response.json({ error: "STELLAR_OPERATOR_SECRET_KEY not configured" }, { status: 500 });
     }
+
+    // Fail closed before claiming the idempotency key or signing anything.
+    const networkResult = getStellarNetworkConfig();
+    if (!networkResult.ok) {
+      console.error("[buyback] refusing to sign: invalid Stellar network config", networkResult.issues.map((i) => i.code));
+      return Response.json(stellarNetworkConfigErrorBody(networkResult.issues), { status: 503 });
+    }
+    const { networkPassphrase, horizonUrl } = networkResult.config;
 
     // ── Idempotency check / claim ──────────────────────────────────
     if (idempotencyKey) {
@@ -141,11 +157,11 @@ async function _POST(
 
     const [mitosCode, mitosIssuer] = assetCode.split(":");
     const {
-      Keypair, Asset, TransactionBuilder, Operation, BASE_FEE, Networks, Horizon,
+      Keypair, Asset, TransactionBuilder, Operation, BASE_FEE, Horizon,
     } = await import("@stellar/stellar-sdk");
 
     const operatorKeypair = Keypair.fromSecret(operatorSecret);
-    const server = new Horizon.Server("https://horizon-testnet.stellar.org");
+    const server = new Horizon.Server(horizonUrl);
 
     let txHash: string;
     try {
@@ -156,7 +172,7 @@ async function _POST(
       // Build TX: send USDC to burn address (issuer) + burn Mitos (send to issuer)
       const tx = new TransactionBuilder(account, {
         fee: BASE_FEE,
-        networkPassphrase: Networks.TESTNET,
+        networkPassphrase,
       })
         // Burn Mitos: send tokens back to issuer (issuer can't spend own tokens = effective burn)
         .addOperation(Operation.payment({
@@ -266,11 +282,14 @@ async function _GET(
 
     // Check on-chain Mitos balance of operator
     let operatorMitosBalance = 0;
-    if (talos.stellarAssetCode?.includes(":")) {
+    // An invalid network config is treated like Horizon being unreachable:
+    // never read balances from a Horizon that may belong to another network.
+    const networkResult = getStellarNetworkConfig();
+    if (talos.stellarAssetCode?.includes(":") && networkResult.ok) {
       try {
         const [mitosCode, mitosIssuer] = talos.stellarAssetCode.split(":");
         const { Horizon } = await import("@stellar/stellar-sdk");
-        const server = new Horizon.Server("https://horizon-testnet.stellar.org");
+        const server = new Horizon.Server(networkResult.config.horizonUrl);
         const account = await server.loadAccount(OPERATOR_PUBLIC_KEY);
         const balance = (account.balances as Array<{ asset_code?: string; asset_issuer?: string; balance?: string }>).find(
           b => b.asset_code === mitosCode && b.asset_issuer === mitosIssuer,
@@ -288,6 +307,7 @@ async function _GET(
       operatorMitosBalance,
       tokenSymbol: talos.tokenSymbol ?? "MITOS",
       circulatingSupply: talos.totalSupply - operatorMitosBalance,
+      observedAt: new Date().toISOString(),
     });
   } catch {
     return Response.json({ error: "Internal server error" }, { status: 500 });

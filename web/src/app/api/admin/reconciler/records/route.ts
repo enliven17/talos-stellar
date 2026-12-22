@@ -20,8 +20,9 @@ type AllowedStatus = (typeof ALLOWED_STATUSES)[number];
 export type ReconcilerRecordDTO = {
   id: string;
   txHashTruncated: string;
+  networkPassphrase?: string | null;
   sourceType: string;
-  sourceId: string;
+  sourceId: string | null;
   finalityStatus: string;
   pollCount: number;
   lastError: string | null;
@@ -65,11 +66,9 @@ function isAllowedStatus(value: string): value is AllowedStatus {
   return (ALLOWED_STATUSES as readonly string[]).includes(value);
 }
 
-export async function GET(req: NextRequest): Promise<NextResponse> {
-  const auth = await verifyAdminKey(req);
-  if (!auth.ok) {
-    return NextResponse.json({ error: auth.error }, { status: auth.status });
-  }
+export async function GET(req: NextRequest): Promise<Response> {
+  const auth = verifyAdminKey(req);
+  if (!auth.ok) return auth.response;
 
   const url = new URL(req.url);
   const statusParam = url.searchParams.get("status");
@@ -119,6 +118,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     .select({
       id: tlsStellarTxRecords.id,
       txHash: tlsStellarTxRecords.txHash,
+      networkPassphrase: tlsStellarTxRecords.networkPassphrase,
       sourceType: tlsStellarTxRecords.sourceType,
       sourceId: tlsStellarTxRecords.sourceId,
       finalityStatus: tlsStellarTxRecords.finalityStatus,
@@ -141,6 +141,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const records: ReconcilerRecordDTO[] = page.map((row) => ({
     id: row.id,
     txHashTruncated: truncateHash(row.txHash),
+    networkPassphrase: row.networkPassphrase ?? null,
     sourceType: row.sourceType,
     sourceId: row.sourceId,
     finalityStatus: row.finalityStatus,

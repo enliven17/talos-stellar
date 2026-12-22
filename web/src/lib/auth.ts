@@ -1,3 +1,4 @@
+import { getClientIp } from "@/lib/client-ip";
 import { NextRequest } from "next/server";
 import { createHash, randomBytes, timingSafeEqual } from "crypto";
 import { db } from "@/db";
@@ -18,7 +19,8 @@ import { VALID_SCOPES } from "@/lib/api-scopes";
 
 export { VALID_SCOPES } from "@/lib/api-scopes";
 
-export type Scope = typeof VALID_SCOPES[number];
+export type { Scope } from "@/lib/api-scopes";
+import type { Scope } from "@/lib/api-scopes";
 // Backwards-compatible name used by route authorization tests and consumers.
 export type ApiScope = Scope;
 
@@ -327,10 +329,7 @@ async function writeAuditLog(
   denialReason?: string,
   scopesRequired?: Scope[],
 ): Promise<void> {
-  const ip =
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-    request.headers.get("x-real-ip") ??
-    null;
+  const ip = getClientIp(request);
 
   const url = new URL(request.url);
 

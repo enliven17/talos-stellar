@@ -52,6 +52,11 @@ const mocks = vi.hoisted(() => ({
 
 // ─── Module mocks ─────────────────────────────────────────────────────────────
 
+// The jobs route reads the lifecycle event log tip (#1637); no history here.
+vi.mock("@/lib/governance/events", () => ({
+  currentStateFromLog: vi.fn(async () => null),
+}));
+
 vi.mock("@/lib/reconciler", () => ({
   registerTx: (...args: any[]) => mocks.mockRegisterTx(...args),
 }));
@@ -117,6 +122,10 @@ vi.mock("@/db", () => ({
 
 // Stellar SDK — provides a fake server that returns a successful tx with a
 // valid USDC payment op so buy-token verification passes.
+// The fake transactions below carry no real signatures; signature/network
+// binding is covered by tests/network-passphrase.unit.test.ts.
+vi.mock("@/lib/tx-network", () => ({ isSignedForNetwork: () => true }));
+
 vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   const original = await importOriginal<typeof import("@stellar/stellar-sdk")>();
 
@@ -330,19 +339,19 @@ describe("buy-token route — reconciler wiring", () => {
 describe("jobs route — reconciler wiring", () => {
   // select() call order in POST /jobs:
   //   Promise.all => [0] service query, [1] talos query
-  //   [2] idempotency key lookup
-  //   [3] txHash dupe check
+  //   [2] idempotency key lookup (only when an Idempotency-Key header is sent)
+  //   [3] txHash dupe check ([2] without an Idempotency-Key)
   function setupSelectResults({
     service = makeService(),
     talos = makeTalos(),
-    idempotencyRow = [] as any[],
+    idempotencyRow = null as any[] | null,
     dupeRow = [] as any[],
   } = {}) {
     mocks._selectCallCount = 0;
     mocks._selectResults = [
       service ? [service] : [],
       talos ? [talos] : [],
-      idempotencyRow,
+      ...(idempotencyRow ? [idempotencyRow] : []),
       dupeRow,
     ];
   }

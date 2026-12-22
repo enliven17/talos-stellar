@@ -26,6 +26,11 @@
       "types": "./dist/esm/errors.d.ts",
       "import": "./dist/esm/errors.js",
       "require": "./dist/cjs/errors.cjs"
+    },
+    "./testing": {
+      "types": "./dist/esm/testing/index.d.ts",
+      "import": "./dist/esm/testing/index.js",
+      "require": "./dist/cjs/testing/index.cjs"
     }
   },
   "bin": {
@@ -46,7 +51,9 @@
     "fixtures:check": "node scripts/generate-chaos-fixtures.mjs --check",
     "dev": "tsc --watch",
     "test": "vitest run",
-    "generate:types": "openapi-typescript \"../../web/tests/fixtures/openapi.snapshot.json\" -o \"src/generated-types.ts\"",
+    "test:examples": "vitest run tests/examples.smoke.test.ts",
+    "typecheck:examples": "tsc --project tsconfig.examples.json",
+    "generate:types": "openapi-typescript \"../../web/tests/fixtures/openapi.snapshot.json\" -o \"src/generated-types.ts\" && node scripts/add-provenance-header.mjs",
     "compat:exports": "node scripts/smoke-export-map.mjs",
     "compat:edge": "node scripts/smoke-edge.mjs",
     "compat:node-esm": "node scripts/smoke-node-esm.mjs",
@@ -56,10 +63,10 @@
     "verify:browser": "npm run build:browser && npm run check:bundle-size && npm run compat:browser-bundle"
   },
   "dependencies": {
-    "@stellar/stellar-sdk": "^17.2.1"
+    "@stellar/stellar-sdk": "^17.5.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.5",
+    "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
     "openapi-typescript": "^7.4.3",
     "typescript": "^5.9.3",

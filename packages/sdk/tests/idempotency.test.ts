@@ -15,6 +15,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   generateIdempotencyKey,
   validateIdempotencyKey,
+  validateIdempotencyKeyConflict,
   isUuidV4,
   isPayloadConflict,
   IdempotencyConflictError,
@@ -89,6 +90,44 @@ describe("validateIdempotencyKey", () => {
     // '©' is 2 bytes in UTF-8. 64 × 2 = 128 bytes → should pass.
     const key = "©".repeat(64);
     expect(() => validateIdempotencyKey(key)).not.toThrow();
+  });
+});
+
+describe("validateIdempotencyKeyConflict", () => {
+  it("allows matching option and header values case-insensitively", () => {
+    expect(() =>
+      validateIdempotencyKeyConflict("stable-key", new Headers({
+        "idempotency-key": "stable-key",
+      })),
+    ).not.toThrow();
+  });
+
+  it("rejects conflicting option and header values without leaking either key", () => {
+    const secretA = "private-key-alpha";
+    const secretB = "private-key-beta";
+    expect(() =>
+      validateIdempotencyKeyConflict(
+        secretA,
+        new Headers({ "Idempotency-Key": secretB }),
+      ),
+    ).toThrowError(
+      "Conflicting idempotency keys: idempotencyKey option and Idempotency-Key header must match",
+    );
+  });
+
+  it("rejects an empty Idempotency-Key header", () => {
+    expect(() =>
+      validateIdempotencyKeyConflict("stable-key", { "idempotency-key": "   " }),
+    ).toThrow(TypeError);
+  });
+
+  it("checks array header forms", () => {
+    expect(() =>
+      validateIdempotencyKeyConflict(
+        "stable-key",
+        [["Idempotency-Key", "different-key"]],
+      ),
+    ).toThrow(TypeError);
   });
 });
 
@@ -200,6 +239,32 @@ describe("TalosClient idempotency integration", () => {
 
     const call = vi.mocked(fetch).mock.calls[0];
     expect(call[1]?.headers).toHaveProperty("Idempotency-Key", key);
+  });
+
+  it("rejects a conflicting request header before signing or fetch", async () => {
+    const signer = vi.fn(
+      async (_url: string, _method: string, headers: Record<string, string>) => headers,
+    );
+    const conflictClient = new TalosClient({
+      baseUrl: "http://localhost:3000",
+      signer,
+      apiKey: "test-key",
+    });
+    const request = (
+      conflictClient as unknown as {
+        request<T>(path: string, init?: Record<string, unknown>): Promise<T>;
+      }
+    ).request.bind(conflictClient);
+
+    await expect(
+      request("/api/talos", {
+        method: "POST",
+        headers: new Headers({ "Idempotency-Key": "header-key" }),
+        idempotencyKey: "option-key",
+      }),
+    ).rejects.toThrow("Conflicting idempotency keys");
+    expect(signer).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("does NOT inject Idempotency-Key when WriteOptions is omitted (backward compat)", async () => {
@@ -522,6 +587,50 @@ describe("InMemoryIdempotencyStore", () => {
     store.set("k", { key: "k", response: "v", createdAt: 0 });
     expect(store.get("k")).toBeDefined();
   });
+
+  it("rejects non-finite ttlMs values", () => {
+    expect(() => new InMemoryIdempotencyStore<string>({ ttlMs: Number.NaN })).toThrow(TypeError);
+    expect(() => new InMemoryIdempotencyStore<string>({ ttlMs: Number.POSITIVE_INFINITY })).toThrow(TypeError);
+    expect(() => new InMemoryIdempotencyStore<string>({ ttlMs: Number.NEGATIVE_INFINITY })).toThrow(TypeError);
+  });
+
+  it("rejects negative ttlMs", () => {
+    expect(() => new InMemoryIdempotencyStore<string>({ ttlMs: -1 })).toThrow(TypeError);
+  });
+
+  it("evicts oldest entries when maxEntries is exceeded", () => {
+    const store = new InMemoryIdempotencyStore<string>({ maxEntries: 2 });
+    const now = Date.now();
+    store.set("a", { key: "a", response: "1", createdAt: now });
+    store.set("b", { key: "b", response: "2", createdAt: now });
+    store.set("c", { key: "c", response: "3", createdAt: now });
+
+    expect(store.get("a")).toBeUndefined();
+    expect(store.get("b")?.response).toBe("2");
+    expect(store.get("c")?.response).toBe("3");
+    expect(store.size).toBe(2);
+  });
+
+  it("refreshes an existing key without evicting other live entries", () => {
+    const store = new InMemoryIdempotencyStore<string>({ maxEntries: 2 });
+    const now = Date.now();
+    store.set("a", { key: "a", response: "1", createdAt: now });
+    store.set("b", { key: "b", response: "2", createdAt: now });
+    // Update "a" (existing key) — should not evict "b"
+    store.set("a", { key: "a", response: "1b", createdAt: now });
+    store.set("c", { key: "c", response: "3", createdAt: now });
+
+    expect(store.get("b")).toBeUndefined();
+    expect(store.get("a")?.response).toBe("1b");
+    expect(store.get("c")?.response).toBe("3");
+  });
+
+  it("rejects invalid maxEntries values", () => {
+    expect(() => new InMemoryIdempotencyStore<string>({ maxEntries: 0 })).toThrow(TypeError);
+    expect(() => new InMemoryIdempotencyStore<string>({ maxEntries: -1 })).toThrow(TypeError);
+    expect(() => new InMemoryIdempotencyStore<string>({ maxEntries: 1.5 })).toThrow(TypeError);
+    expect(() => new InMemoryIdempotencyStore<string>({ maxEntries: Number.NaN })).toThrow(TypeError);
+  });
 });
 
 // ─── createIdempotencyStore ───────────────────────────────────────────────────
@@ -537,6 +646,15 @@ describe("createIdempotencyStore", () => {
     const expired = { key: "k", response: "v", createdAt: Date.now() - 2000 };
     store.set("k", expired);
     expect(store.get("k")).toBeUndefined();
+  });
+
+  it("forwards maxEntries option", () => {
+    const store = createIdempotencyStore<string>({ maxEntries: 1 });
+    const now = Date.now();
+    store.set("a", { key: "a", response: "1", createdAt: now });
+    store.set("b", { key: "b", response: "2", createdAt: now });
+    expect(store.get("a")).toBeUndefined();
+    expect(store.get("b")?.response).toBe("2");
   });
 });
 

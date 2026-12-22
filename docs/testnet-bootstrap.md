@@ -8,7 +8,7 @@ contract ids into `.env.local`, Friendbot funding, `add-usdc-trustline.ts`, `db:
 ## Prerequisites
 
 - Node 20+, `pnpm`, and `pnpm web:install` already run
-- Rust + the `wasm32-unknown-unknown` target, and the Stellar CLI (`stellar`) for contract deployment
+- Rust + the `wasm32v1-none` target, and the Stellar CLI (`stellar`) for contract deployment
 - `bash` (Git Bash on Windows) because `contracts/deploy.sh` is a shell script
 - A reachable Postgres: `pnpm stack:up` starts the local one, or export `DATABASE_URL`
 

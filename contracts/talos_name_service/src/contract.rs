@@ -1,10 +1,16 @@
 use soroban_sdk::{contract, contractimpl, panic_with_error, Address, Env, IntoVal, String, Symbol, Vec, BytesN};
 
-use crate::events::{emit_name_fee_paid, emit_name_registered, emit_registry_updated};
+use crate::events::{
+    emit_name_fee_paid, emit_name_registered, emit_name_transfer_accepted,
+    emit_name_transfer_cancelled, emit_name_transfer_proposed, emit_registry_updated,
+};
 use crate::interface::{CONTRACT_VERSION, features_list, version_supports, INTERFACE_ID};
 use crate::pause::{PAUSE_NAME_CONFIG, PAUSE_NAME_REGISTRATION};
-use crate::types::{DataKey, NamesPage, MAX_REVERSE_PAGE_SIZE, MAX_REVERSE_SCAN_WINDOW, EVENT_SCHEMA_VERSION};
-use crate::validation::{canonicalize_name, validate_name};
+use crate::types::{
+    DataKey, NameReservation, NameTransfer, NamesPage, NAME_RESERVATION_LEDGERS, MAX_REVERSE_PAGE_SIZE, MAX_REVERSE_SCAN_WINDOW,
+    MAX_TOUCH_ALL_KEYS, NAME_TRANSFER_WINDOW_SECS, EVENT_SCHEMA_VERSION,
+};
+use crate::validation::{canonicalize_name, try_canonicalize_name, validate_name};
 use pause_control;
 use ttl_manager;
 
@@ -82,6 +88,187 @@ impl TalosNameService {
             .set(&DataKey::TalosName(talos_id), &name);
 
         emit_name_registered(&e, talos_id, name, owner);
+    }
+
+    /// Propose transferring a Talos name to another Talos identity.
+    ///
+    /// The current registry creator authorizes the proposal. The destination
+    /// Talos must exist and have no registered name. The current name remains
+    /// assigned to the source until the destination's creator accepts.
+    pub fn propose_name_transfer(e: Env, owner: Address, talos_id: u32, recipient_talos_id: u32) {
+        owner.require_auth();
+        if talos_id == recipient_talos_id {
+            panic!("Cannot transfer a name to the same Talos");
+        }
+
+        let name: String = e
+            .storage()
+            .persistent()
+            .get(&DataKey::TalosName(talos_id))
+            .expect("Talos has no registered name");
+        let registry: Address = e
+            .storage()
+            .persistent()
+            .get(&DataKey::RegistryContract)
+            .expect("Registry contract not initialized");
+        let source_creator: Option<Address> = e.invoke_contract(
+            &registry,
+            &Symbol::new(&e, "creator_of"),
+            soroban_sdk::vec![&e, talos_id.into_val(&e)],
+        );
+        if source_creator != Some(owner.clone()) {
+            panic_with_error!(&e, crate::types::ContractError::UnauthorizedCaller);
+        }
+
+        let recipient: Option<Address> = e.invoke_contract(
+            &registry,
+            &Symbol::new(&e, "creator_of"),
+            soroban_sdk::vec![&e, recipient_talos_id.into_val(&e)],
+        );
+        let recipient = recipient.expect("Recipient Talos does not exist");
+        if e.storage()
+            .persistent()
+            .get::<_, String>(&DataKey::TalosName(recipient_talos_id))
+            .is_some()
+        {
+            panic!("Recipient Talos already has a name");
+        }
+
+        let key = DataKey::PendingNameTransfer(talos_id);
+        let now = e.ledger().timestamp();
+        if let Some(pending) = e.storage().persistent().get::<_, NameTransfer>(&key) {
+            if now <= pending.expires_at {
+                panic!("Name transfer already pending");
+            }
+            e.storage().persistent().remove(&key);
+        }
+        let expires_at = now.saturating_add(NAME_TRANSFER_WINDOW_SECS);
+        let transfer = NameTransfer {
+            name: name.clone(),
+            source_owner: owner,
+            recipient: recipient.clone(),
+            recipient_talos_id,
+            expires_at,
+        };
+        e.storage().persistent().set(&key, &transfer);
+        emit_name_transfer_proposed(
+            &e,
+            talos_id,
+            name,
+            recipient_talos_id,
+            recipient,
+            expires_at,
+        );
+    }
+
+    /// Accept a pending name transfer as the current creator of its destination Talos.
+    pub fn accept_name_transfer(e: Env, recipient: Address, source_talos_id: u32) {
+        recipient.require_auth();
+        let key = DataKey::PendingNameTransfer(source_talos_id);
+        let transfer: NameTransfer = e
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("No pending name transfer");
+        if e.ledger().timestamp() > transfer.expires_at {
+            panic!("Name transfer proposal expired");
+        }
+
+        let registry: Address = e
+            .storage()
+            .persistent()
+            .get(&DataKey::RegistryContract)
+            .expect("Registry contract not initialized");
+        let source_creator: Option<Address> = e.invoke_contract(
+            &registry,
+            &Symbol::new(&e, "creator_of"),
+            soroban_sdk::vec![&e, source_talos_id.into_val(&e)],
+        );
+        if source_creator != Some(transfer.source_owner.clone()) {
+            panic!("Source Talos owner changed during transfer");
+        }
+        let recipient_creator: Option<Address> = e.invoke_contract(
+            &registry,
+            &Symbol::new(&e, "creator_of"),
+            soroban_sdk::vec![&e, transfer.recipient_talos_id.into_val(&e)],
+        );
+        if recipient != transfer.recipient || recipient_creator != Some(recipient.clone()) {
+            panic_with_error!(&e, crate::types::ContractError::UnauthorizedCaller);
+        }
+
+        let current_name: Option<String> = e
+            .storage()
+            .persistent()
+            .get(&DataKey::TalosName(source_talos_id));
+        if current_name != Some(transfer.name.clone())
+            || e.storage()
+                .persistent()
+                .get::<_, u32>(&DataKey::NameRecord(transfer.name.clone()))
+                != Some(source_talos_id)
+        {
+            panic!("Source name changed during transfer");
+        }
+        if e.storage()
+            .persistent()
+            .get::<_, String>(&DataKey::TalosName(transfer.recipient_talos_id))
+            .is_some()
+        {
+            panic!("Recipient Talos already has a name");
+        }
+
+        e.storage()
+            .persistent()
+            .remove(&DataKey::TalosName(source_talos_id));
+        e.storage().persistent().set(
+            &DataKey::NameRecord(transfer.name.clone()),
+            &transfer.recipient_talos_id,
+        );
+        e.storage().persistent().set(
+            &DataKey::TalosName(transfer.recipient_talos_id),
+            &transfer.name,
+        );
+        e.storage().persistent().remove(&key);
+        emit_name_transfer_accepted(
+            &e,
+            source_talos_id,
+            transfer.name,
+            transfer.recipient_talos_id,
+            recipient,
+        );
+    }
+
+    /// Cancel a pending name transfer as the current creator of the source Talos.
+    pub fn cancel_name_transfer(e: Env, owner: Address, source_talos_id: u32) {
+        owner.require_auth();
+        let key = DataKey::PendingNameTransfer(source_talos_id);
+        let transfer: NameTransfer = e
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("No pending name transfer");
+        let registry: Address = e
+            .storage()
+            .persistent()
+            .get(&DataKey::RegistryContract)
+            .expect("Registry contract not initialized");
+        let source_creator: Option<Address> = e.invoke_contract(
+            &registry,
+            &Symbol::new(&e, "creator_of"),
+            soroban_sdk::vec![&e, source_talos_id.into_val(&e)],
+        );
+        if source_creator != Some(owner) {
+            panic_with_error!(&e, crate::types::ContractError::UnauthorizedCaller);
+        }
+
+        e.storage().persistent().remove(&key);
+        emit_name_transfer_cancelled(&e, source_talos_id, transfer.name);
+    }
+
+    /// Return the pending transfer for a source Talos, if one exists.
+    pub fn pending_name_transfer(e: Env, source_talos_id: u32) -> Option<NameTransfer> {
+        e.storage()
+            .persistent()
+            .get(&DataKey::PendingNameTransfer(source_talos_id))
     }
 
     pub fn initialize(e: Env, registry_id: Address, admin: Address, name_fee: i128) {
@@ -290,6 +477,25 @@ impl TalosNameService {
         crate::timelock::get_timelock_proposal(&e, proposal_id)
     }
 
+    /// Expire a scheduled transfer that has matured past its grace window.
+    ///
+    /// Emits and logs the expiry reference (`nm_exp`). Requires the admin to sign.
+    pub fn expire_transfer(e: Env, proposal_id: u64) {
+        crate::timelock::expire_transfer(&e, proposal_id);
+    }
+
+    /// Number of name-transfer history records currently retained. Bounded
+    /// by `MAX_TRANSFER_HISTORY`; never grows unbounded.
+    pub fn transfer_history_len(e: Env) -> u32 {
+        crate::timelock::transfer_history_len(&e)
+    }
+
+    /// Fetch a single retained name-transfer history record, oldest first.
+    /// Returns `None` when `index >= transfer_history_len()`.
+    pub fn transfer_record_at(e: Env, index: u32) -> Option<crate::types::TransferRecord> {
+        crate::timelock::transfer_record_at(&e, index)
+    }
+
     // ── Emergency Pause Controls ──────────────────────────────────────
 
     /// Pause a single write-path domain, blocking it while leaving all
@@ -493,10 +699,15 @@ impl TalosNameService {
     // ── Read Methods ────────────────────────────────────────────────
 
     /// Resolve a name to a Talos ID.
-    /// Returns None if the name doesn't exist.
+    /// Returns None if the name doesn't exist, including input that cannot be
+    /// a name at all (empty, all whitespace, or too long).
     pub fn resolve_name(e: Env, name: String) -> Option<u32> {
-        // Canonicalize so "Vega" and "vega" resolve to the same record.
-        let name = canonicalize_name(&e, &name);
+        // Canonicalize so "Vega" and "vega" resolve to the same record. Input
+        // that cannot be canonicalized cannot be registered either, so it
+        // resolves to nothing instead of failing the read.
+        let Ok(name) = try_canonicalize_name(&e, &name) else {
+            return None;
+        };
         e.storage().persistent().get(&DataKey::NameRecord(name))
     }
 
@@ -577,10 +788,15 @@ impl TalosNameService {
     }
 
     /// Check if a name is available.
+    /// Returns false for a name that is invalid, including input that cannot be
+    /// canonicalized (empty, all whitespace, or too long).
     pub fn is_name_available(e: Env, name: String) -> bool {
         // Canonicalize before availability check so mixed-case inputs agree
-        // with the stored canonical form.
-        let name = canonicalize_name(&e, &name);
+        // with the stored canonical form. Input that cannot be canonicalized is
+        // not a valid name, so it is not available.
+        let Ok(name) = try_canonicalize_name(&e, &name) else {
+            return false;
+        };
         if !validate_name(&name) {
             return false;
         }
@@ -596,6 +812,66 @@ impl TalosNameService {
             .persistent()
             .get::<_, String>(&DataKey::TalosName(talos_id))
             .is_some()
+    }
+
+    /// Read-only reservation expiry query for a name.
+    ///
+    /// Returns the reservation owner and the ledger at which the reservation
+    /// lapses, **without mutating storage**.
+    ///
+    /// - `None` — the name was never registered (a *nonexistent* reservation).
+    /// - `Some { status: active }` — the record exists and the current ledger
+    ///   has not advanced past `expiry_ledger`.
+    /// - `Some { status: expired }` — the record exists but the current ledger
+    ///   has advanced past `expiry_ledger` (the reservation has lapsed and is
+    ///   due for renewal).
+    ///
+    /// `expiry_ledger` is derived as `last_touched + NAME_RESERVATION_LEDGERS`
+    /// (the renewal window, mirroring `ttl_manager::RENEWAL_THRESHOLD`), and
+    /// `owner` mirrors the Talos creator via a read-only `creator_of` call
+    /// against the configured registry pointer. Requires no authorization.
+    pub fn name_reservation(e: Env, name: String) -> Option<NameReservation> {
+        // Nonexistent: no forward record → None.
+        let talos_id: u32 = e
+            .storage()
+            .persistent()
+            .get(&DataKey::NameRecord(name.clone()))?;
+
+        let current_ledger = e.ledger().sequence();
+        let last_touched: u32 = e
+            .storage()
+            .persistent()
+            .get(&DataKey::LastTouched(talos_id))
+            .unwrap_or(0);
+        let expiry_ledger = last_touched.saturating_add(NAME_RESERVATION_LEDGERS);
+
+        let status = if current_ledger > expiry_ledger {
+            Symbol::new(&e, "expired")
+        } else {
+            Symbol::new(&e, "active")
+        };
+
+        // Owner mirrors the Talos creator (read-only cross-contract).
+        let owner: Option<Address> = match e
+            .storage()
+            .persistent()
+            .get::<_, Address>(&DataKey::RegistryContract)
+        {
+            Some(registry) => e.invoke_contract(
+                &registry,
+                &Symbol::new(&e, "creator_of"),
+                soroban_sdk::vec![&e, talos_id.into_val(&e)],
+            ),
+            None => None,
+        };
+
+        Some(NameReservation {
+            name,
+            talos_id,
+            owner,
+            status,
+            expiry_ledger,
+        })
     }
 
     // ── Storage TTL Management ───────────────────────────────────
@@ -628,11 +904,18 @@ impl TalosNameService {
         }
     }
 
-    /// Batch-touch admin keys plus name records for talos IDs (admin only).
+    /// [Legacy] Batch-touch admin keys plus name records for talos IDs (admin only).
     ///
-    /// The name-record sweep is bounded by the renewal age window; use
-    /// [`TalosNameService::extend_ttl_batch`] to pass explicit bounds and a
-    /// per-call key cap.
+    /// Sweeps name records for talos IDs in `[1, min(max_talos_id + 1, 1 + MAX_TOUCH_ALL_KEYS))`
+    /// using [`ttl_manager::TtlBounds::renewal`]. The iteration count is capped at
+    /// [`MAX_TOUCH_ALL_KEYS`] so that large caller-supplied `max_talos_id` values do not exceed
+    /// the transaction resource budget.
+    ///
+    /// This function is superseded by [`TalosNameService::extend_ttl_batch`], which provides
+    /// bounded paging, explicit limits, and custom age windows so callers can resume maintenance
+    /// across batches without risking budget exhaustion.
+    ///
+    /// Returns the total number of keys touched (administrative keys plus renewed name records).
     ///
     /// # Authorization
     /// Requires the admin to sign.
@@ -665,11 +948,20 @@ impl TalosNameService {
             touched += 1;
         }
 
-        let sweep = Self::sweep_name_records(
-            &e,
-            &ttl_manager::TtlBounds::renewal(),
-            1..max_talos_id.saturating_add(1),
+        let bounds = ttl_manager::TtlBounds::new(
+            ttl_manager::RENEWAL_THRESHOLD,
+            u32::MAX,
+            MAX_TOUCH_ALL_KEYS,
         );
+        let range = ttl_manager::bounded_range(
+            1,
+            max_talos_id,
+            &bounds,
+            max_talos_id.saturating_add(1),
+        )
+        .unwrap_or_else(|err| panic!("{}", err.message()));
+
+        let sweep = Self::sweep_name_records(&e, &bounds, range);
         touched += sweep.touched;
 
         ttl_manager::emit_ttl_batch(&e, touched, touched, 0);

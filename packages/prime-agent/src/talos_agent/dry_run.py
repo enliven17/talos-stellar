@@ -16,12 +16,17 @@ Read-only calls (GET / balance queries / status checks) are **not** affected.
 
 | Layer                | Write operations suppressed                          |
 |----------------------|------------------------------------------------------|
-| ``TalosAPIClient``   | ``request_transfer``, ``create_approval``,           |
+| ``TalosAPIClient``   | Every public coroutine classified as a write:        |
+|                      | ``report_activity``, ``update_status``,              |
+|                      | ``report_revenue``, ``create_approval``,             |
+|                      | ``create_agent_wallet``, ``sign_payment``,           |
 |                      | ``submit_commerce``, ``register_service``,           |
-|                      | ``log_activity``, ``report_revenue``,                |
-|                      | ``update_status``, ``submit_job_result``,            |
-|                      | ``create_agent_wallet``, ``claim_job``,              |
-|                      | ``release_job``, ``heartbeat_job``                   |
+|                      | ``request_transfer``, ``claim_job``,                 |
+|                      | ``heartbeat_job``, ``release_job``,                  |
+|                      | ``submit_job_result``, ``publish_playbook``,         |
+|                      | ``distribute_dividends``. Read-only public           |
+|                      | coroutines are forwarded; unclassified public        |
+|                      | coroutines fail closed.                              |
 | ``BaseSocialAdapter``| ``post``, ``reply``                                  |
 | ``StellarKit``       | ``transfer_xlm``                                     |
 
@@ -67,8 +72,8 @@ class DryRunConflictError(RuntimeError):
 class SuppressedEffect:
     """One captured write operation that was blocked by dry-run mode."""
 
-    layer: str          # "api_client" | "social_adapter" | "stellar_kit"
-    method: str         # e.g. "request_transfer"
+    layer: str  # "api_client" | "social_adapter" | "stellar_kit"
+    method: str  # e.g. "request_transfer"
     redacted_args: dict = field(default_factory=dict)  # safe-to-log copy
 
     def to_dict(self) -> dict:
@@ -116,9 +121,7 @@ class DryRunRecorder:
         if not self._effects:
             log.info("dry-run: no side effects were suppressed this cycle")
             return
-        log.info(
-            "dry-run: %d effect(s) suppressed this cycle:", len(self._effects)
-        )
+        log.info("dry-run: %d effect(s) suppressed this cycle:", len(self._effects))
         for i, eff in enumerate(self._effects, 1):
             log.info("  [%d] %s.%s %s", i, eff.layer, eff.method, eff.redacted_args)
 
@@ -133,23 +136,53 @@ class DryRunRecorder:
 
 # ── API-client wrapper ────────────────────────────────────────────────────────
 
-# Names of TalosAPIClient methods that perform outbound writes.
-_API_WRITE_METHODS: frozenset[str] = frozenset(
+# Names of TalosAPIClient public coroutines that only read state.
+# This set must cover every public coroutine on TalosAPIClient; the dry-run
+# proxy fails closed for unclassified public coroutines.
+_API_READ_METHODS: frozenset[str] = frozenset(
     [
-        "request_transfer",
-        "create_approval",
-        "submit_commerce",
-        "register_service",
-        "log_activity",
-        "report_revenue",
-        "update_status",
-        "submit_job_result",
-        "create_agent_wallet",
-        "claim_job",
-        "release_job",
-        "heartbeat_job",
+        "get_talos",
+        "get_talos_me",
+        "get_approvals_page",
+        "get_all_approvals",
+        "get_approvals",
+        "get_approval",
+        "get_agent_wallet",
+        "get_service",
+        "get_commerce_payment_status",
+        "discover_services_page",
+        "discover_all_services",
+        "discover_services",
+        "get_pending_jobs",
+        "get_job_result",
+        "get_distribution_preview",
+        "close",  # local lifecycle only; no outbound API write
     ]
 )
+
+# Names of TalosAPIClient public coroutines that perform outbound writes or
+# other side effects.  Dry-run intercepts these and returns synthetic responses.
+_API_WRITE_METHODS: frozenset[str] = frozenset(
+    [
+        "report_activity",
+        "update_status",
+        "report_revenue",
+        "create_approval",
+        "create_agent_wallet",
+        "sign_payment",
+        "submit_commerce",
+        "register_service",
+        "request_transfer",
+        "claim_job",
+        "heartbeat_job",
+        "release_job",
+        "submit_job_result",
+        "publish_playbook",
+        "distribute_dividends",
+    ]
+)
+
+_API_CLASSIFIED_METHODS: frozenset[str] = _API_READ_METHODS | _API_WRITE_METHODS
 
 # Synthetic return values for each intercepted method so callers receive a
 # plausible response and can continue the cycle without crashing.
@@ -158,7 +191,7 @@ _API_SYNTHETIC_RESPONSES: dict[str, Any] = {
     "create_approval": {"id": "dry-run-approval-id", "status": "dry_run"},
     "submit_commerce": {"status": "dry_run"},
     "register_service": {"status": "dry_run"},
-    "log_activity": {"id": "dry-run-activity-id", "status": "dry_run"},
+    "report_activity": {"id": "dry-run-activity-id", "status": "dry_run"},
     "report_revenue": {"status": "dry_run"},
     "update_status": None,
     "submit_job_result": {"status": "dry_run"},
@@ -166,14 +199,18 @@ _API_SYNTHETIC_RESPONSES: dict[str, Any] = {
     "claim_job": {"fencingToken": 0, "status": "dry_run"},
     "release_job": {"status": "dry_run"},
     "heartbeat_job": {"status": "dry_run"},
+    "sign_payment": {"status": "dry_run", "signed": False},
+    "publish_playbook": {"id": "dry-run-playbook-id", "status": "dry_run"},
+    "distribute_dividends": {"status": "dry_run"},
 }
 
 
 def wrap_api_client(api: Any, recorder: DryRunRecorder) -> Any:
     """Return a proxy over *api* that intercepts all write methods.
 
-    Read-only methods (``_get``, ``get_*``, ``discover_*``, etc.) are
-    forwarded to the real client unchanged.
+    Read-only public coroutines are forwarded to the real client unchanged.
+    Public coroutines that are not explicitly classified fail closed to avoid
+    accidentally issuing real side effects when the client surface changes.
     """
     return _APIClientProxy(api, recorder)
 
@@ -187,14 +224,46 @@ class _APIClientProxy:
 
     def __getattr__(self, name: str) -> Any:
         real_attr = getattr(self._real, name)
-        if name not in _API_WRITE_METHODS:
+        if name in _API_WRITE_METHODS:
+
+            async def _intercepted(*args: Any, **kwargs: Any) -> Any:
+                # Positional args are recorded positionally to preserve the call
+                # shape without guessing parameter names.
+                recorded: dict[str, Any] = {}
+                if args:
+                    recorded["args"] = list(args)
+                if kwargs:
+                    recorded.update(kwargs)
+                self._recorder.record("api_client", name, recorded)
+                return _API_SYNTHETIC_RESPONSES.get(name)
+
+            return _intercepted
+
+        if name in _API_READ_METHODS:
             return real_attr
 
-        async def _intercepted(**kwargs: Any) -> Any:
-            self._recorder.record("api_client", name, kwargs)
-            return _API_SYNTHETIC_RESPONSES.get(name)
+        # Fail closed for unclassified public coroutines so a newly added write
+        # method cannot bypass dry-run until it is explicitly classified.
+        if not name.startswith("_") and _is_coroutine_method(self._real, name):
+            raise DryRunConflictError(
+                f"dry-run: unclassified TalosAPIClient coroutine {name!r}; "
+                "add it to _API_READ_METHODS or _API_WRITE_METHODS"
+            )
 
-        return _intercepted
+        return real_attr
+
+
+def _is_coroutine_method(obj: Any, name: str) -> bool:
+    """Return True when *obj* exposes *name* as a coroutine function."""
+    import asyncio
+    import inspect
+
+    attr = getattr(type(obj), name, None)
+    if attr is None:
+        attr = getattr(obj, name, None)
+    if isinstance(attr, (staticmethod, classmethod)):
+        attr = attr.__func__
+    return inspect.iscoroutinefunction(attr) or asyncio.iscoroutinefunction(attr)
 
 
 # ── Social-adapter wrapper ────────────────────────────────────────────────────
@@ -202,7 +271,9 @@ class _APIClientProxy:
 from talos_agent.adapters.base import BaseSocialAdapter, PublishResult  # noqa: E402
 
 
-def wrap_social_adapter(adapter: BaseSocialAdapter, recorder: DryRunRecorder) -> BaseSocialAdapter:
+def wrap_social_adapter(
+    adapter: BaseSocialAdapter, recorder: DryRunRecorder
+) -> BaseSocialAdapter:
     """Wrap a social adapter so that ``post`` and ``reply`` are suppressed."""
     return _SocialAdapterProxy(adapter, recorder)  # type: ignore[return-value]
 
@@ -222,7 +293,10 @@ class _SocialAdapterProxy:
         self._recorder.record(
             "social_adapter",
             f"{channel}.post",
-            {"content_len": len(content), **{k: v for k, v in kwargs.items() if k != "trace_context"}},
+            {
+                "content_len": len(content),
+                **{k: v for k, v in kwargs.items() if k != "trace_context"},
+            },
         )
         return PublishResult(
             status="dry_run",
@@ -231,7 +305,9 @@ class _SocialAdapterProxy:
             post_id="dry-run-post-id",
         )
 
-    async def reply(self, target_url: str, content: str, **kwargs: Any) -> PublishResult:
+    async def reply(
+        self, target_url: str, content: str, **kwargs: Any
+    ) -> PublishResult:
         channel = getattr(self._real, "channel_name", "unknown")
         self._recorder.record(
             "social_adapter",

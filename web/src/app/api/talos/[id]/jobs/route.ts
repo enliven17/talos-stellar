@@ -7,9 +7,13 @@ import { tlsTalos, tlsCommerceServices, tlsCommerceJobs, tlsRevenues } from "@/d
 import { eq, and } from "drizzle-orm";
 import { fulfillInstant } from "@/lib/fulfillment";
 import { OPERATOR_PUBLIC_KEY, USDC_ISSUER } from "@/lib/stellar-config";
+import { getNetworkPassphrase } from "@/lib/stellar";
+import { isSignedForNetwork } from "@/lib/tx-network";
 import { ingestJobToLedger } from "@/lib/reputation-ledger";
 import { applyQuotaHeaders, checkAndIncrementQuota, quotaExceededResponse } from "@/lib/quota";
 import { registerTx } from "@/lib/reconciler";
+import { currentStateFromLog } from "@/lib/governance/events";
+import { toLifecycleState } from "@/lib/governance/lifecycle";
 
 const IDEMPOTENCY_KEY_MAX_BYTES = 128;
 
@@ -87,14 +91,33 @@ class PaymentVerificationError extends Error {
   }
 }
 
+/** Thrown when the XDR cannot be decoded with the configured network passphrase. */
+class NetworkPassphraseMismatchError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NetworkPassphraseMismatchError";
+  }
+}
+
 async function submitAndVerifyPayment(
   signedXdr: string,
   expectedAmount: string,
   expectedRecipient: string,
 ): Promise<{ txHash: string }> {
-  const { TransactionBuilder, Horizon, Networks, Asset } = await import("@stellar/stellar-sdk");
-  const server = new Horizon.Server("https://horizon-testnet.stellar.org");
-  const tx = TransactionBuilder.fromXDR(signedXdr, Networks.TESTNET);
+  const { TransactionBuilder, Horizon, Asset } = await import("@stellar/stellar-sdk");
+  const networkPassphrase = getNetworkPassphrase();
+  const server = new Horizon.Server(process.env.STELLAR_HORIZON_URL ?? "https://horizon-testnet.stellar.org");
+  let tx: ReturnType<typeof TransactionBuilder.fromXDR>;
+  try {
+    tx = TransactionBuilder.fromXDR(signedXdr, networkPassphrase);
+  } catch {
+    throw new NetworkPassphraseMismatchError("Signed transaction XDR could not be decoded.");
+  }
+  if (!isSignedForNetwork(tx)) {
+    throw new NetworkPassphraseMismatchError(
+      "Transaction was signed for a different network. Check STELLAR_NETWORK configuration.",
+    );
+  }
 
   // Any error thrown here (network outage, node error, XDR parse failure)
   // means the transaction has NOT landed on-chain — the user was NOT charged
@@ -180,11 +203,21 @@ async function _POST(
 
     if (!talos) return Response.json({ error: "TALOS not found" }, { status: 404 });
     if (!service) return Response.json({ error: "This agent offers no services" }, { status: 404 });
-    if (talos.status === "Paused") {
-      return Response.json({ error: "This agent is paused and cannot accept new work" }, { status: 409 });
-    }
-    if (talos.status === "Retired") {
-      return Response.json({ error: "This agent is retired and cannot accept new work" }, { status: 409 });
+    const lifecycleTip = await currentStateFromLog(id);
+    const legacyState = toLifecycleState(talos.status);
+    const lifecycleState = legacyState === "retired" ||
+      (legacyState === "paused" && lifecycleTip?.state === "active")
+      ? legacyState
+      : lifecycleTip?.state ?? legacyState;
+    if (lifecycleState !== "active") {
+      const restriction = lifecycleState === "paused"
+        ? { code: "AGENT_PAUSED", state: "paused", error: "This agent is paused and cannot accept new work" }
+        : lifecycleState === "retiring"
+          ? { code: "AGENT_DRAINING", state: "draining", error: "This agent is draining and cannot accept new work" }
+          : lifecycleState === "retired"
+            ? { code: "AGENT_RETIRED", state: "retired", error: "This agent is retired and cannot accept new work" }
+            : { code: "AGENT_UNAVAILABLE", state: lifecycleState, error: "This agent is not available to accept new work" };
+      return Response.json(restriction, { status: 409 });
     }
 
     // ── Idempotency check ─────────────────────────────────────────────
@@ -268,7 +301,7 @@ async function _POST(
 
     // Submit + verify payment if signedXdr provided; otherwise use legacy txHash
     // Check quota before doing expensive payment work.
-    const quotaResult = await checkAndIncrementQuota(db, id, "job_writes");
+    const quotaResult = await checkAndIncrementQuota(db, id, "job_writes", "commerce:write");
     if (!quotaResult.ok) return quotaExceededResponse(quotaResult);
 
     let txHash: string;
@@ -281,6 +314,9 @@ async function _POST(
         // PaymentVerificationError: the TX was submitted and funds were
         // transferred, but the operations did not match the expected payment
         // terms.  The user's payment cannot be undone — NOT retryable.
+        if (err instanceof NetworkPassphraseMismatchError) {
+          return Response.json({ error: err.message }, { status: 400 });
+        }
         if (err instanceof PaymentVerificationError) {
           return Response.json(
             {

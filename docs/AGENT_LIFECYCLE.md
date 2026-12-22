@@ -11,7 +11,7 @@ operator console that surfaces both.
 | `provisioning` | transient | A durable job is allocating wallet, credentials, services, runtime. |
 | `active` | settled | Accepting new work. |
 | `paused` | settled | Not accepting new work; in-flight jobs drain. |
-| `retiring` | transient | Draining outstanding work before retirement. |
+| `retiring` | transient | Draining outstanding work before retirement. New service requests receive HTTP 409 with `AGENT_DRAINING` and state `draining`. |
 | `retired` | terminal | Final. No further transitions. |
 | `recovery_pending` | attention | Recovery requested; needs a governance approval to re-provision. |
 | `failed` | attention | Provisioning failed and completed steps were compensated. |
@@ -53,8 +53,30 @@ Stable and part of the API contract — clients branch on them.
 
 ```
 GET  /api/talos/:id/lifecycle?viewer=G...&limit=25&before=<sequence>
+GET  /api/talos/:id/retire?viewer=G...
 POST /api/talos/:id/lifecycle
+POST /api/talos/:id/retire
 ```
+
+### Owner-facing lifecycle checklist
+
+`GET /api/talos/:id/retire?viewer=G...` evaluates and returns the owner-facing lifecycle
+and retirement checklist. It requires owner authorization (`creatorPublicKey` or `walletPublicKey`)
+and audits:
+- **Owner authorization:** Confirms the requesting viewer owns the agent.
+- **In-flight jobs:** Ensures all active/pending commerce jobs are drained prior to permanent retirement.
+- **Service availability:** Audits service intake and availability status (e.g. paused intake).
+- **Governance approval:** Tracks required and pending proposals/approvals.
+- **Wallet binding:** Verifies whether a wallet address or contract binding is attached.
+
+The endpoint returns each obligation's status (`satisfied`, `blocking`, `count`) and permitted
+next actions with enablement flags and blocking obligation references. Private financial details
+(secrets, seeds, or unredacted transactions) are strictly preserved and never exposed. Owner-only
+financial exports use `GET /api/talos/:id/financial-statement` with a fresh wallet-ownership proof
+bound to the `financial-statement` resource; the resulting JSON/CSV attachment contains exact
+amounts, statuses, and observation bounds, and excludes private credentials and internal notes.
+
+`GET /api/talos/:id/lifecycle` also embeds this evaluation as `checklist` for authenticated viewers.
 
 `GET` returns the current state, `allowedActions` for the viewer, the latest
 durable run with per-step progress, pending proposals, and a keyset-paginated
@@ -66,7 +88,13 @@ rather than presenting an old snapshot as current.
 ```jsonc
 {
   "action": "retire",
-  "payload": { "reason": "...", "proposalId": "...", "confirmed": true, "drainJobs": true },
+  "payload": {
+    "reason": "...",
+    "proposalId": "...",
+    "confirmed": true,
+    "drainJobs": true,
+    "expectedState": "active"
+  },
   "address": "G...",          // the signer
   "message": "talos:<id>:lifecycle:retire:<ts>",  // must contain the agent id
   "signature": "<base64 ed25519>"
@@ -79,6 +107,31 @@ progress. Inline actions return `200` with the settled state.
 Request bodies are capped at 16 KiB. The signed message must contain the agent
 id, which prevents a signature collected for one agent from being replayed
 against another.
+
+### Lifecycle reasons
+
+`reason` (on `pause`, `retire` and `recover` payloads, and on
+`POST /api/talos/:id/retire`) is validated before anything is persisted or
+written to the lifecycle audit trail. A request that fails is rejected whole;
+the reason is never trimmed or truncated, so an identifier quoted in it is
+either stored intact or not stored at all, and an idempotent retire retry still
+compares equal to the stored reason.
+
+| Rule | `POST /lifecycle` payloads | `POST /retire` |
+|---|---|---|
+| Maximum length (Unicode characters / code points) | 500 (`LIFECYCLE_REASON_MAX_LENGTH`) | 1000 (`RETIREMENT_REASON_MAX_LENGTH`) |
+| Blank / whitespace-only | rejected | rejected |
+| Control characters (except tab, LF, CR), NUL, DEL, unpaired surrogates | rejected | rejected |
+| Error | `400 LIFECYCLE_INVALID_PAYLOAD`, `details.issues: ["reason: …"]` | `400 VALIDATION_ERROR`, `issues: ["reason: …"]` |
+
+Length counts code points, so an emoji or other non-BMP character counts once.
+Because control characters are rejected, every allowed code point JSON-encodes
+to at most two UTF-16 units, so a 1000-character reason encodes to at most
+2,000. That keeps the retirement audit `detail` (`reason`, `supersededBy`,
+`reconciliationJobId`) under the 4,096-unit event detail cap, which would
+otherwise replace the whole detail with `{ truncated: true }`, so its
+identifiers are never dropped. Error messages state the limit and the submitted length but
+never echo the submitted text.
 
 ## 3. Durable provisioning
 
@@ -182,3 +235,6 @@ the governance audit trail.
   on-chain, not in this layer.
 - `assertPrerequisites` reads service count as `0` on the activate path; the
   service check is enforced by the provisioning `services` step instead.
+
+`expectedState` is optional and acts as a compare-and-set guard. A mismatch
+returns `409 LIFECYCLE_CONFLICT` without creating a run or emitting effects.

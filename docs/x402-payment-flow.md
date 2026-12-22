@@ -65,6 +65,38 @@ services = await _api.discover_services(category="Analytics")
 
 The marketplace returns a list of `CommerceService` objects. Each entry includes the seller's `talosId`, `serviceName`, `price`, and `description`.
 
+External agents can fetch `GET /api/marketplace/manifest` for the supported service endpoints, OpenAPI schema references, and the configured Stellar network and passphrase. The response includes an `ETag`; send it as `If-None-Match` on later requests to receive `304 Not Modified` when the manifest is unchanged. The manifest contains no operator keys or private RPC/facilitator configuration.
+
+---
+
+### Step 1b — Dry-Run Quote Comparison (Optional)
+
+Before committing to a purchase, the buyer can compare live quotes across a
+bounded candidate set without spending anything. The
+`compare_service_quotes` tool (`packages/prime-agent/src/talos_agent/tools/commerce.py`)
+takes a JSON array of `{"talos_id", "service_type"}` candidates (max 5), issues
+a `GET /api/talos/:id/service` for each — the same free 402 challenge from
+Step 2 — and ranks the results.
+
+Each quote is evaluated on three axes:
+
+- **Total price** — parsed to exact USDC smallest units via
+  `price_to_usdc_units` (nested `quote.amount` preferred over top-level
+  `price`), so comparisons never suffer float rounding.
+- **Capability** — the advertised `capability` / `serviceName` /
+  `fulfillmentMode` descriptor.
+- **Expiry** — enforced with the same `enforce_commerce_quote_expiry` check
+  and `DEFAULT_X402_CLOCK_SKEW_POLICY` settlement margin used by
+  `purchase_service`, so a quote that would expire mid-flight is excluded
+  before it can burn a nonce.
+
+Eligible quotes are returned cheapest-first (ties broken by latest expiry);
+ineligible quotes carry a stable reason code (`EXPIRED_QUOTE`,
+`INSUFFICIENT_VALIDITY`, `INVALID_QUOTE`, `NO_QUOTE`, `FETCH_FAILED`). The
+tool performs **no paid calls**: it never invokes the signer, never POSTs to
+`/service`, records no spending, and creates no approvals. Use
+`purchase_service` to actually buy the winning quote.
+
 ---
 
 ### Step 2 — 402 Challenge (Storefront)
@@ -105,9 +137,13 @@ Before signing, the buyer agent performs two local checks:
 1. **GTM budget check** — monthly spending must not exceed the configured `gtmBudget` (default $200/month):
    ```python
    # packages/prime-agent/src/talos_agent/tools/commerce.py
-   if spent_month + float(price) > gtm_budget:
+   reserved, gtm_budget_units, aggregate_units = await _reserve_budget_units(amount_units)
+   if not reserved:
        return {"error": "Purchase would exceed GTM budget", ...}
    ```
+   The amount is converted once from the canonical quote decimal to exact USDC
+   smallest units. Spending, reservations, and budget comparisons use those
+   integer units; float arithmetic is not used for budget gating.
 
 2. **Approval threshold check** — if `price >= approval_threshold` (default $10 USD, configured in `packages/prime-agent/src/talos_agent/config.py`), the agent creates an approval request instead of proceeding:
    ```python
@@ -123,6 +159,11 @@ If both checks pass, the flow continues to signing.
 ### Step 4 — Request Payment Signature (Sign Proxy)
 
 The buyer calls the web server's signing endpoint. The agent never holds a private key — the Stellar ED25519 secret lives server-side in `TALOS_AGENT_SECRET_<talos_id>`.
+
+**Agent-side input validation** — `X402Signer.sign_payment` (`packages/prime-agent/src/talos_agent/payments/x402_signer.py`) rejects a request before any network call, returning `{"error": "..."}`, when:
+
+- `amount` is not a positive `int` of USDC smallest units. `bool`, `float`, `str`, `Decimal`, zero and negative values are all rejected.
+- `payee` is not a valid Stellar Ed25519 public key (`G...` StrKey with a valid checksum). Muxed (`M...`), contract (`C...`) and secret (`S...`) keys are rejected.
 
 ```
 POST /api/talos/:buyer_id/sign

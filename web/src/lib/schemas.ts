@@ -5,6 +5,8 @@
 import { z } from "zod/v4";
 import { StrKey } from "@stellar/stellar-sdk";
 import { errorResponse } from "./api-response";
+import { RETIREMENT_REASON_MAX_LENGTH } from "./governance/lifecycle";
+import { lifecycleReasonSchema } from "./governance/payloads";
 
 export const stellarAssetCodeSchema = z
   .string()
@@ -435,11 +437,15 @@ export const regenerateKeySchema = z.object({
 // --- Retire Agent ---
 
 export const retireAgentSchema = z.object({
-  reason: z.string().min(1).max(1000),
+  // Validated (never truncated) before persistence and audit emission: non-blank,
+  // no control characters, at most RETIREMENT_REASON_MAX_LENGTH code points.
+  reason: lifecycleReasonSchema(RETIREMENT_REASON_MAX_LENGTH),
   supersededBy: z.string().nullable().optional(),
   stellarPublicKey: z.string().min(1),
   signature: z.string().min(1),
   message: z.string().min(1),
+expectedState: z.enum(["active", "paused", "retired"]).optional(),
+drainJobs: z.boolean().optional(),
 });
 
 // --- Delete Agent (Privacy Deletion) ---
@@ -448,6 +454,14 @@ export const deleteAgentSchema = z.object({
   reason: z.string().min(1).max(1000),
   stellarPublicKey: z.string().min(1),
   signature: z.string().min(1),
+  /**
+   * Signed owner-proof message. Must be in the form:
+   *   talos:delete-agent:<talosId>:<isoTimestamp>
+   *
+   * The message binds the signature to the delete-agent action, the specific
+   * TALOS, and a freshness timestamp. Proofs older than 5 minutes or signed
+   * for a different action are rejected.
+   */
   message: z.string().min(1),
 });
 
@@ -924,24 +938,3 @@ export function canNextForStep(
       return true;
   }
 }
-
-// --- Revenue Buyback ---
-
-const buybackAmountSchema = z
-  .number()
-  .positive("amount must be greater than zero")
-  .refine(Number.isFinite, "amount must be finite")
-  .refine(
-    (n) => Number(n.toFixed(7)) === n,
-    "amount must have at most 7 decimal places",
-  );
-
-export const buybackSchema = z
-  .object({
-    usdcAmount: buybackAmountSchema.optional(),
-    mitosAmount: buybackAmountSchema.optional(),
-  })
-  .refine(
-    (d) => d.usdcAmount !== undefined || d.mitosAmount !== undefined,
-    { message: "usdcAmount or mitosAmount is required" },
-  );

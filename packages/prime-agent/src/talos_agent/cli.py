@@ -15,9 +15,11 @@ from pathlib import Path
 
 import click
 from rich.console import Console
+from rich.table import Table
 
 from talos_agent import __version__
 from talos_agent.checkpoint_cli import checkpoint
+from talos_agent.clock import SystemClock
 from talos_agent.config import APP_DIR, Settings, ensure_app_dir, safe_config_error
 
 console = Console()
@@ -72,7 +74,9 @@ def mcp(allowlist_extra: tuple[str, ...], allowlist_only: tuple[str, ...]):
 
     settings = Settings()
     if not settings.talos_api_key and not settings.talos_api_keys:
-        console.print("[yellow]Warning:[/yellow] TALOS_API_KEY not set; some tools may fail at call time.")
+        console.print(
+            "[yellow]Warning:[/yellow] TALOS_API_KEY not set; some tools may fail at call time."
+        )
 
     # Build the tool registry with the same DI as the agent loop. Browser
     # and API client are None-safe for read-only tools; the MCP server does
@@ -97,7 +101,10 @@ def mcp(allowlist_extra: tuple[str, ...], allowlist_only: tuple[str, ...]):
 
         server = build_mcp_server(registry, allowlist=allowlist)
 
-        console.print(f"[bold green]MCP server starting[/bold green] ({len(allowlist)} tools exposed)", file=sys.stderr)
+        console.print(
+            f"[bold green]MCP server starting[/bold green] ({len(allowlist)} tools exposed)",
+            file=sys.stderr,
+        )
         for name in sorted(allowlist):
             console.print(f"  - {name}", file=sys.stderr)
 
@@ -109,6 +116,7 @@ def mcp(allowlist_extra: tuple[str, ...], allowlist_only: tuple[str, ...]):
 async def _run_mcp_stdio(server) -> None:
     """Thin async wrapper so the db.close() in the caller still runs."""
     from talos_agent.mcp_server import run_stdio
+
     await run_stdio(server)
 
 
@@ -133,7 +141,9 @@ def start(talos_id: str | None, env_file: str):
         )
         master_key = os.environ.get("TALOS_MASTER_KEY")
         if has_encrypted and not master_key:
-            master_key = click.prompt("Master password (to decrypt secrets)", hide_input=True)
+            master_key = click.prompt(
+                "Master password (to decrypt secrets)", hide_input=True
+            )
 
         for line in raw:
             line = line.strip()
@@ -145,12 +155,16 @@ def start(talos_id: str | None, env_file: str):
             if value.startswith("ENC::"):
                 try:
                     if not master_key:
-                        console.print(f"[red]Error:[/red] Encrypted value for {key} but no master password available.")
+                        console.print(
+                            f"[red]Error:[/red] Encrypted value for {key} but no master password available."
+                        )
                         sys.exit(1)
                     dec = decrypt_with_password(value, master_key)
                     os.environ.setdefault(key, dec)
                 except Exception as e:
-                    console.print(f"[red]Error decrypting {key}:[/red] {safe_config_error(e)}")
+                    console.print(
+                        f"[red]Error decrypting {key}:[/red] {safe_config_error(e)}"
+                    )
                     sys.exit(1)
             else:
                 os.environ.setdefault(key, value)
@@ -166,7 +180,9 @@ def start(talos_id: str | None, env_file: str):
 
     all_keys = settings.get_all_api_keys()
     if not all_keys:
-        console.print("[red]Error:[/red] TALOS_API_KEY (or TALOS_API_KEYS) is required.")
+        console.print(
+            "[red]Error:[/red] TALOS_API_KEY (or TALOS_API_KEYS) is required."
+        )
         sys.exit(1)
     if not settings.llm_api_key:
         console.print("[red]Error:[/red] GROQ_API_KEY (or OPENAI_API_KEY) is required.")
@@ -179,10 +195,70 @@ def start(talos_id: str | None, env_file: str):
 
     if len(all_keys) == 1:
         from talos_agent.scheduler import run
+
         asyncio.run(run(settings))
     else:
         from talos_agent.scheduler import run_multi
+
         asyncio.run(run_multi(settings, all_keys))
+
+
+@main.command(name="scheduler-preview")
+@click.option(
+    "--count",
+    default=20,
+    type=click.IntRange(1, 1000),
+    show_default=True,
+    help="Maximum number of upcoming executions to show.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print the preview as JSON.")
+def scheduler_preview(count: int, as_json: bool) -> None:
+    """Preview nominal scheduler executions without starting the agent."""
+    from pydantic import ValidationError
+
+    from talos_agent.scheduler.preview import preview_schedule
+
+    try:
+        settings = Settings()
+        entries = preview_schedule(settings, SystemClock(), count=count)
+    except (ValidationError, ValueError) as exc:
+        raise click.ClickException(safe_config_error(exc)) from None
+
+    if as_json:
+        console.print(
+            json.dumps(
+                [
+                    {
+                        "task": entry.task_name,
+                        "scheduled_at": entry.scheduled_at.isoformat().replace(
+                            "+00:00", "Z"
+                        ),
+                        "interval_seconds": entry.interval_seconds,
+                    }
+                    for entry in entries
+                ],
+                indent=2,
+            ),
+            markup=False,
+        )
+        return
+
+    table = Table(title="Nominal scheduler preview (UTC)")
+    table.add_column("Scheduled at", style="cyan")
+    table.add_column("Task", style="bold")
+    table.add_column("Interval (seconds)", justify="right")
+    for entry in entries:
+        table.add_row(
+            entry.scheduled_at.isoformat().replace("+00:00", "Z"),
+            entry.task_name,
+            str(entry.interval_seconds),
+        )
+    console.print(table)
+    console.print(
+        "Preview uses configured intervals only; persisted retry deadlines, "
+        "backoff, and runtime conditions are not included.",
+        style="dim",
+    )
 
 
 @main.command()
@@ -212,12 +288,16 @@ def config(api_key: str, openai_key: str):
     if cfg_path.exists():
         existing = json.loads(cfg_path.read_text(encoding="utf-8"))
 
-    existing.update({
-        k: v for k, v in {
-            "talos_api_key": api_key,
-            "openai_api_key": openai_key,
-        }.items() if v
-    })
+    existing.update(
+        {
+            k: v
+            for k, v in {
+                "talos_api_key": api_key,
+                "openai_api_key": openai_key,
+            }.items()
+            if v
+        }
+    )
 
     content = json.dumps(existing, indent=2)
     # Write file with mode 0o600 (owner read/write only) on POSIX.
@@ -235,9 +315,10 @@ def config(api_key: str, openai_key: str):
     console.print(f"[green]Config saved to {cfg_path}[/green]")
 
 
-
 @main.command(name="encrypt-keys")
-@click.option("--env-file", default=".env", help="Path to .env file to encrypt secrets in")
+@click.option(
+    "--env-file", default=".env", help="Path to .env file to encrypt secrets in"
+)
 def encrypt_keys(env_file: str):
     """Encrypt plaintext secret-like values in an .env file using a master password."""
     from pathlib import Path
@@ -251,7 +332,11 @@ def encrypt_keys(env_file: str):
 
     master_key = os.environ.get("TALOS_MASTER_KEY")
     if not master_key:
-        master_key = click.prompt("Master password (to encrypt .env)", hide_input=True, confirmation_prompt=True)
+        master_key = click.prompt(
+            "Master password (to encrypt .env)",
+            hide_input=True,
+            confirmation_prompt=True,
+        )
 
     text = path.read_text()
     lines = text.splitlines()
@@ -281,10 +366,16 @@ def encrypt_keys(env_file: str):
         console.print("[yellow]No secret-like values found to encrypt.[/yellow]")
         return
 
-    backup = path.with_suffix(path.suffix + ".bak") if path.suffix else Path(str(path) + ".bak")
+    backup = (
+        path.with_suffix(path.suffix + ".bak")
+        if path.suffix
+        else Path(str(path) + ".bak")
+    )
     path.rename(backup)
     path.write_text("\n".join(out_lines) + "\n")
-    console.print(f"[green]Encrypted {changed} values. Original saved to {backup}[/green]")
+    console.print(
+        f"[green]Encrypted {changed} values. Original saved to {backup}[/green]"
+    )
 
 
 @main.group()
@@ -317,7 +408,9 @@ def _job_store(db_path: str | None, talos_id: str):
 
 
 @jobs.command(name="inspect")
-@click.option("--talos-id", required=True, help="Talos scope whose effects may be inspected")
+@click.option(
+    "--talos-id", required=True, help="Talos scope whose effects may be inspected"
+)
 @click.option("--db-path", default=None, type=click.Path(dir_okay=False))
 @click.option(
     "--status",
@@ -370,9 +463,10 @@ def inspect_jobs(
             db.close()
 
 
-
 @jobs.command(name="audit")
-@click.option("--talos-id", required=True, help="Talos scope whose audit trail may be inspected")
+@click.option(
+    "--talos-id", required=True, help="Talos scope whose audit trail may be inspected"
+)
 @click.option("--db-path", default=None, type=click.Path(dir_okay=False))
 @click.option("--effect-id", default=None, help="Filter audit trail to one effect")
 @click.option("--job-id", default=None, help="Filter audit trail to one job")
@@ -477,10 +571,7 @@ def status(talos_id: str | None, db_path: str | None, as_json: bool):
     """
     from pathlib import Path as _Path
 
-    from talos_agent.adapters.health import (
-        AdapterState,
-        _sanitize_health_detail,
-    )
+    from talos_agent.adapters.health import _sanitize_health_detail
     from talos_agent.circuit_breaker import CircuitState, cb_registry
     from talos_agent.db import LocalDB, get_db_path
     from talos_agent.job_effects import (
@@ -516,10 +607,14 @@ def status(talos_id: str | None, db_path: str | None, as_json: bool):
             last_cycle_str = last_cycle.isoformat() if last_cycle else None
             posts_today = db.count_today("post")
             pending_approvals_list = db.get_pending_approvals()
-            pending_approvals = len(pending_approvals_list) if pending_approvals_list else 0
+            pending_approvals = (
+                len(pending_approvals_list) if pending_approvals_list else 0
+            )
         except Exception as exc:  # noqa: BLE001
             if not as_json:
-                console.print(f"[yellow]Warning: DB read error:[/yellow] {_sanitize_health_detail(str(exc))}")
+                console.print(
+                    f"[yellow]Warning: DB read error:[/yellow] {_sanitize_health_detail(str(exc))}"
+                )
 
         # Durable job effects count
         try:
@@ -542,7 +637,9 @@ def status(talos_id: str | None, db_path: str | None, as_json: bool):
             pending_rows = effect_store.inspect(status="pending", limit=200)
             dispatching_rows = effect_store.inspect(status="dispatching", limit=200)
             retryable_rows = effect_store.inspect(status="retryable", limit=200)
-            pending_effects = len(pending_rows) + len(dispatching_rows) + len(retryable_rows)
+            pending_effects = (
+                len(pending_rows) + len(dispatching_rows) + len(retryable_rows)
+            )
         except Exception:  # noqa: BLE001
             pending_effects = -1  # -1 signals "unavailable"
 
@@ -567,7 +664,10 @@ def status(talos_id: str | None, db_path: str | None, as_json: bool):
 
     # ── Determine overall health ───────────────────────────────────────────
     is_degraded = False
-    if wal_report and wal_report.state in (WalHealthState.DEGRADED, WalHealthState.ERROR):
+    if wal_report and wal_report.state in (
+        WalHealthState.DEGRADED,
+        WalHealthState.ERROR,
+    ):
         is_degraded = True
     if any(v == CircuitState.OPEN.value for v in breaker_states.values()):
         is_degraded = True
@@ -598,8 +698,12 @@ def status(talos_id: str | None, db_path: str | None, as_json: bool):
     else:
         _id = _sanitize_health_detail(talos_id or talos_cfg.get("talos_id", "unknown"))
         _name = _sanitize_health_detail(talos_cfg.get("name", "unknown"))
-        console.print(f"\n[bold]Talos Agent Status[/bold]  id=[cyan]{_id}[/cyan]  name=[cyan]{_name}[/cyan]")
-        console.print(f"  db:              {resolved_db_path}  ({'exists' if resolved_db_path.exists() else '[red]missing[/red]'})")
+        console.print(
+            f"\n[bold]Talos Agent Status[/bold]  id=[cyan]{_id}[/cyan]  name=[cyan]{_name}[/cyan]"
+        )
+        console.print(
+            f"  db:              {resolved_db_path}  ({'exists' if resolved_db_path.exists() else '[red]missing[/red]'})"
+        )
         console.print(f"  last cycle:      {last_cycle_str or '[dim]never[/dim]'}")
         console.print(f"  posts today:     {posts_today}")
         console.print(f"  pending approvals: {pending_approvals}")
@@ -608,19 +712,31 @@ def status(talos_id: str | None, db_path: str | None, as_json: bool):
         console.print("\n[bold]Circuit Breakers[/bold]")
         if breaker_states:
             for name, state in sorted(breaker_states.items()):
-                colour = "green" if state == CircuitState.CLOSED.value else "red" if state == CircuitState.OPEN.value else "yellow"
+                colour = (
+                    "green"
+                    if state == CircuitState.CLOSED.value
+                    else "red"
+                    if state == CircuitState.OPEN.value
+                    else "yellow"
+                )
                 console.print(f"  {name:<24} [{colour}]{state}[/{colour}]")
         else:
-            console.print("  [dim](no breakers registered — agent not yet started)[/dim]")
+            console.print(
+                "  [dim](no breakers registered — agent not yet started)[/dim]"
+            )
 
         # Pending job effects
         console.print("\n[bold]Pending Job Effects[/bold]")
         if pending_effects < 0:
-            console.print("  [dim]unavailable (DB not accessible or agent ID unknown)[/dim]")
+            console.print(
+                "  [dim]unavailable (DB not accessible or agent ID unknown)[/dim]"
+            )
         elif pending_effects == 0:
             console.print("  [green]0 pending[/green]")
         else:
-            console.print(f"  [yellow]{pending_effects} pending/retryable[/yellow]  (run `talos-agent jobs inspect --talos-id {_id}` for details)")
+            console.print(
+                f"  [yellow]{pending_effects} pending/retryable[/yellow]  (run `talos-agent jobs inspect --talos-id {_id}` for details)"
+            )
 
         # WAL diagnostics
         console.print("\n[bold]WAL Diagnostics[/bold]")
@@ -628,22 +744,32 @@ def status(talos_id: str | None, db_path: str | None, as_json: bool):
             console.print("  [dim]unavailable (DB not found)[/dim]")
         else:
             wal_colour = (
-                "green" if wal_report.state == WalHealthState.HEALTHY
-                else "yellow" if wal_report.state == WalHealthState.DEGRADED
+                "green"
+                if wal_report.state == WalHealthState.HEALTHY
+                else "yellow"
+                if wal_report.state == WalHealthState.DEGRADED
                 else "red"
             )
-            console.print(f"  state:           [{wal_colour}]{wal_report.state.value}[/{wal_colour}]")
-            console.print(f"  detail:          {_sanitize_health_detail(wal_report.detail)}")
+            console.print(
+                f"  state:           [{wal_colour}]{wal_report.state.value}[/{wal_colour}]"
+            )
+            console.print(
+                f"  detail:          {_sanitize_health_detail(wal_report.detail)}"
+            )
             if wal_report.wal_exists:
                 wal_kb = (wal_report.wal_size_bytes or 0) // 1024
                 console.print(f"  wal size:        {wal_kb} KB")
             if wal_report.findings:
                 for finding in wal_report.findings:
-                    console.print(f"  [yellow]⚠[/yellow]  {_sanitize_health_detail(finding)}")
+                    console.print(
+                        f"  [yellow]⚠[/yellow]  {_sanitize_health_detail(finding)}"
+                    )
 
         # Overall
         overall_colour = "red" if is_degraded else "green"
-        console.print(f"\n[bold]Overall:[/bold] [{overall_colour}]{'degraded' if is_degraded else 'healthy'}[/{overall_colour}]\n")
+        console.print(
+            f"\n[bold]Overall:[/bold] [{overall_colour}]{'degraded' if is_degraded else 'healthy'}[/{overall_colour}]\n"
+        )
 
     if db is not None:
         db.close()
@@ -651,14 +777,78 @@ def status(talos_id: str | None, db_path: str | None, as_json: bool):
     sys.exit(1 if is_degraded else 0)
 
 
+# ─── Database doctor ────────────────────────────────────────────────
+
+
+@main.command()
+@click.option(
+    "--db-dir",
+    default=None,
+    type=click.Path(file_okay=False, path_type=Path),
+    help="Directory containing talos-agent.db and agent-*.db.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Emit per-agent results as JSON.")
+def doctor(db_dir: Path | None, as_json: bool):
+    """Run read-only integrity and schema checks for every local agent DB."""
+    from talos_agent.db.integrity import check_agent_databases
+
+    directory = db_dir or APP_DIR
+    reports = check_agent_databases(directory)
+    overall = (
+        "healthy"
+        if reports and all(report.status == "healthy" for report in reports)
+        else "degraded"
+    )
+    payload = {
+        "directory": str(directory),
+        "overall": overall,
+        "agents": [report.to_dict() for report in reports],
+    }
+    if as_json:
+        console.print_json(json.dumps(payload))
+    else:
+        console.print(f"[bold]Agent Database Doctor:[/bold] {overall.upper()}")
+        if not reports:
+            console.print("  No agent databases found.")
+        for report in reports:
+            colour = "green" if report.status == "healthy" else "red"
+            console.print(
+                f"  [{colour}]{report.agent_id}[/{colour}] {report.status} — {report.path}"
+            )
+            if report.error:
+                console.print(f"    {report.error}")
+            if (
+                report.missing_tables
+                or report.missing_columns
+                or report.foreign_key_errors
+            ):
+                console.print(
+                    f"    missing_tables={list(report.missing_tables)} missing_columns={list(report.missing_columns)} foreign_key_errors={report.foreign_key_errors}"
+                )
+    if overall != "healthy":
+        raise click.exceptions.Exit(1)
+
+
 # ─── Backup / Restore / Verify ──────────────────────────────────────
 
 
 @main.command()
-@click.option("--output", default=None, help="Output artifact path (default: ~/.talos-agent/backups/talos-agent-YYYYMMDD-HHMMSS.enc)")
+@click.option(
+    "--output",
+    default=None,
+    help="Output artifact path (default: ~/.talos-agent/backups/talos-agent-YYYYMMDD-HHMMSS.enc)",
+)
 @click.option("--agent-id", default=None, help="Talos ID for multi-agent mode")
-@click.option("--passphrase", default=None, help="Backup passphrase (≥ 8 chars). Prompted if not provided.")
-@click.option("--web-endpoint", is_flag=True, help="Also trigger POST /api/ops/backup on the Talos web API for Postgres coverage.")
+@click.option(
+    "--passphrase",
+    default=None,
+    help="Backup passphrase (≥ 8 chars). Prompted if not provided.",
+)
+@click.option(
+    "--web-endpoint",
+    is_flag=True,
+    help="Also trigger POST /api/ops/backup on the Talos web API for Postgres coverage.",
+)
 @click.option(
     "--web-api-url",
     default=None,
@@ -691,12 +881,16 @@ def backup(output, agent_id, passphrase, web_endpoint, web_api_url, ops_token):
 
     ensure_app_dir()
     if not passphrase:
-        passphrase = click.prompt("Backup passphrase (≥8 chars)", hide_input=True, confirmation_prompt=True)
+        passphrase = click.prompt(
+            "Backup passphrase (≥8 chars)", hide_input=True, confirmation_prompt=True
+        )
     if len(passphrase) < 8:
         console.print("[red]Error:[/red] passphrase must be ≥ 8 chars.")
         sys.exit(2)
 
-    default_name = f"talos-agent-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}.enc"
+    default_name = (
+        f"talos-agent-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}.enc"
+    )
     out = _Path(output) if output else (APP_DIR / "backups" / default_name)
     out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -721,7 +915,7 @@ def backup(output, agent_id, passphrase, web_endpoint, web_api_url, ops_token):
     console.print(f"  scope:         {run.scope}")
     console.print(f"  files:         {len(run.files)}")
     console.print(f"  row_count:     {run.manifest.get('rowCountTotal', 0)}")
-    console.print(f"  duration_s:    {elapsed:.2f}")    
+    console.print(f"  duration_s:    {elapsed:.2f}")
     settings = Settings()
     if settings.backup_retention_enabled:
         from talos_agent.backup_service import prune_backups
@@ -753,7 +947,9 @@ def backup(output, agent_id, passphrase, web_endpoint, web_api_url, ops_token):
         )
         token = ops_token or os.environ.get("TALOS_OPS_TOKEN")
         if not token:
-            console.print("[red]--web-endpoint requires --ops-token or TALOS_OPS_TOKEN[/red]")
+            console.print(
+                "[red]--web-endpoint requires --ops-token or TALOS_OPS_TOKEN[/red]"
+            )
             sys.exit(2)
         try:
             result = asyncio.run(
@@ -775,16 +971,32 @@ def backup(output, agent_id, passphrase, web_endpoint, web_api_url, ops_token):
 
 @main.command()
 @click.argument("artifact", type=click.Path(exists=True, dir_okay=False))
-@click.option("--passphrase", default=None, help="Backup passphrase (Prompted if not provided.)")
-@click.option("--confirm", is_flag=True, help="Overwrite existing agent DB. Required if state already exists.")
-@click.option("--agent-id", default=None, help="Talos ID for multi-agent mode")
-@click.option("--restore-root", default=None, help="Override restore root (default: ~/.talos-agent)")
+@click.option(
+    "--passphrase", default=None, help="Backup passphrase (Prompted if not provided.)"
+)
+@click.option(
+    "--confirm",
+    is_flag=True,
+    help="Overwrite existing agent DB. Required if state already exists.",
+)
+@click.option(
+    "--agent-id",
+    default=None,
+    help="Expected agent ID; restore rejects a database with a different identity",
+)
+@click.option(
+    "--restore-root",
+    default=None,
+    help="Override restore root (default: ~/.talos-agent)",
+)
 def restore(artifact, passphrase, confirm, agent_id, restore_root):
     """Restore agent state from an encrypted backup artifact.
 
     By default this is a dry run that prints the manifest. Pass --confirm
-    to actually replace the local SQLite state. Any existing files are
-    backed up to `.pre-restore` siblings first.
+    to actually replace the local SQLite state. The artifact is staged in
+    an isolated candidate directory and its SQLite integrity, schema, and
+    agent identity are verified before any live database is replaced. Any
+    existing files are backed up to `.pre-restore` siblings first.
     """
     from pathlib import Path as _Path
     from talos_agent.backup_service import (
@@ -819,7 +1031,9 @@ def restore(artifact, passphrase, confirm, agent_id, restore_root):
     console.print(f"  plaintext_size: {verified.manifest.get('size_bytes', 0)} B")
 
     if not confirm:
-        console.print("[yellow]Dry run only.[/yellow] Re-run with --confirm to apply the restore.")
+        console.print(
+            "[yellow]Dry run only.[/yellow] Re-run with --confirm to apply the restore."
+        )
         return
 
     try:
@@ -833,12 +1047,16 @@ def restore(artifact, passphrase, confirm, agent_id, restore_root):
     except BackupError as exc:
         console.print(f"[red]Restore failed:[/red] {exc}")
         sys.exit(1)
-    console.print(f"[green]Restore applied to {_Path(restore_root) if restore_root else APP_DIR}[/green]")
+    console.print(
+        f"[green]Restore applied to {_Path(restore_root) if restore_root else APP_DIR}[/green]"
+    )
 
 
 @main.command(name="backup-doctor")
 @click.argument("artifact", type=click.Path(exists=True, dir_okay=False))
-@click.option("--passphrase", default=None, help="Backup passphrase (Prompted if not provided.)")
+@click.option(
+    "--passphrase", default=None, help="Backup passphrase (Prompted if not provided.)"
+)
 def backup_doctor(artifact, passphrase):
     """Print integrity-check results for a backup artifact without applying it.
 
@@ -879,8 +1097,15 @@ def backup_doctor(artifact, passphrase):
         console.print(f"    - {name}")
         console.print(f"        sha256:    {meta.get('sha256')}")
         console.print(f"        size_bytes:{meta.get('size_bytes')}")
+
+
 @main.command()
-@click.option("--json", "json_output", is_flag=True, help="Output raw JSON instead of a formatted summary.")
+@click.option(
+    "--json",
+    "json_output",
+    is_flag=True,
+    help="Output raw JSON instead of a formatted summary.",
+)
 def telemetry(json_output: bool):
     """Show privacy-safe runtime telemetry for the agent.
 
@@ -917,10 +1142,14 @@ def telemetry(json_output: bool):
             if task.retry_attempts > 0:
                 retry_info = f" [yellow]retries={task.retry_attempts}[/yellow]"
                 if task.retry_remaining_seconds > 0:
-                    retry_info += f" [dim](next in {task.retry_remaining_seconds:.0f}s)[/dim]"
+                    retry_info += (
+                        f" [dim](next in {task.retry_remaining_seconds:.0f}s)[/dim]"
+                    )
                 if task.is_terminal:
                     retry_info += " [red]TERMINAL[/red]"
-            console.print(f"  {task.name}: last_run={task.last_run_at or 'never'}{retry_info}")
+            console.print(
+                f"  {task.name}: last_run={task.last_run_at or 'never'}{retry_info}"
+            )
     console.print()
 
     console.print("[bold]Queue Depth[/bold]")
@@ -932,7 +1161,9 @@ def telemetry(json_output: bool):
         console.print("[bold]Circuit Breakers[/bold]")
         for cb in report.circuit_breakers:
             state = cb.get("state", "unknown")
-            color = {"closed": "green", "half_open": "yellow", "open": "red"}.get(state, "dim")
+            color = {"closed": "green", "half_open": "yellow", "open": "red"}.get(
+                state, "dim"
+            )
             console.print(
                 f"  {cb.get('provider', '?')}: [{color}]{state}[/{color}] "
                 f"(failures={cb.get('failures_in_window', 0)}, "
@@ -943,9 +1174,20 @@ def telemetry(json_output: bool):
     if report.adapters:
         console.print("[bold]Adapter Health[/bold]")
         for a in report.adapters:
-            color = {"healthy": "green", "disabled": "dim", "degraded": "yellow", "timeout": "red"}.get(a.state, "dim")
-            cat_str = f" [{a.error_category}]" if a.error_category and a.error_category != "none" else ""
-            console.print(f"  {a.name}: [{color}]{a.state}[/{color}]{cat_str} — {a.detail}")
+            color = {
+                "healthy": "green",
+                "disabled": "dim",
+                "degraded": "yellow",
+                "timeout": "red",
+            }.get(a.state, "dim")
+            cat_str = (
+                f" [{a.error_category}]"
+                if a.error_category and a.error_category != "none"
+                else ""
+            )
+            console.print(
+                f"  {a.name}: [{color}]{a.state}[/{color}]{cat_str} — {a.detail}"
+            )
         console.print()
 
     console.print("[bold]Content Performance (7d)[/bold]")
@@ -963,7 +1205,12 @@ def telemetry(json_output: bool):
 
 
 @main.command(name="diagnostics")
-@click.option("--json", "json_output", is_flag=True, help="Output raw JSON instead of a formatted summary.")
+@click.option(
+    "--json",
+    "json_output",
+    is_flag=True,
+    help="Output raw JSON instead of a formatted summary.",
+)
 def diagnostics(json_output: bool):
     """Run health probes across social, browser, and payment adapters.
 
@@ -1030,14 +1277,25 @@ def diagnostics(json_output: bool):
         "timeout": "red",
     }.get(report.overall.value, "dim")
 
-    console.print(f"[bold]Adapter Health & Diagnostics:[/bold] [{overall_color}]{report.overall.value.upper()}[/{overall_color}]")
+    console.print(
+        f"[bold]Adapter Health & Diagnostics:[/bold] [{overall_color}]{report.overall.value.upper()}[/{overall_color}]"
+    )
     console.print(f"  Checked at: {report.checked_at.isoformat()}")
     console.print()
 
     for a in report.adapters:
-        color = {"healthy": "green", "disabled": "dim", "degraded": "yellow", "timeout": "red"}.get(a.state.value, "dim")
-        cat_str = f" [{a.error_category.value}]" if a.error_category.value != "none" else ""
-        console.print(f"  [bold]{a.adapter}[/bold]: [{color}]{a.state.value}[/{color}]{cat_str}")
+        color = {
+            "healthy": "green",
+            "disabled": "dim",
+            "degraded": "yellow",
+            "timeout": "red",
+        }.get(a.state.value, "dim")
+        cat_str = (
+            f" [{a.error_category.value}]" if a.error_category.value != "none" else ""
+        )
+        console.print(
+            f"  [bold]{a.adapter}[/bold]: [{color}]{a.state.value}[/{color}]{cat_str}"
+        )
         if a.detail:
             console.print(f"    Detail: {a.detail}")
     console.print()
@@ -1079,11 +1337,15 @@ def secrets(ctx: click.Context, db_path: Path | None):
 
 @secrets.command("stage")
 @click.argument("name")
-@click.option("--request-id", default=None, help="Idempotency key (generated if omitted)")
+@click.option(
+    "--request-id", default=None, help="Idempotency key (generated if omitted)"
+)
 @click.option("--actor", default="operator", show_default=True)
 @click.option("--reason", default=None, help="Lowercase audit reason code")
 @click.pass_obj
-def stage_secret(obj: dict, name: str, request_id: str | None, actor: str, reason: str | None):
+def stage_secret(
+    obj: dict, name: str, request_id: str | None, actor: str, reason: str | None
+):
     """Prompt for and stage an encrypted value without activating it."""
     value = click.prompt("Secret value", hide_input=True, confirmation_prompt=True)
     try:
@@ -1123,7 +1385,11 @@ def activate_secret(
 ):
     """Atomically activate a staged version using compare-and-swap."""
     store = obj["store"]
-    expected = expected_version if expected_version is not None else store.current_version(name)
+    expected = (
+        expected_version
+        if expected_version is not None
+        else store.current_version(name)
+    )
     try:
         result = store.activate(
             name,
@@ -1140,7 +1406,9 @@ def activate_secret(
 
 @secrets.command("rotate")
 @click.argument("name")
-@click.option("--request-id", default=None, help="Idempotency key (generated if omitted)")
+@click.option(
+    "--request-id", default=None, help="Idempotency key (generated if omitted)"
+)
 @click.option("--expected-version", type=click.IntRange(min=1), default=None)
 @click.option("--actor", default="operator", show_default=True)
 @click.option("--reason", default="routine_rotation", show_default=True)
@@ -1162,7 +1430,11 @@ def rotate_secret(
 ):
     """Prompt for, stage, and atomically activate a new encrypted version."""
     store = obj["store"]
-    expected = expected_version if expected_version is not None else store.current_version(name)
+    expected = (
+        expected_version
+        if expected_version is not None
+        else store.current_version(name)
+    )
     value = click.prompt("New secret value", hide_input=True, confirmation_prompt=True)
     rid = request_id or str(uuid.uuid4())
     try:
@@ -1179,7 +1451,9 @@ def rotate_secret(
             expected_active_version=expected,
             actor=actor,
             reason=reason,
-            checkpoint_request_id=(f"ckpt-{rid}" if with_checkpoint and expected is not None else None),
+            checkpoint_request_id=(
+                f"ckpt-{rid}" if with_checkpoint and expected is not None else None
+            ),
         )
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
@@ -1262,7 +1536,9 @@ def secrets_checkpoint():
 
 @secrets_checkpoint.command("create")
 @click.argument("name")
-@click.option("--request-id", default=None, help="Idempotency key (generated if omitted)")
+@click.option(
+    "--request-id", default=None, help="Idempotency key (generated if omitted)"
+)
 @click.option("--actor", default="operator", show_default=True)
 @click.option("--reason", default="pre_rotation", show_default=True)
 @click.pass_obj
@@ -1343,10 +1619,21 @@ def checkpoint_discard(
 
 
 @main.command(name="wal-health")
-@click.option("--db", "db_path", default=None, help="Path to SQLite DB (default: agent local DB).")
-@click.option("--agent-id", default=None, help="Resolve per-agent DB path when --db is omitted.")
-@click.option("--json", "json_output", is_flag=True, help="Output raw JSON instead of a formatted summary.")
-@click.option("--no-checkpoint", is_flag=True, help="Skip PRAGMA wal_checkpoint(PASSIVE).")
+@click.option(
+    "--db", "db_path", default=None, help="Path to SQLite DB (default: agent local DB)."
+)
+@click.option(
+    "--agent-id", default=None, help="Resolve per-agent DB path when --db is omitted."
+)
+@click.option(
+    "--json",
+    "json_output",
+    is_flag=True,
+    help="Output raw JSON instead of a formatted summary.",
+)
+@click.option(
+    "--no-checkpoint", is_flag=True, help="Skip PRAGMA wal_checkpoint(PASSIVE)."
+)
 @click.option("--no-quick-check", is_flag=True, help="Skip PRAGMA quick_check.")
 def wal_health_cmd(db_path, agent_id, json_output, no_checkpoint, no_quick_check):
     """Show SQLite WAL health diagnostics for the agent database.
@@ -1410,8 +1697,12 @@ def wal_health_cmd(db_path, agent_id, json_output, no_checkpoint, no_quick_check
     console.print()
     console.print("[bold]Files[/bold]")
     console.print(f"  db_size_bytes:  {report.db_size_bytes}")
-    console.print(f"  wal_exists:     {report.wal_exists}  size={report.wal_size_bytes}")
-    console.print(f"  shm_exists:     {report.shm_exists}  size={report.shm_size_bytes}")
+    console.print(
+        f"  wal_exists:     {report.wal_exists}  size={report.wal_size_bytes}"
+    )
+    console.print(
+        f"  shm_exists:     {report.shm_exists}  size={report.shm_size_bytes}"
+    )
     console.print()
     console.print("[bold]Checkpoint / Integrity[/bold]")
     console.print(

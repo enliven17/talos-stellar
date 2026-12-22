@@ -14,6 +14,7 @@ export type {
   TalosClientOptions,
   RetryPolicyOptions,
   RetryOptions,
+  RetryBudgetOptions,
   ResolvedRetryPolicy,
   ResolvedRetryOptions,
   RetryDecisionReason,
