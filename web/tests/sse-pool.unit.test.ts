@@ -3,6 +3,7 @@ import {
   acquireConnection,
   releaseConnection,
   recordDbQueries,
+  recordPerKeyCapRejection,
   getSseMetrics,
   __resetPool,
 } from "../src/lib/sse-pool";
@@ -13,6 +14,11 @@ import {
  * The pool backs the `/api/events` and job-progress SSE streams. It enforces:
  *   - a global cap (SSE_MAX_CONNECTIONS, default 200)
  *   - an optional per-key cap (SSE_MAX_CONNECTIONS_PER_KEY, default Infinity)
+ *
+ * Rejections are counted by reason in the metrics snapshot:
+ *   - globalCapRejections — refused by the process-wide cap
+ *   - perKeyCapRejections — refused by a per-key limit (concurrent per-key cap
+ *     or the per-TALOS `sse_connections` quota window)
  *
  * These tests assert every pool limit directly and verify that no connection
  * slots, timers or listeners leak after each test.
@@ -270,6 +276,76 @@ describe("SSE connection pool", () => {
       expect(ticks).toBe(0);
 
       vi.useRealTimers();
+    });
+  });
+
+  // ── rejection metrics ──────────────────────────────────────────────────
+
+  describe("rejection metrics", () => {
+    it("attributes a global-cap rejection to globalCapRejections only", () => {
+      __resetPool(1, Infinity);
+      expect(acquireConnection("GABC")).toBe(true);
+      expect(acquireConnection("GABC")).toBe(false);
+      expect(getSseMetrics().globalCapRejections).toBe(1);
+      expect(getSseMetrics().perKeyCapRejections).toBe(0);
+      releaseConnection("GABC");
+    });
+
+    it("counts a boundary rejection at a zero global cap", () => {
+      __resetPool(0, Infinity);
+      expect(acquireConnection("GABC")).toBe(false);
+      expect(getSseMetrics().globalCapRejections).toBe(1);
+      expect(getSseMetrics().activeConnections).toBe(0);
+    });
+
+    it("attributes a per-key-cap rejection to perKeyCapRejections only", () => {
+      __resetPool(100, 1);
+      expect(acquireConnection("GABC")).toBe(true);
+      expect(acquireConnection("GABC")).toBe(false);
+      expect(getSseMetrics().perKeyCapRejections).toBe(1);
+      expect(getSseMetrics().globalCapRejections).toBe(0);
+      // The rejected acquire did not consume a global slot.
+      expect(getSseMetrics().activeConnections).toBe(1);
+      releaseConnection("GABC");
+    });
+
+    it("counts each rejection occurrence, not just the first one", () => {
+      __resetPool(1, Infinity);
+      expect(acquireConnection()).toBe(true);
+      expect(acquireConnection()).toBe(false);
+      expect(acquireConnection()).toBe(false);
+      expect(getSseMetrics().globalCapRejections).toBe(2);
+      releaseConnection();
+    });
+
+    it("records quota-window rejections under the per-key reason", () => {
+      __resetPool(100, Infinity);
+      recordPerKeyCapRejection();
+      recordPerKeyCapRejection();
+      expect(getSseMetrics().perKeyCapRejections).toBe(2);
+      expect(getSseMetrics().globalCapRejections).toBe(0);
+    });
+
+    it("exposes every counter in the snapshot and zeroes them on reset", () => {
+      __resetPool(2, 1);
+      acquireConnection("GABC");
+      acquireConnection("GABC"); // per-key rejection
+      recordPerKeyCapRejection(); // quota-window rejection
+      acquireConnection("GXYZ");
+      acquireConnection(); // global rejection (pool full)
+      releaseConnection("GABC");
+      releaseConnection("GXYZ");
+
+      const snap = getSseMetrics();
+      expect(snap.activeConnections).toBe(0);
+      expect(snap.totalDbQueries).toBeGreaterThanOrEqual(0);
+      expect(snap.keysTracked).toBe(0);
+      expect(snap.globalCapRejections).toBe(1);
+      expect(snap.perKeyCapRejections).toBe(2);
+
+      __resetPool(200, Infinity);
+      expect(getSseMetrics().globalCapRejections).toBe(0);
+      expect(getSseMetrics().perKeyCapRejections).toBe(0);
     });
   });
 
