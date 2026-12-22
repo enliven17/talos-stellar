@@ -436,11 +436,18 @@ export const tlsPlaybookPurchases = pgTable(
     buyerPublicKey: text("buyerPublicKey").notNull(),   // Stellar G... public key
     appliedAt: timestamp("appliedAt", { mode: "date", precision: 3 }),
     txHash: text("txHash"),
+    paymentTokenDigest: text("paymentTokenDigest"),     // SHA-256 hex digest of raw x402 payment token
 
     createdAt: timestamp("createdAt", { mode: "date", precision: 3 }).notNull().defaultNow(),
   },
   (t) => [
     uniqueIndex("tls_playbook_purchases_playbookId_buyerPublicKey_key").on(t.playbookId, t.buyerPublicKey),
+    uniqueIndex("tls_playbook_purchases_txHash_unique")
+      .on(t.txHash)
+      .where(sql`"txHash" IS NOT NULL`),
+    uniqueIndex("tls_playbook_purchases_paymentTokenDigest_unique")
+      .on(t.paymentTokenDigest)
+      .where(sql`"paymentTokenDigest" IS NOT NULL`),
   ],
 );
 

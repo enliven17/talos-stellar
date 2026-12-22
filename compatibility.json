@@ -33,7 +33,7 @@
       "source": "web/src/lib/log-schema.ts#LOG_SCHEMA_VERSION"
     },
     "databaseMigrations": {
-      "version": "0023_add_outbox_deliveries",
+      "version": "0025_playbook_purchase_replay_protection",
       "source": "web/drizzle/meta/_journal.json#entries[-1].tag"
     }
   }
