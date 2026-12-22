@@ -67,7 +67,7 @@ export interface paths {
         };
         /**
          * Check agent name availability
-         * @description Checks both the database and the on-chain Soroban TalosNameService. Names must be 3+ chars, lowercase alphanumeric with hyphens, no consecutive hyphens.
+         * @description Checks both the database and the on-chain Soroban TalosNameService. Names must be 3+ chars, lowercase alphanumeric with hyphens, no consecutive hyphens. If the on-chain check fails, returns available: false and verified: false because availability could not be confirmed.
          */
         get: operations["checkTalosName"];
         put?: never;
@@ -2363,6 +2363,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         available?: boolean;
+                        /** @description False when the on-chain availability check could not be completed. */
+                        verified?: boolean;
                         /** @description Populated when `available` is false */
                         reason?: string;
                     };
