@@ -6,7 +6,7 @@
  * observe remaining quota.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { NextRequest } from "next/server";
 
 // ─── Hoist mocks ──────────────────────────────────────────────────────────
@@ -63,13 +63,12 @@ vi.mock("@/lib/backup-service", () => ({
     sha256Plaintext: "hash",
     plaintext: { database: { signalVersion: 1, rowCounts: {} }, timestamp: "2023" },
   })),
-  openBackupPool: vi.fn(() => Promise.resolve({ end: vi.fn() })),
+  openBackupPool: vi.fn(() => Promise.resolve({ end: vi.fn().mockResolvedValue(undefined) })),
 }));
 
 import { POST as backupPost } from "@/app/api/ops/backup/route";
 import { GET as backupStatusGet } from "@/app/api/ops/backup/status/route";
-// Skipping restorePost as formData mocking in NextRequest in vitest can be tricky without full node mocks,
-// and we just need coverage that crosses boundaries.
+import { POST as restorePost } from "@/app/api/ops/restore/route";
 
 function makeRequest(
   path: string,
@@ -147,5 +146,29 @@ describe("ops routes — rate limit headers", () => {
     );
     expect(res.status).toBe(429);
     expect(res.headers.get("X-RateLimit-Remaining")).toBe("0");
+  });
+});
+
+
+afterEach(() => vi.unstubAllEnvs());
+
+describe.each([
+  ["backup", backupPost, "POST", "ops:backup"],
+  ["backup/status", backupStatusGet, "GET", "ops:backup-status"],
+  ["restore", restorePost, "POST", "ops:restore"],
+] as const)("ops %s trusted proxy IP", (path, handler, method, prefix) => {
+  it.each([
+    ["1", "192.0.2.99, 198.51.100.9", "198.51.100.9"],
+    ["0", "192.0.2.99", "anon"],
+    ["2", "192.0.2.99", "anon"],
+    ["1", "invalid", "anon"],
+  ])("uses depth %s for chain %s", async (depth, chain, ip) => {
+    vi.stubEnv("TRUSTED_PROXY_DEPTH", depth);
+    rateLimitMock.mockResolvedValue(blockedResult());
+    const response = await handler(makeRequest(`/api/ops/${path}`, method, {
+      "x-forwarded-for": chain,
+    }));
+    expect(response.status).toBe(429);
+    expect(rateLimitMock).toHaveBeenCalledWith(`${prefix}:${ip}`, expect.any(Object));
   });
 });
