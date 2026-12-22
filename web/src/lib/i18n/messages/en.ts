@@ -353,4 +353,112 @@ export const en = {
       buybackFailed: "Buyback failed.",
     },
   },
+  webhooks: {
+    metadata: {
+      title: "Webhook Subscriptions — Talos",
+      description:
+        "Create, inspect, rotate and delete TALOS webhook subscriptions and review recent delivery attempts",
+    },
+    title: "Webhook subscriptions",
+    description:
+      "Register HTTPS endpoints that receive signed TALOS events. Secrets are generated in your browser, shown once, and never returned by the API. Requires your TALOS API key.",
+    apiKey: {
+      label: "TALOS API key",
+      placeholder: "Bearer token value",
+      missingToLoad: "Enter your TALOS API key to manage webhook subscriptions.",
+      missingToCreate: "Enter your TALOS API key first.",
+      load: "Load subscriptions",
+      loading: "Loading…",
+      refresh: "Refresh subscriptions",
+    },
+    errors: {
+      generic: "Something went wrong. Please try again.",
+      withIssues: "{message}: {issues}",
+      endpointRequired: "Enter the HTTPS endpoint that should receive events.",
+      eventTypeRequired: "Select at least one event type.",
+      secureSecretUnavailable:
+        "This browser cannot generate a secure secret. Use a modern browser over HTTPS.",
+      rotationSecretMissing:
+        "Rotation succeeded but the server did not return the new secret.",
+    },
+    notices: {
+      created: "Subscription created for {url} (ID: {id}).",
+      rotated:
+        "Secret rotated for {url} (ID: {id}). Both secrets sign deliveries for {count} more minute(s).",
+      deleted: "Deleted the subscription for {url} (ID: {id}).",
+    },
+    confirmations: {
+      rotate:
+        "Rotate the signing secret for {url} (ID: {id})? The old secret keeps working during the grace window.",
+      delete:
+        "Delete the subscription for {url} (ID: {id})? Deliveries stop immediately.",
+    },
+    create: {
+      title: "Add a subscription",
+      callbackUrl: "Callback URL",
+      callbackPlaceholder: "https://example.com/webhooks/talos",
+      description: "Description (optional)",
+      descriptionPlaceholder: "e.g. Treasury alerts",
+      publicUrlNotice:
+        "Public HTTPS URLs only — loopback, private ranges and link-local addresses are rejected by the API.",
+      eventTypes: "Event types",
+      customEventType: "Custom event type",
+      customEventPlaceholder: "e.g. wallet.funded",
+      addEventType: "Add event type",
+      creating: "Creating…",
+      submit: "Create subscription",
+    },
+    subscriptions: {
+      title: "Subscriptions",
+      configured: "{count} configured",
+      idle: "Enter your API key and load your subscriptions to get started.",
+      empty:
+        "No webhook subscriptions yet. Create one above to start receiving events.",
+      endpoint: "Endpoint",
+      events: "Events",
+      status: "Status",
+      created: "Created",
+      actions: "Actions",
+      active: "active",
+      paused: "paused",
+      rotate: "Rotate secret",
+      delete: "Delete",
+    },
+    deliveries: {
+      title: "Recent deliveries",
+      description:
+        "The latest delivery attempts across your subscriptions. HTTP status and error text come from the receiving endpoint.",
+      empty:
+        "No deliveries yet — attempts appear here once an event fires.",
+      loadPrompt: "Load your subscriptions to see delivery attempts.",
+      time: "Time",
+      event: "Event",
+      status: "Status",
+      attempts: "Attempts",
+      http: "HTTP",
+      lastError: "Last error",
+      statusValues: {
+        success: "success",
+        delivered: "delivered",
+        failed: "failed",
+        deadLetter: "dead_letter",
+      },
+    },
+    secretDialog: {
+      titleCreated: "Copy your signing secret now",
+      titleRotated: "New signing secret",
+      descriptionBeforeOnce: "This secret is shown",
+      onlyOnce: "only once",
+      descriptionAfterOnce:
+        "and cannot be retrieved later. Store it in your secret manager before closing this dialog, then use it to verify the",
+      descriptionAfterHeader: "header on incoming deliveries.",
+      previousSecretGrace:
+        "The previous secret keeps signing deliveries for {count} more minute(s), so you can deploy the new one without downtime.",
+      copied: "Copied to clipboard.",
+      clipboardBlocked:
+        "Clipboard access was blocked — select the value above and copy it manually.",
+      copy: "Copy secret",
+      saved: "I have saved it",
+    },
+  },
 };
