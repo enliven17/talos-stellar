@@ -385,16 +385,22 @@ mod tests {
     #[should_panic(expected = "Pause expiry overflows")]
     fn test_pause_domain_rejects_overflowing_expiry_at_u64_max() {
         let (env, admin) = setup_env();
-        pause_domain(&env, 1, &admin, u64::MAX);
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            pause_domain(&env, 1, &admin, u64::MAX);
+        });
     }
 
     #[test]
     fn test_pause_domain_accepts_expiry_at_u64_max() {
         let (env, admin) = setup_env();
-        let duration = u64::MAX - 1_000_000;
-        pause_domain(&env, 1, &admin, duration);
-        let status = get_pause_status(&env, 1).unwrap();
-        assert_eq!(status.expires_at, u64::MAX);
+        let cid = env.register_contract(None, MockPauseContract);
+        env.as_contract(&cid, || {
+            let duration = u64::MAX - env.ledger().timestamp();
+            pause_domain(&env, 1, &admin, duration);
+            let status = get_pause_status(&env, 1).unwrap();
+            assert_eq!(status.expires_at, u64::MAX);
+        });
     }
 
     #[test]
