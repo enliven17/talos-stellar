@@ -30,6 +30,15 @@ vi.mock("@/db", () => ({
 vi.mock("@/lib/stellar-config", () => ({
   OPERATOR_PUBLIC_KEY: "GOPERATOR",
   USDC_ISSUER: "GISSUER",
+  getStellarNetworkConfig: () => ({
+    ok: true,
+    config: {
+      network: "testnet",
+      networkPassphrase: "TESTNET",
+      horizonUrl: "https://horizon-testnet.stellar.org",
+    },
+  }),
+  stellarNetworkConfigErrorBody: () => ({}),
 }));
 
 vi.mock("@stellar/stellar-sdk", () => {

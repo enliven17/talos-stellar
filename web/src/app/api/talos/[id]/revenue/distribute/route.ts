@@ -2,7 +2,12 @@ import { NextRequest } from "next/server";
 import { db } from "@/db";
 import { tlsTalos, tlsPatrons, tlsRevenues, tlsDividends } from "@/db/schema";
 import { eq, and, sum } from "drizzle-orm";
-import { OPERATOR_PUBLIC_KEY, USDC_ISSUER } from "@/lib/stellar-config";
+import {
+  OPERATOR_PUBLIC_KEY,
+  USDC_ISSUER,
+  getStellarNetworkConfig,
+  stellarNetworkConfigErrorBody,
+} from "@/lib/stellar-config";
 import {
   planRevenueDistribution,
   stroopsToUsdc,
@@ -17,6 +22,10 @@ import { withTraceContext } from "@/lib/tracing";
  * Requires STELLAR_OPERATOR_SECRET_KEY (operator holds agent treasury for now).
  *
  * Auth: Bearer token with revenue:write scope (scoped key or legacy).
+ *
+ * Network: the passphrase and Horizon endpoint come from the validated
+ * `stellar-config` (STELLAR_NETWORK / STELLAR_HORIZON_URL). An invalid config
+ * fails closed with 503 before any transaction is built or signed.
  */
 async function handlePost(
   request: NextRequest,
@@ -145,20 +154,32 @@ async function handlePost(
       );
     }
 
+    // Fail closed before building or signing any transfer.
+    const networkResult = getStellarNetworkConfig();
+    if (!networkResult.ok) {
+      console.error(
+        "[revenue/distribute] refusing to sign: invalid Stellar network config",
+        networkResult.issues.map((i) => i.code),
+      );
+      return Response.json(stellarNetworkConfigErrorBody(networkResult.issues), {
+        status: 503,
+      });
+    }
+    const { networkPassphrase, horizonUrl } = networkResult.config;
+
     const {
       Keypair,
       Asset,
       TransactionBuilder,
       Operation,
       BASE_FEE,
-      Networks,
       Horizon,
     } = await import("@stellar/stellar-sdk");
 
     const USDC_ISSUER_VAL = USDC_ISSUER;
     const usdc = new Asset("USDC", USDC_ISSUER_VAL);
     const operatorKeypair = Keypair.fromSecret(operatorSecret);
-    const server = new Horizon.Server("https://horizon-testnet.stellar.org");
+    const server = new Horizon.Server(horizonUrl);
 
     const transfers: {
       patron: string;
@@ -180,7 +201,7 @@ async function handlePost(
         );
         const tx = new TransactionBuilder(operatorAccount, {
           fee: BASE_FEE,
-          networkPassphrase: Networks.TESTNET,
+          networkPassphrase,
         })
           .addOperation(
             Operation.payment({
