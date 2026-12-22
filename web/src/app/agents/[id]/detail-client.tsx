@@ -17,6 +17,8 @@ import {
 } from "@/components/financial-action-announcement";
 import { TransactionReviewSheet, type TransactionPayload } from "@/components/transaction-review-sheet";
 import { OPERATOR_PUBLIC_KEY, STELLAR_NETWORK, USDC_ISSUER as STELLAR_USDC_ISSUER } from "@/lib/stellar-config";
+import { computeExpectedUsdcStroops, formatUsdcUnits } from "@/lib/parse-price";
+import { useTranslation } from "@/lib/i18n";
 import {
   TabActivity,
   TabPatrons,
@@ -121,8 +123,22 @@ const JOB_STATUS_STYLES: Record<string, string> = {
   failed: "text-red-600",
 };
 
+type ActionNotice = {
+  tone: "success" | "error";
+  message: string;
+};
+
+function asErrorMessage(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const text = value.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  if (!text) return null;
+  return text.length > 200 ? `${text.slice(0, 197)}...` : text;
+}
+
 export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
+  const { t } = useTranslation();
   const { announcement, announce } = useFinancialActionAnnouncement();
+  const [actionNotice, setActionNotice] = useState<ActionNotice | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const prevFocusedRef = useRef<HTMLElement | null>(null);
 
@@ -146,6 +162,11 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
   // Review gate for agent-owner financial actions (#1470).
   const [review, setReview] = useState<ReviewState | null>(null);
   const { isConnected, connect, address, signTransaction, signMessage } = useWallet();
+
+  const showNotice = useCallback((notice: ActionNotice) => {
+    setActionNotice(notice);
+  }, []);
+  const clearNotice = useCallback(() => setActionNotice(null), []);
   const isAgentOwner = Boolean(
     address && (address === talos.creatorPublicKey || address === talos.walletPublicKey)
   );
@@ -184,19 +205,19 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
       if (res.ok) {
         setPatronStatus("patron");
       } else {
-        let msg = "Failed to register as Patron";
+        let msg = t("agentDetail.notices.patronRegisterFailed");
         try {
           const err = await res.json();
-          msg = err.error || msg;
+          msg = asErrorMessage(err?.error) ?? msg;
         } catch { /* non-JSON */ }
-        alert(msg);
+        showNotice({ tone: "error", message: msg });
         setPatronStatus("none");
       }
     } catch {
-      alert("Network error. Please try again.");
+      showNotice({ tone: "error", message: t("agentDetail.notices.networkError") });
       setPatronStatus("none");
     }
-  }, [address, talos.id, isPatron, myPulseBalance]);
+  }, [address, talos.id, isPatron, myPulseBalance, showNotice, t]);
 
   // ─── Buy Token modal ──────────────────────────────────────────────────────
   const [buyOpen, setBuyOpen] = useState(false);
@@ -205,9 +226,19 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
   const [buyResult, setBuyResult] = useState<{ txHash: string; message: string } | null>(null);
   const buyInputRef = useRef<HTMLInputElement>(null);
 
-  const priceNum = parseFloat(talos.pulsePrice.replace("$", "")) || 0;
+  const cleanPulsePrice = talos.pulsePrice.replace("$", "").trim();
+  const priceNum = parseFloat(cleanPulsePrice) || 0;
   const buyQty = Math.max(0, parseInt(buyAmount, 10) || 0);
-  const buyCost = Math.round(buyQty * priceNum * 100) / 100;
+  const buyCostStroops =
+    buyQty > 0 ? computeExpectedUsdcStroops(cleanPulsePrice, buyQty) : null;
+  const buyCost =
+    buyCostStroops !== null
+      ? Number(formatUsdcUnits(buyCostStroops))
+      : Math.round(buyQty * priceNum * 100) / 100;
+  const buyPaymentAmount =
+    buyCostStroops !== null
+      ? formatUsdcUnits(buyCostStroops, { fixed: true })
+      : buyCost.toFixed(7);
 
   const handleBuyTokenInner = useCallback(async () => {
     if (!address || buyQty <= 0) return;
@@ -256,7 +287,7 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
         Operation.payment({
           destination: recipient,
           asset: usdc,
-          amount: buyCost.toFixed(7),
+          amount: buyPaymentAmount,
         }),
       );
 
@@ -284,17 +315,23 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
         setBuyStatus("success");
         announce({ actionId, label: "Token purchase", outcome: "confirmed" });
       } else {
-        alert(data.error || "Purchase failed");
+        showNotice({
+          tone: "error",
+          message: asErrorMessage(data?.error) ?? t("agentDetail.notices.purchaseFailed"),
+        });
         setBuyStatus("error");
         announce({ actionId, label: "Token purchase", outcome: "failed" });
       }
     } catch (err: unknown) {
       console.error("[buy-token]", err);
-      alert(err instanceof Error ? err.message : "Transaction failed");
+      showNotice({
+        tone: "error",
+        message: asErrorMessage(err instanceof Error ? err.message : null) ?? t("agentDetail.notices.transactionFailed"),
+      });
       setBuyStatus("error");
       announce({ actionId, label: "Token purchase", outcome: "failed" });
     }
-  }, [address, buyQty, buyCost, talos.id, talos.agentWalletAddress, talos.stellarAssetCode, signTransaction, announce]);
+  }, [address, buyQty, buyPaymentAmount, talos.id, talos.agentWalletAddress, talos.stellarAssetCode, signTransaction, announce, showNotice, t]);
 
   const closeBuyModal = useCallback(() => {
     setBuyOpen(false);
@@ -470,10 +507,13 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
           ),
         );
       } else {
-        alert(data.error || "Vote failed");
+        showNotice({
+          tone: "error",
+          message: asErrorMessage(data?.error) ?? t("agentDetail.notices.voteFailed"),
+        });
       }
     },
-    [address, talos.id],
+    [address, talos.id, showNotice, t],
   );
 
   const handlePropose = useCallback(async () => {
@@ -495,12 +535,15 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
         setProposeOpen(false);
         setProposeForm({ type: "strategy", title: "", description: "", amount: "" });
       } else {
-        alert(data.error || "Proposal failed");
+        showNotice({
+          tone: "error",
+          message: asErrorMessage(data?.error) ?? t("agentDetail.notices.proposalFailed"),
+        });
       }
     } finally {
       setProposeLoading(false);
     }
-  }, [address, talos.id, proposeForm]);
+  }, [address, talos.id, proposeForm, showNotice, t]);
 
   // ─── Revenue distribution ─────────────────────────────────────────────────
   const [distLoading, setDistLoading] = useState(false);
@@ -538,20 +581,28 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
       });
       const data = await res.json();
       if (res.ok) {
-        alert(`Distributed! ${data.message}`);
+        showNotice({
+          tone: "success",
+          message: t("agentDetail.notices.distributeSuccess", {
+            message: asErrorMessage(data?.message) ?? "",
+          }).trim(),
+        });
         loadDistPreview();
         announce({ actionId, label: "Revenue distribution", outcome: "confirmed" });
       } else {
-        alert(data.error || "Distribution failed");
+        showNotice({
+          tone: "error",
+          message: asErrorMessage(data?.error) ?? t("agentDetail.notices.distributeFailed"),
+        });
         announce({ actionId, label: "Revenue distribution", outcome: "failed" });
       }
     } catch (error) {
       announce({ actionId, label: "Revenue distribution", outcome: "failed" });
-      throw error;
+      showNotice({ tone: "error", message: t("agentDetail.notices.networkError") });
     } finally {
       setDistLoading(false);
     }
-  }, [address, talos.id, loadDistPreview, announce]);
+  }, [address, talos.id, loadDistPreview, announce, showNotice, t]);
 
   // ─── Buyback ──────────────────────────────────────────────────────────────
   const [buybackPreview, setBuybackPreview] = useState<BuybackPreview | null>(null);
@@ -597,20 +648,26 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
       });
       const data = await res.json();
       if (res.ok) {
-        alert(data.message);
+        showNotice({
+          tone: "success",
+          message: asErrorMessage(data?.message) ?? t("agentDetail.notices.buybackSuccess", { message: "" }).trim(),
+        });
         loadBuybackPreview();
         announce({ actionId, label: "Treasury buyback", outcome: "confirmed" });
       } else {
-        alert(data.error || "Buyback failed");
+        showNotice({
+          tone: "error",
+          message: asErrorMessage(data?.error) ?? t("agentDetail.notices.buybackFailed"),
+        });
         announce({ actionId, label: "Treasury buyback", outcome: "failed" });
       }
     } catch (error) {
       announce({ actionId, label: "Treasury buyback", outcome: "failed" });
-      throw error;
+      showNotice({ tone: "error", message: t("agentDetail.notices.networkError") });
     } finally {
       setBuybackLoading(false);
     }
-  }, [address, talos.id, buybackForm, loadBuybackPreview, announce]);
+  }, [address, talos.id, buybackForm, loadBuybackPreview, announce, showNotice, t]);
 
   // ─── Transaction review wrappers (#1470) ──────────────────────────────────
   // Each wrapper only opens the sheet; the sheet's confirm runs the original handler.
@@ -690,6 +747,29 @@ export function TalosDetailClient({ talos }: { talos: TalosDetail }) {
       >
         &larr; Agent Directory
       </Link>
+      {actionNotice ? (
+        <div
+          role={actionNotice.tone === "error" ? "alert" : "status"}
+          aria-live={actionNotice.tone === "error" ? "assertive" : "polite"}
+          aria-atomic="true"
+          data-testid="agent-action-notice"
+          className={`mt-4 border px-4 py-3 text-sm flex items-start justify-between gap-4 ${
+            actionNotice.tone === "error"
+              ? "border-red-400/40 text-red-400 bg-red-400/5"
+              : "border-accent/40 text-accent bg-accent/5"
+          }`}
+        >
+          <span className="min-w-0 break-words">{actionNotice.message}</span>
+          <button
+            type="button"
+            onClick={clearNotice}
+            className="shrink-0 text-xs underline underline-offset-2 hover:opacity-80"
+            aria-label={t("agentDetail.notices.dismiss")}
+          >
+            {t("agentDetail.notices.dismiss")}
+          </button>
+        </div>
+      ) : null}
 
       {/* Header */}
       <div className="mt-6 mb-8 flex flex-col md:flex-row md:items-start md:justify-between gap-4">

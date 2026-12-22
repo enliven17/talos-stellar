@@ -1,9 +1,9 @@
 # Documented scripts
 
-`scripts/check-documented-scripts.mjs` reads the repository's Markdown docs and
-verifies that every documented npm or pnpm script exists in the relevant
-`package.json`. It only reads local files: it never contacts a package registry
-and never executes the documented commands.
+`scripts/check-documented-scripts.mjs` reads the repository's Markdown docs
+and `justfile`, and verifies that every documented or scripted npm or pnpm
+script exists in the relevant `package.json`. It only reads local files: it
+never contacts a package registry and never executes the commands.
 
 Run it from the repository root:
 
@@ -16,8 +16,11 @@ pnpm run test:docs-scripts
 
 ## What is checked
 
-The checker scans `README.md`, `CONTRIBUTING.md`, and `docs/**/*.md`. Commands
-inside fenced code blocks and inline code spans are checked; prose is ignored.
+The checker scans `README.md`, `CONTRIBUTING.md`, `docs/**/*.md`, and `justfile`
+(when present). In Markdown, commands inside fenced code blocks and inline code
+spans are checked and prose is ignored. In `justfile`, recipe body lines are
+checked with per-recipe `cd` tracking and missing scripts report both the
+recipe name and the target package.
 It recognises these forms:
 
 - `npm run <script>`, `npm run-script <script>`, and the npm `test` shorthand
@@ -42,8 +45,8 @@ and placeholders such as `pnpm run <script>` are ignored. Version text like
 4. For inline commands, a workspace path on the same line (for example
    `` `packages/sdk` ``) resolves the command when the root package does not
    provide it.
-5. If the script is still missing, the checker reports the file, line, command,
-   and package.
+5. If the script is still missing, the checker reports the file, line, recipe
+   name (for `justfile` entries), command, and package.
 
 A bare script that exists in several workspaces is not guessed; the docs must
 use `--dir` or `--filter` to make the target explicit.

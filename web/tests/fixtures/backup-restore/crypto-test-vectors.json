@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "description": "Shared cross-language password-envelope test vectors (legacy unversioned web, v1, and v2 AAD) for Python (crypto.py) and TypeScript (backup-crypto.ts).",
+  "vectors": [
+    {
+      "name": "legacy-unversioned-web",
+      "version": 0,
+      "kdfId": 1,
+      "iterations": 200000,
+      "password": "talos-legacy-web-pass",
+      "plaintext": "hello-talos-legacy-web",
+      "saltHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "nonceHex": "b0b1b2b3b4b5b6b7b8b9babb",
+      "blob": "ENC::oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u+QbFszUt1Lid3pCYzkRDiCgXGFEnWTOPB5Fdo8ICxhtWrUbQxIa"
+    },
+    {
+      "name": "legacy-unversioned-web-salt-0x01",
+      "version": 0,
+      "kdfId": 1,
+      "iterations": 200000,
+      "password": "talos-legacy-salt01-pass",
+      "plaintext": "legacy-web-colliding-salt-01",
+      "saltHex": "01a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "nonceHex": "c0c1c2c3c4c5c6c7c8c9cacb",
+      "blob": "ENC::AaGio6SlpqeoqaqrrK2ur8DBwsPExcbHyMnKy7j47w+sSgGZRBXp3u/6zcsc2anSSZssHgaIQnK1TiisFb+YkBMxnPHakEmX"
+    },
+    {
+      "name": "legacy-unversioned-web-salt-0x02",
+      "version": 0,
+      "kdfId": 1,
+      "iterations": 200000,
+      "password": "talos-legacy-salt02-pass",
+      "plaintext": "legacy-web-colliding-salt-02",
+      "saltHex": "02ffa2a3a4a5a6a7a8a9aaabacadaeaf",
+      "nonceHex": "d0d1d2d3d4d5d6d7d8d9dadb",
+      "blob": "ENC::Av+io6SlpqeoqaqrrK2ur9DR0tPU1dbX2Nna28r5PzUgDArIPB6+hVZA5dAUyVdx8poOHYwN3T/0RHWS8BL2Tk7DG5hj6Kru"
+    },
+    {
+      "name": "legacy-unversioned-web-salt-0x02-valid-v2-prefix",
+      "version": 0,
+      "kdfId": 1,
+      "iterations": 200000,
+      "password": "talos-legacy-salt02-v2prefix",
+      "plaintext": "legacy-web-worst-case-v2-prefix",
+      "saltHex": "020100030d40a6a7a8a9aaabacadaeaf",
+      "nonceHex": "e0e1e2e3e4e5e6e7e8e9eaeb",
+      "blob": "ENC::AgEAAw1ApqeoqaqrrK2ur+Dh4uPk5ebn6Onq6xIbE7U6sYIk+79/YwIYzanxxtxmRpDl9KnNgy4GUZ77cTAz230fCo9TsRbtO55p"
+    },
+    {
+      "name": "v1-legacy-default",
+      "version": 1,
+      "kdfId": 1,
+      "iterations": 200000,
+      "password": "talos-test-vector-v1",
+      "plaintext": "hello-talos",
+      "saltHex": "000102030405060708090a0b0c0d0e0f",
+      "nonceHex": "101112131415161718191a1b",
+      "blob": "ENC::AQABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhuRECC6HiQQuYHxz9ka5n1JT9hNK9gB99lVAzs="
+    },
+    {
+      "name": "v2-aad-default",
+      "version": 2,
+      "kdfId": 1,
+      "iterations": 200000,
+      "password": "talos-test-vector-v2",
+      "plaintext": "hello-talos",
+      "saltHex": "202122232425262728292a2b2c2d2e2f",
+      "nonceHex": "303132333435363738393a3b",
+      "blob": "ENC::AgEAAw1AICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6O2mMEODuJQqQV3WbeCoRfGJexMVFuSL1qkPZWQ=="
+    },
+    {
+      "name": "v2-aad-custom-iterations-utf8",
+      "version": 2,
+      "kdfId": 1,
+      "iterations": 150000,
+      "password": "custom-kdf-password",
+      "plaintext": "talos-stellar-backup-v2-utf8-\u2713",
+      "saltHex": "404142434445464748494a4b4c4d4e4f",
+      "nonceHex": "505152535455565758595a5b",
+      "blob": "ENC::AgEAAknwQEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaWzQMyV1/EWF1zEi4eFoFqWR80l7CC6hJoYy19eyJ6xGuUBW01g0uDYUtF97+GhHHZw=="
+    },
+    {
+      "name": "v2-aad-empty-plaintext",
+      "version": 2,
+      "kdfId": 1,
+      "iterations": 100000,
+      "password": "empty-payload-password",
+      "plaintext": "",
+      "saltHex": "606162636465666768696a6b6c6d6e6f",
+      "nonceHex": "707172737475767778797a7b",
+      "blob": "ENC::AgEAAYagYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e1oPPDFBge3rmH8ILaUPAxc="
+    }
+  ]
+}
