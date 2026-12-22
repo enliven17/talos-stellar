@@ -2,6 +2,7 @@ export const API_CURRENT_VERSION = "1";
 export const API_DEFAULT_VERSION = "1";
 
 export const VERSION_REGEX = /^\/api\/v(\d+)\//;
+export const UNSUPPORTED_API_VERSION_CODE = "UNSUPPORTED_API_VERSION";
 
 export interface ApiVersionConfig {
   version: string;
@@ -12,6 +13,35 @@ export interface ApiVersionConfig {
 export const SUPPORTED_VERSIONS: Record<string, ApiVersionConfig> = {
   "1": { version: "1", deprecated: false },
 };
+
+export interface ApiVersionError {
+  status: 400 | 404;
+  code: typeof UNSUPPORTED_API_VERSION_CODE;
+  message: string;
+  requestedVersion: string;
+  supportedVersions: string[];
+  source: "path" | "header";
+}
+
+export interface ApiVersionResolution {
+  version: string;
+  config: ApiVersionConfig;
+  error?: undefined;
+}
+
+export interface ApiVersionRejection {
+  version?: undefined;
+  config?: undefined;
+  error: ApiVersionError;
+}
+
+export type ApiVersionNegotiationResult =
+  | ApiVersionResolution
+  | ApiVersionRejection;
+
+export function getSupportedVersions(): string[] {
+  return Object.keys(SUPPORTED_VERSIONS);
+}
 
 export function parseVersionFromPath(pathname: string): string | null {
   const match = pathname.match(VERSION_REGEX);
@@ -33,18 +63,41 @@ export function getVersionConfig(version: string): ApiVersionConfig | undefined 
   return SUPPORTED_VERSIONS[version];
 }
 
+function unsupportedVersionError(
+  requestedVersion: string,
+  source: "path" | "header",
+): ApiVersionRejection {
+  const supportedVersions = getSupportedVersions();
+  const location = source === "path" ? "in the request path" : "in the Accept-Version header";
+  return {
+    error: {
+      status: source === "path" ? 404 : 400,
+      code: UNSUPPORTED_API_VERSION_CODE,
+      message: `Unsupported API version "${requestedVersion}" ${location}. Supported versions: ${supportedVersions.join(", ")}.`,
+      requestedVersion,
+      supportedVersions,
+      source,
+    },
+  };
+}
+
 export function negotiateApiVersion(
   pathname: string,
   acceptVersion?: string | null,
-): { version: string; config: ApiVersionConfig } {
+): ApiVersionNegotiationResult {
   const pathVersion = parseVersionFromPath(pathname);
   if (pathVersion) {
     const config = getVersionConfig(pathVersion);
     if (config) return { version: pathVersion, config };
+    return unsupportedVersionError(pathVersion, "path");
   }
   if (acceptVersion) {
-    const config = getVersionConfig(acceptVersion);
-    if (config) return { version: acceptVersion, config };
+    const requested = acceptVersion.trim();
+    if (requested) {
+      const config = getVersionConfig(requested);
+      if (config) return { version: requested, config };
+      return unsupportedVersionError(requested, "header");
+    }
   }
   return {
     version: API_DEFAULT_VERSION,

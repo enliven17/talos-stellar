@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { lt } from "drizzle-orm";
+import { and, inArray, lt } from "drizzle-orm";
 import { db } from "@/db";
 import { tlsConsumedNonces } from "@/db/schema";
 
@@ -25,6 +25,19 @@ export const MAX_TRANSFER_AUTH_LIFETIME_SECONDS = 5 * 60;
  *   WHERE expiry < EXTRACT(EPOCH FROM NOW()) - $NONCE_RETENTION_SECONDS;
  */
 export const NONCE_RETENTION_SECONDS = 3600; // 1 hour
+
+/** Default per-run cap for consumed-nonce cleanup. */
+export const NONCE_PRUNE_BATCH_SIZE = 500;
+
+/** Hard cap so an operator-supplied limit can never make cleanup unbounded. */
+export const NONCE_PRUNE_MAX_BATCH_SIZE = 5000;
+
+/** True only when the original authorization and replay-retention window ended. */
+export function isNoncePastRetention(expiry: number, nowSeconds: number): boolean {
+  return Number.isSafeInteger(expiry) &&
+    Number.isSafeInteger(nowSeconds) &&
+    expiry < nowSeconds - NONCE_RETENTION_SECONDS;
+}
 
 export interface TransferSignedPayload {
   agent: string;
@@ -155,17 +168,49 @@ export async function consumeTransferNonce(
 }
 
 /**
- * Prune consumed-nonce rows whose original auth window closed long ago.
+ * Prune one bounded batch of consumed-nonce rows whose original auth window
+ * closed long ago.
  *
- * Safe to call periodically (e.g. via a maintenance request or pg_cron).
- * Removes rows where `expiry` is older than `NONCE_RETENTION_SECONDS` from now.
+ * Safe to call periodically via the authenticated maintenance route. A nonce
+ * remains recorded until its expiry plus the retention window has elapsed.
  */
-export async function pruneExpiredNonces(): Promise<number> {
-  const cutoff = Math.floor(Date.now() / 1000) - NONCE_RETENTION_SECONDS;
-  const result = await db
-    .delete(tlsConsumedNonces)
-    .where(lt(tlsConsumedNonces.expiry, cutoff));
+export async function pruneExpiredNonces(options: {
+  limit?: number;
+  nowSeconds?: number;
+} = {}): Promise<number> {
+  const requestedLimit = options.limit ?? NONCE_PRUNE_BATCH_SIZE;
+  if (!Number.isSafeInteger(requestedLimit) || requestedLimit < 1) {
+    throw new RangeError("Nonce prune limit must be a positive safe integer");
+  }
+  const nowSeconds = options.nowSeconds ?? Math.floor(Date.now() / 1000);
+  if (!Number.isSafeInteger(nowSeconds)) {
+    throw new RangeError("Nonce prune clock must be a safe integer");
+  }
 
-  // Drizzle delete returns { rowCount } on supported dialects, else undefined.
-  return (result as { rowCount?: number }).rowCount ?? 0;
+  const limit = Math.min(requestedLimit, NONCE_PRUNE_MAX_BATCH_SIZE);
+  const cutoff = nowSeconds - NONCE_RETENTION_SECONDS;
+  const candidates = await db
+    .select({ id: tlsConsumedNonces.id, expiry: tlsConsumedNonces.expiry })
+    .from(tlsConsumedNonces)
+    .where(lt(tlsConsumedNonces.expiry, cutoff))
+    .orderBy(tlsConsumedNonces.expiry)
+    .limit(limit);
+
+  const eligibleIds = candidates
+    .filter(({ expiry }) => isNoncePastRetention(expiry, nowSeconds))
+    .slice(0, limit)
+    .map(({ id }) => id);
+  if (eligibleIds.length === 0) return 0;
+
+  const deleted = await db
+    .delete(tlsConsumedNonces)
+    .where(
+      and(
+        inArray(tlsConsumedNonces.id, eligibleIds),
+        lt(tlsConsumedNonces.expiry, cutoff),
+      ),
+    )
+    .returning({ id: tlsConsumedNonces.id });
+
+  return deleted.length;
 }

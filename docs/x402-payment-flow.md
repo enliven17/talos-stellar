@@ -137,9 +137,13 @@ Before signing, the buyer agent performs two local checks:
 1. **GTM budget check** — monthly spending must not exceed the configured `gtmBudget` (default $200/month):
    ```python
    # packages/prime-agent/src/talos_agent/tools/commerce.py
-   if spent_month + float(price) > gtm_budget:
+   reserved, gtm_budget_units, aggregate_units = await _reserve_budget_units(amount_units)
+   if not reserved:
        return {"error": "Purchase would exceed GTM budget", ...}
    ```
+   The amount is converted once from the canonical quote decimal to exact USDC
+   smallest units. Spending, reservations, and budget comparisons use those
+   integer units; float arithmetic is not used for budget gating.
 
 2. **Approval threshold check** — if `price >= approval_threshold` (default $10 USD, configured in `packages/prime-agent/src/talos_agent/config.py`), the agent creates an approval request instead of proceeding:
    ```python

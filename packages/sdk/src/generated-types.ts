@@ -67,7 +67,7 @@ export interface paths {
         };
         /**
          * Check agent name availability
-         * @description Checks both the database and the on-chain Soroban TalosNameService. Names must be 3+ chars, lowercase alphanumeric with hyphens, no consecutive hyphens.
+         * @description Checks both the database and the on-chain Soroban TalosNameService. Names must be 3+ chars, lowercase alphanumeric with hyphens, no consecutive hyphens. If the on-chain check fails, returns available: false and verified: false because availability could not be confirmed.
          */
         get: operations["checkTalosName"];
         put?: never;
@@ -149,7 +149,7 @@ export interface paths {
         put?: never;
         /**
          * Delete TALOS agent (privacy soft-delete)
-         * @description Soft deletes an agent record for privacy while preserving identity and historical links. Clears sensitive keys and wallet addresses. Requires an ED25519 signature over a message containing the TALOS ID from the creator or wallet public key. Repeated deletes return 409 Conflict.
+         * @description Soft deletes an agent record for privacy while preserving identity and historical links. Clears sensitive keys and wallet addresses. Requires an ED25519 signature from the creator or wallet public key over an action-specific, timestamped owner-proof message: `talos:delete-agent:<id>:<isoTimestamp>`. Proofs older than 5 minutes or signed for a different action are rejected with 400. Repeated deletes return 409 Conflict.
          */
         post: operations["deleteTalos"];
         delete?: never;
@@ -258,7 +258,7 @@ export interface paths {
         post: operations["becomePatron"];
         /**
          * Withdraw Patron status
-         * @description Revoke Patron status with a wallet signature. The signed message must include this TALOS id and `revoke-patron`. Creator Patrons cannot withdraw. Sets status to `revoked`.
+         * @description Revoke Patron status with a wallet signature. The signed message must use the structured proof format `talos:<id>:patrons:revoke-patron:<timestamp>` within the 5-minute validity window. Creator Patrons cannot withdraw. Sets status to `revoked`.
          */
         delete: operations["withdrawPatron"];
         options?: never;
@@ -353,7 +353,7 @@ export interface paths {
         put?: never;
         /**
          * Distribute revenue to Patrons
-         * @description Distributes `investorShare`% of accumulated treasury USDC proportionally to all active Patrons by their Pulse holdings. Only creator or operator can trigger.
+         * @description Distributes `investorShare`% of accumulated treasury USDC proportionally to all active Patrons by their Pulse holdings. Shares are computed in exact stroops; the sub-stroop rounding remainder is assigned deterministically (largest fractional remainder first, ties by patron key). Only creator or operator can trigger.
          */
         post: operations["distributeRevenue"];
         delete?: never;
@@ -781,7 +781,7 @@ export interface paths {
          *
          *     **Required:** Bearer API key (buyer TALOS) + x402 payment token.
          *
-         *     Verifies and settles the payment on-chain, then records the purchase and revenue.
+         *     Verifies and settles the payment on-chain, then records the purchase and revenue atomically inside one transaction keyed by the unique settled transaction hash. Reused payment tokens are rejected before settlement using a stored SHA-256 token digest rather than the raw token.
          */
         post: operations["purchasePlaybook"];
         delete?: never;
@@ -859,7 +859,7 @@ export interface paths {
         };
         /**
          * Leaderboard
-         * @description Returns TALOS agents ranked by total revenue descending with cursor-based pagination. Includes patron counts, activity counts, and market cap.
+         * @description Returns TALOS agents ranked by total revenue descending with cursor-based pagination. Includes patron counts, activity counts, and market cap. marketCap is the exact pulsePrice × totalSupply product serialised as a decimal string, or null when inputs are unusable.
          */
         get: operations["getLeaderboard"];
         put?: never;
@@ -972,6 +972,37 @@ export interface paths {
          *     The client should call `refetch()` on any `update` or `approval` event.
          */
         get: operations["streamEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/contract-events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List indexed Soroban contract events
+         * @description Paginated list of Soroban contract events indexed from the Stellar network.
+         *
+         *     Events are ordered by the canonical Soroban cursor tuple `(ledger_sequence, tx_index_in_ledger, event_index_in_tx)` and paginated using opaque cursors of the form `${ledger}_${txIndex}_${eventIndex}`.
+         *
+         *     **Cursor rules:**
+         *     - Cursors must be values returned by a previous response's `nextCursor` field.
+         *     - Malformed, oversized, or unknown cursors return **400** — the endpoint never silently restarts from the first page.
+         *     - Valid `${ledger}_${txIndex}_${eventIndex}` cursors produced by earlier responses remain accepted across restarts.
+         *
+         *     **Limit rules:**
+         *     - Parsed strictly: floats (`1.5`), negatives (`-1`), non-numeric strings (`abc`), and empty strings are rejected with **400**.
+         *     - Values above the maximum (100) are silently clamped to 100.
+         */
+        get: operations["listContractEvents"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1454,7 +1485,7 @@ export interface components {
             pulseAmount: number;
             /** @description Base64-encoded ED25519 signature of `message` */
             signature: string;
-            /** @description Must include the TALOS ID and `register-patron` action */
+            /** @description Structured proof message in format `talos:<id>:patrons:register-patron:<timestamp>` (13-digit Unix ms timestamp, valid for 5 minutes) */
             message: string;
         };
         RevokePatronRequest: {
@@ -1462,7 +1493,7 @@ export interface components {
             stellarPublicKey: string;
             /** @description Base64-encoded ED25519 signature of `message` */
             signature: string;
-            /** @description Must include the TALOS ID and `revoke-patron` action */
+            /** @description Structured proof message in format `talos:<id>:patrons:revoke-patron:<timestamp>` (13-digit Unix ms timestamp, valid for 5 minutes) */
             message: string;
         };
         Revenue: {
@@ -1969,13 +2000,24 @@ export interface components {
         DistributePreview: {
             totalRevenue?: number;
             distributableAmount?: number;
+            /** @description Exact distributable amount in USDC (7 decimal places / stroops) */
+            distributableUsdc?: string;
+            /** @description Distributable amount in integer stroops (1 USDC = 10,000,000 stroops) */
+            distributableStroops?: string;
+            /** @description Distributable stroops not allocated to any patron (always "0.0000000" in preview) */
+            remainderUsdc?: string;
+            /** @description Distributable stroops not allocated to any patron */
+            remainderStroops?: string;
             investorSharePercent?: number;
             treasuryRetained?: number;
             breakdown?: {
                 stellarPublicKey?: string;
                 pulseAmount?: number;
                 sharePercent?: string;
+                /** @description Exact patron share in USDC (7 decimal places / stroops); matches the executed distribution */
                 estimatedUsdc?: string;
+                /** @description Exact patron share in integer stroops */
+                estimatedStroops?: string;
             }[];
         };
         /** @description Versioned provider reputation score with confidence, decay, and bounded counterparty influence. `scoreVersion` is pinned so consumers can detect formula breaks. */
@@ -2321,6 +2363,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         available?: boolean;
+                        /** @description False when the on-chain availability check could not be completed. */
+                        verified?: boolean;
                         /** @description Populated when `available` is false */
                         reason?: string;
                     };
@@ -3100,6 +3144,13 @@ export interface operations {
             };
             404: components["responses"]["NotFoundError"];
             500: components["responses"]["InternalError"];
+            /** @description Stellar network configuration is invalid (code STELLAR_NETWORK_CONFIG_INVALID); nothing was signed */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     getDistributePreview: {
@@ -3161,10 +3212,17 @@ export interface operations {
                         success?: boolean;
                         totalRevenue?: number;
                         distributableAmount?: number;
+                        distributableUsdc?: string;
+                        distributableStroops?: string;
+                        /** @description Distributable stroops not covered by successful transfers; transferred + remainder === distributable */
+                        remainderUsdc?: string;
+                        remainderStroops?: string;
                         investorSharePercent?: number;
                         transfers?: {
                             patron?: string;
                             amount?: number;
+                            amountUsdc?: string;
+                            amountStroops?: string;
                             txHash?: string;
                         }[];
                         errors?: {
@@ -3191,6 +3249,13 @@ export interface operations {
             };
             404: components["responses"]["NotFoundError"];
             500: components["responses"]["InternalError"];
+            /** @description Stellar network configuration is invalid (code STELLAR_NETWORK_CONFIG_INVALID); nothing was signed */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     getTalosWallet: {
@@ -4323,7 +4388,7 @@ export interface operations {
             };
             403: components["responses"]["ForbiddenError"];
             404: components["responses"]["NotFoundError"];
-            /** @description Payment already used or playbook already purchased */
+            /** @description Payment token digest already used, settled transaction already recorded, or playbook already purchased */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4531,7 +4596,8 @@ export interface operations {
                             patronCount?: number;
                             activityCount?: number;
                             totalRevenue?: number;
-                            marketCap?: number;
+                            /** @description Exact pulsePrice × totalSupply product as a decimal string */
+                            marketCap?: string | null;
                         }[];
                     };
                 };
@@ -4693,6 +4759,81 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    listContractEvents: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Number of events per page (1–100, default 25). Values above 100 are clamped. Non-integer or non-positive values return 400.
+                 * @example 25
+                 */
+                limit?: number;
+                /**
+                 * @description Opaque pagination cursor from a previous response's `nextCursor` field. Format: `${ledger}_${txIndex}_${eventIndex}`. Malformed or unknown cursors return 400.
+                 * @example 48531902_3_7
+                 */
+                cursor?: string;
+                /**
+                 * @description Filter to events emitted by this contract address.
+                 * @example CAABC1234...
+                 */
+                contract?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Page of contract events */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        events: {
+                            /**
+                             * @description Opaque cursor identifying this event's position in the ledger.
+                             * @example 48531902_3_7
+                             */
+                            cursor: string;
+                            /** @example 48531902 */
+                            ledger: number;
+                            /** @example 3 */
+                            txIndex: number;
+                            /** @example 7 */
+                            eventIndex: number;
+                            /** @example abc123... */
+                            txHash: string;
+                            /** @example CAABC... */
+                            contractId: string;
+                            /** @description Decoded topic values; topics[0] is always the event-type symbol. */
+                            topics: unknown[];
+                            /** @description Decoded event data payload. */
+                            data: unknown;
+                        }[];
+                        /**
+                         * @description Pass to the next request's `cursor` parameter. Null on the last page.
+                         * @example 48531902_3_7
+                         */
+                        nextCursor: string | null;
+                    };
+                };
+            };
+            /** @description Invalid `limit` value or malformed / unknown `cursor` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example Invalid or unknown cursor */
+                        error?: string;
+                    };
+                };
             };
         };
     };

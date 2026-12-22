@@ -7,6 +7,12 @@
  *  - legacy `report-uri` / `application/csp-report`:
  *    `{ "csp-report": { "violated-directive", ... } }`.
  *
+ * The Reporting API (report-to) sends camelCase body keys
+ * (`effectiveDirective`, `blockedURL`, `documentURL`, `sourceFile`,
+ * `lineNumber`) while the legacy report-uri format uses kebab-case keys
+ * (`violated-directive`, `blocked-uri`, `document-uri`, `source-file`,
+ * `line-number`).  Both styles are recognised and normalised here.
+ *
  * Reports are unauthenticated input, so everything extracted here is
  * type-checked, control-character stripped, query-stripped and truncated
  * before it can reach a log line.
@@ -72,12 +78,27 @@ export async function readCspReportBody(
 /** Truncate every extracted field so one report cannot bloat the log. */
 const MAX_FIELD_LENGTH = 300;
 
-const RECOGNIZED_KEYS = [
+/** Kebab-case keys used by the legacy report-uri format. */
+const RECOGNIZED_KEYS_KEBAB = [
   "violated-directive",
   "effective-directive",
   "document-uri",
   "blocked-uri",
   "source-file",
+] as const;
+
+/** CamelCase keys used by the modern Reporting API (report-to). */
+const RECOGNIZED_KEYS_CAMEL = [
+  "effectiveDirective",
+  "documentURL",
+  "blockedURL",
+  "sourceFile",
+  "lineNumber",
+] as const;
+
+const RECOGNIZED_KEYS = [
+  ...RECOGNIZED_KEYS_KEBAB,
+  ...RECOGNIZED_KEYS_CAMEL,
 ] as const;
 
 export interface CspReportSummary {
@@ -170,13 +191,15 @@ function unwrapReport(value: unknown): Record<string, unknown> | null {
 function summarize(record: Record<string, unknown>): CspReportSummary {
   return {
     directive: cleanString(
-      record["violated-directive"] ?? record["effective-directive"],
+      record["violated-directive"] ??
+        record["effective-directive"] ??
+        record["effectiveDirective"],
     ),
-    document: cleanUrl(record["document-uri"]),
-    blocked: cleanUrl(record["blocked-uri"]),
-    source: cleanUrl(record["source-file"]),
-    line: cleanNumber(record["line-number"]),
-    column: cleanNumber(record["column-number"]),
+    document: cleanUrl(record["document-uri"] ?? record["documentURL"]),
+    blocked: cleanUrl(record["blocked-uri"] ?? record["blockedURL"]),
+    source: cleanUrl(record["source-file"] ?? record["sourceFile"]),
+    line: cleanNumber(record["line-number"] ?? record["lineNumber"]),
+    column: cleanNumber(record["column-number"] ?? record["columnNumber"]),
   };
 }
 
