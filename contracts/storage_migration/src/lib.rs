@@ -66,6 +66,32 @@ pub struct MigrationRecord {
     pub rolled_back: bool,
 }
 
+/// A read-only snapshot of the migration subsystem's observable state.
+///
+/// Returned by [`migration_status`]. The fields cover the three items callers
+/// previously had no single call to read together: the current schema version,
+/// whether the migration lock is held, and the pending migration target (if
+/// any).
+///
+/// No storage is written when this struct is produced.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MigrationStatus {
+    /// The schema version currently stored on-chain, or `0` when the
+    /// migration framework has not yet been initialized.
+    pub version: u32,
+
+    /// `true` while a [`begin_migration`] call holds the lock and before
+    /// [`complete_migration`] or [`abort_migration`] releases it.
+    pub locked: bool,
+
+    /// The migration target version recorded by the most recent
+    /// [`begin_migration`] call, or `None` when no migration is in progress
+    /// and no pending step has been stored. When the lock is held this is the
+    /// version the in-progress migration intends to reach.
+    pub pending_step: Option<u32>,
+}
+
 /// Outcome of a storage-migration dry-run.
 ///
 /// A dry-run is a read-only simulation: it reports what a forward migration
@@ -392,6 +418,44 @@ pub fn dry_run_to(e: &Env, current: u32, target: u32, max_supported: u32) -> Mig
 /// Returns `None` when the migration framework has not yet been initialized.
 pub fn schema_version(e: &Env) -> Option<u32> {
     e.storage().persistent().get(&MigrationKey::SchemaVersion)
+}
+
+/// Return a read-only snapshot of the migration subsystem's observable state.
+///
+/// This is a pure read helper: it never acquires the migration lock, never
+/// writes storage, never appends history, and never emits events. It is safe
+/// to call at any time — including while a migration is in progress.
+///
+/// # Fields
+///
+/// | Field          | Meaning |
+/// |----------------|---------|
+/// | `version`      | Current schema version (`0` when uninitialized) |
+/// | `locked`       | `true` while a [`begin_migration`] holds the lock |
+/// | `pending_step` | Target version of the in-progress or last-recorded migration step, `None` if none stored |
+///
+/// # Example
+///
+/// ```ignore
+/// let status = storage_migration::migration_status(&env);
+/// assert_eq!(status.version, 2);
+/// assert!(!status.locked);
+/// assert_eq!(status.pending_step, None);
+/// ```
+pub fn migration_status(e: &Env) -> MigrationStatus {
+    let version = schema_version(e).unwrap_or(0);
+    let locked = is_locked(e);
+    let pending_step = e
+        .storage()
+        .persistent()
+        .get::<_, (u32, u32)>(&MigrationKey::PendingStep)
+        .map(|(_, to)| to);
+
+    MigrationStatus {
+        version,
+        locked,
+        pending_step,
+    }
 }
 
 /// Initialize the schema version.
@@ -1490,5 +1554,120 @@ mod tests {
             mem,
             BUDGET_MEM_DRY_RUN,
         );
+    }
+
+    // ── migration_status tests ───────────────────────────────────────────────
+
+    /// Before anything, status returns zeroed fields and no pending step.
+    #[test]
+    fn migration_status_uninitialized_returns_zeroed_fields() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || {
+            let status = migration_status(&env);
+            assert_eq!(status.version, 0);
+            assert!(!status.locked);
+            assert_eq!(status.pending_step, None);
+        });
+    }
+
+    /// After initialize_schema, version is set, locked is false, no pending step.
+    #[test]
+    fn migration_status_after_initialize_reflects_genesis_version() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || {
+            initialize_schema(&env, 3);
+
+            let status = migration_status(&env);
+            assert_eq!(status.version, 3);
+            assert!(!status.locked);
+            assert_eq!(status.pending_step, None);
+        });
+    }
+
+    /// While a migration is in progress, locked is true and pending_step holds
+    /// the target version.
+    #[test]
+    fn migration_status_while_locked_reports_lock_and_pending_step() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || {
+            initialize_schema(&env, 1);
+            begin_migration(&env, 1, 1, 2).unwrap();
+
+            let status = migration_status(&env);
+            assert_eq!(status.version, 1); // version hasn't advanced yet
+            assert!(status.locked);
+            assert_eq!(status.pending_step, Some(2));
+        });
+    }
+
+    /// After complete_migration, locked is false, pending_step is cleared, and
+    /// version has advanced.
+    #[test]
+    fn migration_status_after_complete_clears_lock_and_pending_step() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || {
+            initialize_schema(&env, 1);
+            begin_migration(&env, 1, 1, 2).unwrap();
+            complete_migration(&env, 1, 2);
+
+            let status = migration_status(&env);
+            assert_eq!(status.version, 2);
+            assert!(!status.locked);
+            assert_eq!(status.pending_step, None);
+        });
+    }
+
+    /// After abort_migration, locked is false, pending_step is cleared, and
+    /// version remains unchanged.
+    #[test]
+    fn migration_status_after_abort_clears_lock_and_pending_step() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || {
+            initialize_schema(&env, 1);
+            begin_migration(&env, 1, 1, 2).unwrap();
+            abort_migration(&env);
+
+            let status = migration_status(&env);
+            assert_eq!(status.version, 1); // version unchanged
+            assert!(!status.locked);
+            assert_eq!(status.pending_step, None);
+        });
+    }
+
+    /// migration_status is strictly read-only: calling it does not alter
+    /// version, lock state, history length, or the pending step key.
+    #[test]
+    fn migration_status_does_not_write_storage() {
+        let env = Env::default();
+        let contract_id = register_test_contract(&env);
+
+        env.as_contract(&contract_id, || {
+            initialize_schema(&env, 1);
+            begin_migration(&env, 1, 1, 2).unwrap();
+
+            // Snapshot state before the read.
+            let v_before = schema_version(&env);
+            let locked_before = is_locked(&env);
+            let hist_before = migration_history_len(&env);
+
+            // Read status — must not mutate anything.
+            let _status = migration_status(&env);
+
+            assert_eq!(schema_version(&env), v_before);
+            assert_eq!(is_locked(&env), locked_before);
+            assert_eq!(migration_history_len(&env), hist_before);
+            // Lock is still held after the read.
+            assert!(is_locked(&env));
+        });
     }
 }

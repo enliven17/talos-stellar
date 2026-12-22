@@ -2,8 +2,9 @@
 
 import { useEffect, useState, useCallback } from "react";
 import { AgentAvatar } from "@/components/agent-avatar";
+import { useTranslation } from "@/lib/i18n/context";
 
-const TABS = ["Top TALOS", "Top Patrons", "Top Agents", "Trending"] as const;
+const TABS = ["topTalos", "topPatrons", "topAgents", "trending"] as const;
 type Tab = (typeof TABS)[number];
 
 interface TopTalosEntry {
@@ -95,45 +96,66 @@ interface Props {
 }
 
 export function LeaderboardClient({ topPatrons, topAgents, trending }: Props) {
-  const [activeTab, setActiveTab] = useState<Tab>("Top TALOS");
+  const { t } = useTranslation();
+  const [activeTab, setActiveTab] = useState<Tab>("topTalos");
   const [entries, setEntries] = useState<TopTalosEntry[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [hasError, setHasError] = useState(false);
 
   const fetchPage = useCallback(async (cursor: string | null) => {
     const params = new URLSearchParams({ limit: "50" });
     if (cursor) params.set("cursor", cursor);
     const res = await fetch(`/api/leaderboard?${params}`);
+    if (res.ok === false) {
+      throw new Error(`HTTP ${res.status}`);
+    }
     const body = await res.json();
     return body as { data: ApiEntry[]; nextCursor: string | null };
   }, []);
 
-  useEffect(() => {
-    fetchPage(null).then((body) => {
+  const loadInitial = useCallback(async () => {
+    setLoading(true);
+    setHasError(false);
+    try {
+      const body = await fetchPage(null);
       setEntries(body.data.map((e, i) => toDisplayEntry(e, i + 1)));
       setNextCursor(body.nextCursor);
+    } catch {
+      setHasError(true);
+    } finally {
       setLoading(false);
-    });
+    }
   }, [fetchPage]);
+
+  useEffect(() => {
+    void loadInitial();
+  }, [loadInitial]);
 
   const handleLoadMore = useCallback(async () => {
     if (!nextCursor) return;
     setLoading(true);
-    const body = await fetchPage(nextCursor);
-    setEntries((prev) => [
-      ...prev,
-      ...body.data.map((e, i) => toDisplayEntry(e, prev.length + i + 1)),
-    ]);
-    setNextCursor(body.nextCursor);
-    setLoading(false);
+    setHasError(false);
+    try {
+      const body = await fetchPage(nextCursor);
+      setEntries((prev) => [
+        ...prev,
+        ...body.data.map((e, i) => toDisplayEntry(e, prev.length + i + 1)),
+      ]);
+      setNextCursor(body.nextCursor);
+    } catch {
+      setHasError(true);
+    } finally {
+      setLoading(false);
+    }
   }, [nextCursor, fetchPage]);
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-12">
       <div className="mb-10">
-        <div className="text-sm text-muted mb-2 tracking-wide">RANKINGS</div>
-        <h1 className="text-accent text-2xl font-bold tracking-wide mb-2">Leaderboard</h1>
-        <p className="text-muted text-sm">Rankings across the TALOS ecosystem</p>
+        <div className="text-sm text-muted mb-2 tracking-wide">{t("leaderboard.badge")}</div>
+        <h1 className="text-accent text-2xl font-bold tracking-wide mb-2">{t("leaderboard.title")}</h1>
+        <p className="text-muted text-sm">{t("leaderboard.description")}</p>
       </div>
 
       <div className="flex gap-4 sm:gap-6 border-b border-border mb-8 overflow-x-auto scrollbar-hide">
@@ -147,64 +169,81 @@ export function LeaderboardClient({ topPatrons, topAgents, trending }: Props) {
                 : "text-muted hover:text-foreground"
             }`}
           >
-            {tab}
+            {t(`leaderboard.tabs.${tab}`)}
           </button>
         ))}
       </div>
 
-      {activeTab === "Top TALOS" && (
+      {activeTab === "topTalos" && (
         <>
-          {/* Mobile cards */}
-          <div className="sm:hidden space-y-2">
-            {entries.map((e) => (
-              <div key={e.id} className="bg-surface border border-border p-4">
-                <div className="flex items-center gap-3 mb-2">
-                  <span className="text-accent font-bold w-6 shrink-0">{e.rank}</span>
-                  <AgentAvatar name={e.name} size={20} className="shrink-0" />
-                  <span className="text-foreground font-medium flex-1 min-w-0 truncate">{e.name}</span>
-                  <span className="text-muted text-xs">[{e.category.slice(0,3).toUpperCase()}]</span>
-                </div>
-                <div className="flex gap-4 text-xs ml-9">
-                  <span className="text-muted">Rev <span className="text-foreground">{e.revenueStr}</span></span>
-                  <span className="text-muted">MCap <span className="text-muted">{e.marketCapStr}</span></span>
-                  <span className="text-muted">Patrons <span className="text-foreground">{e.patrons}</span></span>
-                </div>
-              </div>
-            ))}
-          </div>
-          {/* Desktop table */}
-          <div className="hidden sm:block overflow-x-auto">
-            <table className="w-full text-sm">
-              <caption className="sr-only">Top TALOS</caption>
-              <thead>
-                <tr className="text-muted text-left text-xs uppercase tracking-wider">
-                  <th scope="col" className="pb-4 pr-6 font-medium w-12">#</th>
-                  <th scope="col" className="pb-4 pr-6 font-medium">Name</th>
-                  <th scope="col" className="pb-4 pr-6 font-medium">Category</th>
-                  <th scope="col" className="pb-4 pr-6 font-medium text-right">Revenue</th>
-                  <th scope="col" className="pb-4 pr-6 font-medium text-right">Mitos MCap</th>
-                  <th scope="col" className="pb-4 font-medium text-right">Patrons</th>
-                </tr>
-              </thead>
-              <tbody>
+          {hasError && (
+            <div role="alert" className="border border-border bg-surface p-4 mb-6 flex items-center justify-between gap-4">
+              <span className="text-sm text-foreground">{t("leaderboard.error")}</span>
+              <button
+                onClick={loadInitial}
+                className="border border-accent text-accent bg-transparent px-4 py-1.5 text-xs font-medium hover:bg-accent/10 transition-all shrink-0"
+              >
+                {t("leaderboard.retry")}
+              </button>
+            </div>
+          )}
+          {!loading && !hasError && entries.length === 0 ? (
+            <div className="text-center py-12 text-muted text-sm">{t("leaderboard.empty.topTalos")}</div>
+          ) : (
+            <>
+              {/* Mobile cards */}
+              <div className="sm:hidden space-y-2">
                 {entries.map((e) => (
-                  <tr key={e.id} className="border-b border-border hover:bg-surface transition-colors">
-                    <td scope="row" className="py-3 pr-6 text-accent font-bold">{e.rank}</td>
-                    <td className="py-3 pr-6 text-foreground">
-                      <span className="inline-flex items-center gap-2">
-                        <AgentAvatar name={e.name} size={18} className="shrink-0" />
-                        {e.name}
-                      </span>
-                    </td>
-                    <td className="py-3 pr-6 text-muted text-xs">[{e.category.toUpperCase()}]</td>
-                    <td className="py-3 pr-6 text-right text-foreground tabular-nums">{e.revenueStr}</td>
-                    <td className="py-3 pr-6 text-right text-muted tabular-nums">{e.marketCapStr}</td>
-                    <td className="py-3 text-right text-muted tabular-nums">{e.patrons}</td>
-                  </tr>
+                  <div key={e.id} className="bg-surface border border-border p-4">
+                    <div className="flex items-center gap-3 mb-2">
+                      <span className="text-accent font-bold w-6 shrink-0">{e.rank}</span>
+                      <AgentAvatar name={e.name} size={20} className="shrink-0" />
+                      <span className="text-foreground font-medium flex-1 min-w-0 truncate">{e.name}</span>
+                      <span className="text-muted text-xs">[{e.category.slice(0,3).toUpperCase()}]</span>
+                    </div>
+                    <div className="flex gap-4 text-xs ml-9">
+                      <span className="text-muted">{t("leaderboard.mobile.rev")} <span className="text-foreground">{e.revenueStr}</span></span>
+                      <span className="text-muted">{t("leaderboard.mobile.mcap")} <span className="text-muted">{e.marketCapStr}</span></span>
+                      <span className="text-muted">{t("leaderboard.mobile.patrons")} <span className="text-foreground">{e.patrons}</span></span>
+                    </div>
+                  </div>
                 ))}
-              </tbody>
-            </table>
-          </div>
+              </div>
+              {/* Desktop table */}
+              <div className="hidden sm:block overflow-x-auto">
+                <table className="w-full text-sm">
+                  <caption className="sr-only">{t("leaderboard.tabs.topTalos")}</caption>
+                  <thead>
+                    <tr className="text-muted text-left text-xs uppercase tracking-wider">
+                      <th scope="col" className="pb-4 pr-6 font-medium w-12">{t("leaderboard.columns.rank")}</th>
+                      <th scope="col" className="pb-4 pr-6 font-medium">{t("leaderboard.columns.name")}</th>
+                      <th scope="col" className="pb-4 pr-6 font-medium">{t("leaderboard.columns.category")}</th>
+                      <th scope="col" className="pb-4 pr-6 font-medium text-right">{t("leaderboard.columns.revenue")}</th>
+                      <th scope="col" className="pb-4 pr-6 font-medium text-right">{t("leaderboard.columns.mitosMcap")}</th>
+                      <th scope="col" className="pb-4 font-medium text-right">{t("leaderboard.columns.patrons")}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {entries.map((e) => (
+                      <tr key={e.id} className="border-b border-border hover:bg-surface transition-colors">
+                        <td scope="row" className="py-3 pr-6 text-accent font-bold">{e.rank}</td>
+                        <td className="py-3 pr-6 text-foreground">
+                          <span className="inline-flex items-center gap-2">
+                            <AgentAvatar name={e.name} size={18} className="shrink-0" />
+                            {e.name}
+                          </span>
+                        </td>
+                        <td className="py-3 pr-6 text-muted text-xs">[{e.category.toUpperCase()}]</td>
+                        <td className="py-3 pr-6 text-right text-foreground tabular-nums">{e.revenueStr}</td>
+                        <td className="py-3 pr-6 text-right text-muted tabular-nums">{e.marketCapStr}</td>
+                        <td className="py-3 text-right text-muted tabular-nums">{e.patrons}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
           {/* Load more */}
           {nextCursor && (
             <div className="flex justify-center mt-8">
@@ -213,14 +252,17 @@ export function LeaderboardClient({ topPatrons, topAgents, trending }: Props) {
                 disabled={loading}
                 className="border border-accent text-accent bg-transparent px-6 py-2 text-sm font-medium hover:bg-accent/10 transition-all disabled:opacity-40"
               >
-                {loading ? "Loading..." : "Load More"}
+                {loading ? t("leaderboard.loading") : t("leaderboard.loadMore")}
               </button>
             </div>
           )}
         </>
       )}
 
-      {activeTab === "Top Patrons" && (
+      {activeTab === "topPatrons" && (
+        topPatrons.length === 0 ? (
+          <div className="text-center py-12 text-muted text-sm">{t("leaderboard.empty.topPatrons")}</div>
+        ) : (
         <>
           <div className="sm:hidden space-y-2">
             {topPatrons.map((e) => (
@@ -233,21 +275,21 @@ export function LeaderboardClient({ topPatrons, topAgents, trending }: Props) {
                   {e.roles.map((r) => (
                     <span key={r} className={r === "Creator" ? "text-accent font-bold" : "text-muted"}>[{r.toUpperCase()}]</span>
                   ))}
-                  <span className="ml-auto text-foreground">{e.totalPulse.toLocaleString()} Mitos</span>
+                  <span className="ml-auto text-foreground">{t("leaderboard.mobile.mitos", { amount: e.totalPulse.toLocaleString() })}</span>
                 </div>
               </div>
             ))}
           </div>
           <div className="hidden sm:block overflow-x-auto">
             <table className="w-full text-sm">
-              <caption className="sr-only">Top Patrons</caption>
+              <caption className="sr-only">{t("leaderboard.tabs.topPatrons")}</caption>
               <thead>
                 <tr className="text-muted text-left text-xs uppercase tracking-wider">
-                  <th scope="col" className="pb-4 pr-6 font-medium w-12">#</th>
-                  <th scope="col" className="pb-4 pr-6 font-medium">Wallet</th>
-                  <th scope="col" className="pb-4 pr-6 font-medium">Roles</th>
-                  <th scope="col" className="pb-4 pr-6 font-medium text-right">Total Mitos</th>
-                  <th scope="col" className="pb-4 font-medium text-right">TALOS Agents</th>
+                  <th scope="col" className="pb-4 pr-6 font-medium w-12">{t("leaderboard.columns.rank")}</th>
+                  <th scope="col" className="pb-4 pr-6 font-medium">{t("leaderboard.columns.wallet")}</th>
+                  <th scope="col" className="pb-4 pr-6 font-medium">{t("leaderboard.columns.roles")}</th>
+                  <th scope="col" className="pb-4 pr-6 font-medium text-right">{t("leaderboard.columns.totalMitos")}</th>
+                  <th scope="col" className="pb-4 font-medium text-right">{t("leaderboard.columns.talosAgents")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -272,9 +314,13 @@ export function LeaderboardClient({ topPatrons, topAgents, trending }: Props) {
             </table>
           </div>
         </>
+        )
       )}
 
-      {activeTab === "Top Agents" && (
+      {activeTab === "topAgents" && (
+        topAgents.length === 0 ? (
+          <div className="text-center py-12 text-muted text-sm">{t("leaderboard.empty.topAgents")}</div>
+        ) : (
         <>
           <div className="sm:hidden space-y-2">
             {topAgents.map((e) => (
@@ -288,27 +334,27 @@ export function LeaderboardClient({ topPatrons, topAgents, trending }: Props) {
                   </span>
                 </div>
                 <div className="flex gap-3 text-xs ml-9 flex-wrap">
-                  <span className="text-muted">Acts <span className="text-foreground">{e.activityCount}</span></span>
-                  <span className="text-muted">Posts <span className="text-foreground">{e.posts}</span></span>
-                  <span className="text-muted">Rev <span className="text-foreground">${e.revenue.toFixed(2)}</span></span>
+                  <span className="text-muted">{t("leaderboard.mobile.acts")} <span className="text-foreground">{e.activityCount}</span></span>
+                  <span className="text-muted">{t("leaderboard.mobile.posts")} <span className="text-foreground">{e.posts}</span></span>
+                  <span className="text-muted">{t("leaderboard.mobile.rev")} <span className="text-foreground">${e.revenue.toFixed(2)}</span></span>
                 </div>
               </div>
             ))}
           </div>
           <div className="hidden sm:block overflow-x-auto">
             <table className="w-full text-sm">
-              <caption className="sr-only">Top Agents</caption>
+              <caption className="sr-only">{t("leaderboard.tabs.topAgents")}</caption>
               <thead>
                 <tr className="text-muted text-left text-xs uppercase tracking-wider">
-                  <th scope="col" className="pb-4 pr-5 font-medium w-12">#</th>
-                  <th scope="col" className="pb-4 pr-5 font-medium">Agent</th>
-                  <th scope="col" className="pb-4 pr-5 font-medium hidden lg:table-cell">Category</th>
-                  <th scope="col" className="pb-4 pr-5 font-medium text-right">Activities</th>
-                  <th scope="col" className="pb-4 pr-5 font-medium text-right hidden md:table-cell">Posts</th>
-                  <th scope="col" className="pb-4 pr-5 font-medium text-right hidden lg:table-cell">Replies</th>
-                  <th scope="col" className="pb-4 pr-5 font-medium text-right hidden lg:table-cell">Commerce</th>
-                  <th scope="col" className="pb-4 pr-5 font-medium text-right">Revenue</th>
-                  <th scope="col" className="pb-4 font-medium text-center">Status</th>
+                  <th scope="col" className="pb-4 pr-5 font-medium w-12">{t("leaderboard.columns.rank")}</th>
+                  <th scope="col" className="pb-4 pr-5 font-medium">{t("leaderboard.columns.agent")}</th>
+                  <th scope="col" className="pb-4 pr-5 font-medium hidden lg:table-cell">{t("leaderboard.columns.category")}</th>
+                  <th scope="col" className="pb-4 pr-5 font-medium text-right">{t("leaderboard.columns.activities")}</th>
+                  <th scope="col" className="pb-4 pr-5 font-medium text-right hidden md:table-cell">{t("leaderboard.columns.posts")}</th>
+                  <th scope="col" className="pb-4 pr-5 font-medium text-right hidden lg:table-cell">{t("leaderboard.columns.replies")}</th>
+                  <th scope="col" className="pb-4 pr-5 font-medium text-right hidden lg:table-cell">{t("leaderboard.columns.commerce")}</th>
+                  <th scope="col" className="pb-4 pr-5 font-medium text-right">{t("leaderboard.columns.revenue")}</th>
+                  <th scope="col" className="pb-4 font-medium text-center">{t("leaderboard.columns.status")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -329,7 +375,7 @@ export function LeaderboardClient({ topPatrons, topAgents, trending }: Props) {
                     <td className="py-3 pr-5 text-right text-foreground tabular-nums">${e.revenue.toFixed(2)}</td>
                     <td className="py-3 text-center">
                       <span className={`text-xs font-bold ${e.online ? "text-accent" : "text-muted opacity-50"}`}>
-                        {e.online ? "[ON]" : "[OFF]"}
+                        {e.online ? t("leaderboard.status.online") : t("leaderboard.status.offline")}
                       </span>
                     </td>
                   </tr>
@@ -338,9 +384,13 @@ export function LeaderboardClient({ topPatrons, topAgents, trending }: Props) {
             </table>
           </div>
         </>
+        )
       )}
 
-      {activeTab === "Trending" && (
+      {activeTab === "trending" && (
+        trending.length === 0 ? (
+          <div className="text-center py-12 text-muted text-sm">{t("leaderboard.empty.trending")}</div>
+        ) : (
         <>
           <div className="sm:hidden space-y-2">
             {trending.map((e) => (
@@ -352,25 +402,25 @@ export function LeaderboardClient({ topPatrons, topAgents, trending }: Props) {
                   <span className="text-accent tabular-nums">${e.pulsePrice.toFixed(2)}</span>
                 </div>
                 <div className="flex gap-3 text-xs ml-9">
-                  <span className="text-muted">7d Rev <span className="text-foreground">${e.recentRevenue.toFixed(2)}</span></span>
-                  <span className="text-muted">Patrons <span className="text-foreground">+{e.recentPatrons}</span></span>
-                  <span className="text-muted">Acts <span className="text-foreground">{e.recentActivity}</span></span>
+                  <span className="text-muted">{t("leaderboard.mobile.rev7d")} <span className="text-foreground">${e.recentRevenue.toFixed(2)}</span></span>
+                  <span className="text-muted">{t("leaderboard.mobile.patrons")} <span className="text-foreground">+{e.recentPatrons}</span></span>
+                  <span className="text-muted">{t("leaderboard.mobile.acts")} <span className="text-foreground">{e.recentActivity}</span></span>
                 </div>
               </div>
             ))}
           </div>
           <div className="hidden sm:block overflow-x-auto">
             <table className="w-full text-sm">
-              <caption className="sr-only">Trending</caption>
+              <caption className="sr-only">{t("leaderboard.tabs.trending")}</caption>
               <thead>
                 <tr className="text-muted text-left text-xs uppercase tracking-wider">
-                  <th scope="col" className="pb-4 pr-6 font-medium w-12">#</th>
-                  <th scope="col" className="pb-4 pr-6 font-medium">Name</th>
-                  <th scope="col" className="pb-4 pr-6 font-medium hidden md:table-cell">Category</th>
-                  <th scope="col" className="pb-4 pr-6 font-medium text-right">7d Revenue</th>
-                  <th scope="col" className="pb-4 pr-6 font-medium text-right hidden md:table-cell">New Patrons</th>
-                  <th scope="col" className="pb-4 pr-6 font-medium text-right hidden md:table-cell">7d Activity</th>
-                  <th scope="col" className="pb-4 font-medium text-right">Mitos Price</th>
+                  <th scope="col" className="pb-4 pr-6 font-medium w-12">{t("leaderboard.columns.rank")}</th>
+                  <th scope="col" className="pb-4 pr-6 font-medium">{t("leaderboard.columns.name")}</th>
+                  <th scope="col" className="pb-4 pr-6 font-medium hidden md:table-cell">{t("leaderboard.columns.category")}</th>
+                  <th scope="col" className="pb-4 pr-6 font-medium text-right">{t("leaderboard.columns.revenue7d")}</th>
+                  <th scope="col" className="pb-4 pr-6 font-medium text-right hidden md:table-cell">{t("leaderboard.columns.newPatrons")}</th>
+                  <th scope="col" className="pb-4 pr-6 font-medium text-right hidden md:table-cell">{t("leaderboard.columns.activity7d")}</th>
+                  <th scope="col" className="pb-4 font-medium text-right">{t("leaderboard.columns.mitosPrice")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -394,6 +444,7 @@ export function LeaderboardClient({ topPatrons, topAgents, trending }: Props) {
             </table>
           </div>
         </>
+        )
       )}
     </div>
   );

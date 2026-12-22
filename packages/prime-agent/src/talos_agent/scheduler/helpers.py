@@ -17,7 +17,14 @@ logger = logging.getLogger(__name__)
 
 
 def _is_stellar_public_key(value: object) -> bool:
-    return isinstance(value, str) and value.startswith("G") and len(value) == 56
+    if not isinstance(value, str):
+        return False
+    try:
+        from stellar_sdk import StrKey
+
+        return StrKey.is_valid_ed25519_public_key(value)
+    except Exception:
+        return False
 
 
 async def run_dividend_distribution(

@@ -26,6 +26,7 @@ from talos_agent.mcp_server import (
     INTERNAL_ERROR,
     INVALID_PARAMS,
     INVALID_REQUEST,
+    MAX_BATCH_SIZE,
     MAX_LINE_LENGTH,
     METHOD_NOT_FOUND,
     PARSE_ERROR,
@@ -709,3 +710,76 @@ class TestStdioRunLoop:
 
         lines = [json.loads(ln) for ln in stdout.getvalue().strip().splitlines()]
         assert len(lines) == 1
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# JSON-RPC batches
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def _ping(i):
+    return {"jsonrpc": "2.0", "id": i, "method": "ping"}
+
+
+class TestBatch:
+    def test_sync_batch_returns_responses_in_order(self):
+        server = MCPServer(registry=_make_registry([]))
+        resp = server.handle_request([_ping(1), _ping(2)])
+        assert [r["id"] for r in resp] == [1, 2]
+        assert all(r["result"] == {} for r in resp)
+
+    @pytest.mark.asyncio
+    async def test_async_batch_omits_notifications(self):
+        server = MCPServer(registry=_make_registry([]))
+        resp = await server.handle_request_async(
+            [_ping(1), {"jsonrpc": "2.0", "method": "notifications/initialized"}]
+        )
+        assert [r["id"] for r in resp] == [1]
+
+    @pytest.mark.asyncio
+    async def test_notification_only_batch_returns_none(self):
+        server = MCPServer(registry=_make_registry([]))
+        note = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        assert await server.handle_request_async([note]) is None
+        assert server.handle_request([note]) is None
+
+    @pytest.mark.asyncio
+    async def test_empty_batch_is_invalid_request(self):
+        server = MCPServer(registry=_make_registry([]))
+        for resp in (server.handle_request([]), await server.handle_request_async([])):
+            assert resp["id"] is None
+            assert resp["error"]["code"] == INVALID_REQUEST
+
+    @pytest.mark.asyncio
+    async def test_batch_size_is_capped(self):
+        server = MCPServer(registry=_make_registry([]))
+        at_limit = [_ping(i) for i in range(MAX_BATCH_SIZE)]
+        assert len(await server.handle_request_async(at_limit)) == MAX_BATCH_SIZE
+        over = at_limit + [_ping(MAX_BATCH_SIZE)]
+        for resp in (
+            server.handle_request(over),
+            await server.handle_request_async(over),
+        ):
+            assert resp["error"]["code"] == INVALID_REQUEST
+
+    @pytest.mark.asyncio
+    async def test_invalid_entry_gets_its_own_error(self):
+        server = MCPServer(registry=_make_registry([]))
+        resp = await server.handle_request_async(
+            [_ping(1), {"jsonrpc": "2.0", "id": 2}]
+        )
+        assert resp[0]["result"] == {}
+        assert resp[1]["id"] == 2
+        assert resp[1]["error"]["code"] == INVALID_REQUEST
+
+    @pytest.mark.asyncio
+    async def test_stdio_writes_batch_response_as_one_array(self):
+        server = MCPServer(registry=_make_registry([]))
+        stdin = io.StringIO(json.dumps([_ping(1), _ping(2)]) + "\n")
+        stdout = io.StringIO()
+
+        await run_stdio(server, stdin=stdin, stdout=stdout)
+
+        lines = stdout.getvalue().strip().splitlines()
+        assert len(lines) == 1
+        assert [r["id"] for r in json.loads(lines[0])] == [1, 2]
