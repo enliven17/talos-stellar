@@ -1,10 +1,13 @@
 """Shared retry helpers for external HTTP and LLM calls.
 
-Transient failures (network timeouts, 429/502/503/504) automatically retry
-with exponential backoff plus jitter before propagating. For 429 and 503
-responses that include a valid ``Retry-After`` header (delay-seconds or
-HTTP-date), the wait honors the provider's value clamped to ``WAIT_MAX``,
-falling back to exponential jitter when the header is missing or malformed.
+Transient failures (network timeouts, connection-establishment errors,
+429/502/503/504) automatically retry with exponential backoff plus jitter
+before propagating. Other transport errors that may occur after request
+transmission are not retried because the operation's outcome can be ambiguous.
+For 429 and 503 responses that include a valid ``Retry-After`` header
+(delay-seconds or HTTP-date), the wait honors the provider's value clamped to
+``WAIT_MAX``, falling back to exponential jitter when the header is missing or
+malformed.
 Without this, every agent cycle pays full price for a single hiccup.
 
 Circuit Breaker Integration
@@ -146,7 +149,15 @@ def _extract_safe_exception_summary(exc: BaseException) -> str | None:
 
 
 def _is_retryable(exc: BaseException) -> bool:
-    if isinstance(exc, (RetryableHTTPError, httpx.TimeoutException)):
+    if isinstance(
+        exc,
+        (
+            RetryableHTTPError,
+            httpx.TimeoutException,
+            httpx.ConnectError,
+            httpx.ProxyError,
+        ),
+    ):
         return True
     # openai SDK errors — imported lazily so http.py doesn't hard-require openai.
     try:
@@ -344,7 +355,9 @@ async def request_with_retry(
     Parameters
     ----------
     send:
-        Async callable that returns an httpx.Response.
+        Async callable that returns an httpx.Response. Retries timeouts and
+        connection-establishment failures, but not transport errors such as
+        read/write failures that may follow request transmission.
     provider:
         Optional provider name for circuit-breaker gating (e.g.
         ``"groq"``, ``"talos_web_api"``, ``"discord"``).  When set,
@@ -363,6 +376,8 @@ async def request_with_retry(
         After MAX_ATTEMPTS retryable failures.
     httpx.TimeoutException
         After MAX_ATTEMPTS timeouts.
+    httpx.ConnectError or httpx.ProxyError
+        After MAX_ATTEMPTS connection-establishment failures.
 
     Non-retryable responses (including other 4xx/5xx) are returned
     so callers can inspect status_code as before.
@@ -406,8 +421,9 @@ async def call_with_retry(
     """Retry an arbitrary awaitable on transient external failures.
 
     Used for SDK calls (OpenAI/Groq) where the caller doesn't see the
-    raw httpx.Response. Retries on httpx.TimeoutException plus openai
-    SDK exceptions matching {429, 502, 503, 504} or connection/timeout.
+    raw httpx.Response. Retries on timeout and connection-establishment
+    errors plus openai SDK exceptions matching {429, 502, 503, 504} or
+    connection/timeout.
 
     Parameters
     ----------

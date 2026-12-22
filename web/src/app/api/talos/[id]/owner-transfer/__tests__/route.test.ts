@@ -92,7 +92,7 @@ describe("GET /api/talos/[id]/owner-transfer", () => {
     expect(Array.isArray(body.affectedPermissions)).toBe(true);
     expect(body.affectedPermissions.length).toBeGreaterThan(0);
     expect(body.pendingObligations.pendingJobs).toBe(2);
-    expect(body.pendingObligations.undistributedRevenueUSDC).toBeCloseTo(20, 4);
+    expect(body.pendingObligations.undistributedRevenueUSDC).toBe("20");
     expect(body.pendingObligations.activePatronCount).toBe(5);
     expect(typeof body.previewedAt).toBe("string");
   });
@@ -141,6 +141,74 @@ describe("GET /api/talos/[id]/owner-transfer", () => {
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.currentOwner).toBeNull();
+    expect(body.pendingObligations.undistributedRevenueUSDC).toBe("0");
+  });
+
+  it.each([
+    ["0.300000", "0.100000", "0.2"],
+    ["9007199254740993.000001", "0.000001", "9007199254740993"],
+    ["1000000000.0000001", "1000000000.0000000", "0.0000001"],
+  ])(
+    "serializes exact undistributedRevenueUSDC string for %s - %s -> %s",
+    async (revenueTotal, dividendTotal, expected) => {
+      mocks.selectMock
+        .mockReturnValueOnce(makeSelectChain([{ id: "talos_prec", creatorPublicKey: VALID_OWNER, retiredAt: null }]))
+        .mockReturnValueOnce(makeSelectChain([{ count: 1 }]))
+        .mockReturnValueOnce(makeSelectChain([{ total: revenueTotal }]))
+        .mockReturnValueOnce(makeSelectChain([{ total: dividendTotal }]))
+        .mockReturnValueOnce(makeSelectChain([{ count: 2 }]));
+
+      const { GET } = await import("../route");
+      const res = await GET(makeGetRequest("talos_prec"), {
+        params: Promise.resolve({ id: "talos_prec" }),
+      });
+
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(typeof body.pendingObligations.undistributedRevenueUSDC).toBe("string");
+      expect(body.pendingObligations.undistributedRevenueUSDC).toBe(expected);
+    },
+  );
+
+  it("clamps undistributedRevenueUSDC to \"0\" when dividends exceed revenue", async () => {
+    mocks.selectMock
+      .mockReturnValueOnce(makeSelectChain([{ id: "talos_over", creatorPublicKey: VALID_OWNER, retiredAt: null }]))
+      .mockReturnValueOnce(makeSelectChain([{ count: 0 }]))
+      .mockReturnValueOnce(makeSelectChain([{ total: "10.000000" }]))
+      .mockReturnValueOnce(makeSelectChain([{ total: "25.000000" }]))
+      .mockReturnValueOnce(makeSelectChain([{ count: 1 }]));
+
+    const { GET } = await import("../route");
+    const res = await GET(makeGetRequest("talos_over"), {
+      params: Promise.resolve({ id: "talos_over" }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.pendingObligations.undistributedRevenueUSDC).toBe("0");
+  });
+
+  it("fails closed with 500 when aggregated amounts cannot be parsed as exact USDC decimals", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      mocks.selectMock
+        .mockReturnValueOnce(makeSelectChain([{ id: "talos_bad", creatorPublicKey: VALID_OWNER, retiredAt: null }]))
+        .mockReturnValueOnce(makeSelectChain([{ count: 0 }]))
+        .mockReturnValueOnce(makeSelectChain([{ total: "1e5" }]))
+        .mockReturnValueOnce(makeSelectChain([{ total: "0" }]))
+        .mockReturnValueOnce(makeSelectChain([{ count: 0 }]));
+
+      const { GET } = await import("../route");
+      const res = await GET(makeGetRequest("talos_bad"), {
+        params: Promise.resolve({ id: "talos_bad" }),
+      });
+
+      expect(res.status).toBe(500);
+      const body = await res.json();
+      expect(body).toEqual({ error: "Internal server error" });
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });
 
