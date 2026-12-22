@@ -1,10 +1,14 @@
+import { getClientIp } from "@/lib/client-ip";
 import { withRequestId } from "@/lib/with-request-id";
 import { NextRequest } from "next/server";
 import { db } from "@/db";
-import { tlsTalos, tlsApiAuditLogs } from "@/db/schema";
-import { eq } from "drizzle-orm";
+import { tlsTalos, tlsApiAuditLogs, tlsApiKeys } from "@/db/schema";
+import { and, eq } from "drizzle-orm";
 import { randomBytes } from "crypto";
+import { hashApiKey } from "@/lib/auth";
 import { regenerateKeySchema, parseBody } from "@/lib/schemas";
+
+const REGENERATED_KEY_NAME = "Regenerated Key";
 
 // POST /api/talos/:id/regenerate-key — Regenerate API key (invalidates old key)
 // Requires Stellar ED25519 signature proof of wallet ownership.
@@ -59,19 +63,37 @@ async function _POST(
     }
 
     const newApiKey = `tlk_${randomBytes(24).toString("hex")}`;
+    const newApiKeyHash = hashApiKey(newApiKey);
 
-    // Atomic transaction: invalidate old key, set new key, write audit log
+    // Atomic transaction: revoke previous regenerated key, clear legacy plaintext column,
+    // store only the hash, and write audit log.
     await db.transaction(async (tx) => {
       await tx
+        .update(tlsApiKeys)
+        .set({ status: "revoked" })
+        .where(
+          and(
+            eq(tlsApiKeys.talosId, id),
+            eq(tlsApiKeys.status, "active"),
+            eq(tlsApiKeys.name, REGENERATED_KEY_NAME),
+          ),
+        );
+
+      await tx
         .update(tlsTalos)
-        .set({ apiKey: newApiKey })
+        .set({ apiKey: null })
         .where(eq(tlsTalos.id, id));
 
+      await tx.insert(tlsApiKeys).values({
+        talosId: id,
+        name: REGENERATED_KEY_NAME,
+        keyHash: newApiKeyHash,
+        scopes: ["admin"],
+        status: "active",
+      });
+
       // Write audit log (never log key material)
-      const ip =
-        request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-        request.headers.get("x-real-ip") ??
-        null;
+      const ip = getClientIp(request);
 
       await tx.insert(tlsApiAuditLogs).values({
         talosId: id,

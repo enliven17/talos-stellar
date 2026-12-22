@@ -1,4 +1,3 @@
-
 import { Keypair } from "@stellar/stellar-sdk";
 import { describe, expect, it, vi } from "vitest";
 import signingVectors from "./fixtures/request-signing-vectors.json" with { type: "json" };
@@ -41,58 +40,30 @@ describe("request canonicalization", () => {
     expect(signingVectors.format).toBe("talos-request-signing-vectors");
     expect(signingVectors.version).toBe(REQUEST_SIGNATURE_VERSION);
   });
-
   for (const vector of signingVectors.vectors) {
     it(`matches the published ${vector.name} byte vector`, async () => {
       const bytes = await canonicalizeRequest(vector.request);
-      expect(Array.from(bytes)).toEqual(
-        Array.from(new TextEncoder().encode(vector.canonical)),
-      );
+      expect(Array.from(bytes)).toEqual(Array.from(new TextEncoder().encode(vector.canonical)));
     });
   }
 
   it("rejects line breaks and credential-bearing request URLs", async () => {
-    const valid = {
-      method: "GET",
-      url: "https://example.test/",
-      timestamp: "now",
-      nonce: "n",
-    };
-
-    await expect(canonicalizeRequest(undefined as never)).rejects.toMatchObject({
-      code: "INVALID_INPUT",
-    });
-
+    const valid = { method: "GET", url: "https://example.test/", timestamp: "now", nonce: "n" };
+    await expect(canonicalizeRequest(undefined as never)).rejects.toMatchObject({ code: "INVALID_INPUT" });
     const injectedNonce = { ...valid, nonce: ["n", "forged"].join("\n") };
-    const injectedTimestamp = {
-      ...valid,
-      timestamp: ["now", "forged"].join("\r\n"),
-    };
-    const credentialUrl = {
-      ...valid,
-      url: "https://user:pass@example.test/",
-    };
-
-    await expect(canonicalizeRequest(injectedNonce)).rejects.toMatchObject({
-      code: "INVALID_INPUT",
-    });
-    await expect(canonicalizeRequest(injectedTimestamp)).rejects.toMatchObject({
-      code: "INVALID_INPUT",
-    });
-    await expect(canonicalizeRequest(credentialUrl)).rejects.toMatchObject({
-      code: "INVALID_INPUT",
-    });
+    const injectedTimestamp = { ...valid, timestamp: ["now", "forged"].join("\r\n") };
+    const credentialUrl = { ...valid, url: "https://user:pass@example.test/" };
+    await expect(canonicalizeRequest(injectedNonce)).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    await expect(canonicalizeRequest(injectedTimestamp)).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    await expect(canonicalizeRequest(credentialUrl)).rejects.toMatchObject({ code: "INVALID_INPUT" });
   });
 
   it("uses the browser Web API path without Node Buffer", async () => {
     const vector = signingVectors.vectors[1];
-
     vi.stubGlobal("Buffer", undefined);
     try {
       const bytes = await canonicalizeRequest(vector.request);
-      expect(Array.from(bytes)).toEqual(
-        Array.from(new TextEncoder().encode(vector.canonical)),
-      );
+      expect(Array.from(bytes)).toEqual(Array.from(new TextEncoder().encode(vector.canonical)));
     } finally {
       vi.unstubAllGlobals();
     }
@@ -100,7 +71,6 @@ describe("request canonicalization", () => {
 
   it("rejects non-replayable bodies", async () => {
     const stream = new ReadableStream();
-
     await expect(
       canonicalizeRequest({
         method: "POST",
@@ -115,19 +85,13 @@ describe("request canonicalization", () => {
 
 describe("SigningController", () => {
   it("detects capabilities without leaking provider failures", async () => {
-    await expect(
-      detectSignerCapability(signer(), "http-request-v1"),
-    ).resolves.toBe(true);
-
-    await expect(
-      detectSignerCapability(signer(), "talos-payment-v1"),
-    ).resolves.toBe(false);
+    await expect(detectSignerCapability(signer(), "http-request-v1")).resolves.toBe(true);
+    await expect(detectSignerCapability(signer(), "talos-payment-v1")).resolves.toBe(false);
   });
 
   it("bounds concurrency and rejects queue saturation", async () => {
     let release!: () => void;
     const blocked = new Promise<void>((resolve) => (release = resolve));
-
     const controller = new SigningController(
       signer(async () => {
         await blocked;
@@ -135,98 +99,51 @@ describe("SigningController", () => {
       }),
       { maxConcurrent: 1, maxQueue: 1 },
     );
-
-    const payload = {
-      kind: "http-request-v1",
-      bytes: new Uint8Array(),
-    } as const;
-
+    const payload = { kind: "http-request-v1", bytes: new Uint8Array() } as const;
     const first = controller.sign(payload);
     const second = controller.sign(payload);
-
-    await expect(controller.sign(payload)).rejects.toMatchObject({
-      code: "SATURATED",
-    });
-
+    await expect(controller.sign(payload)).rejects.toMatchObject({ code: "SATURATED" });
     release();
-
     await expect(Promise.all([first, second])).resolves.toHaveLength(2);
   });
 
   it("maps timeout and cancellation to deterministic typed errors", async () => {
     const never = signer(() => new Promise(() => undefined));
     const controller = new SigningController(never, { timeoutMs: 5 });
-
     await expect(
-      controller.sign({
-        kind: "http-request-v1",
-        bytes: new Uint8Array(),
-      }),
-    ).rejects.toMatchObject({
-      code: "TIMEOUT",
-      retryable: true,
-    });
+      controller.sign({ kind: "http-request-v1", bytes: new Uint8Array() }),
+    ).rejects.toMatchObject({ code: "TIMEOUT", retryable: true });
 
     const abort = new AbortController();
     abort.abort();
-
     await expect(
       controller.sign(
-        {
-          kind: "http-request-v1",
-          bytes: new Uint8Array(),
-        },
+        { kind: "http-request-v1", bytes: new Uint8Array() },
         { signal: abort.signal },
       ),
-    ).rejects.toMatchObject({
-      code: "CANCELLED",
-      retryable: false,
-    });
+    ).rejects.toMatchObject({ code: "CANCELLED", retryable: false });
   });
 
   it("normalizes provider failures and validates results", async () => {
-    const failed = new SigningController(
-      signer(async () => {
-        throw new Error("secret detail");
-      }),
-    );
-
+    const failed = new SigningController(signer(async () => { throw new Error("secret detail"); }));
     await expect(
-      failed.sign({
-        kind: "http-request-v1",
-        bytes: new Uint8Array(),
-      }),
-    ).rejects.toMatchObject({
-      code: "SIGNING_FAILED",
-    });
+      failed.sign({ kind: "http-request-v1", bytes: new Uint8Array() }),
+    ).rejects.toMatchObject({ code: "SIGNING_FAILED" });
 
-    const invalid = new SigningController(
-      signer(async () => ({ ...signature, keyId: "" })),
-    );
-
+    const invalid = new SigningController(signer(async () => ({ ...signature, keyId: "" })));
     await expect(
-      invalid.sign({
-        kind: "http-request-v1",
-        bytes: new Uint8Array(),
-      }),
-    ).rejects.toMatchObject({
-      code: "INVALID_RESULT",
-    });
+      invalid.sign({ kind: "http-request-v1", bytes: new Uint8Array() }),
+    ).rejects.toMatchObject({ code: "INVALID_RESULT" });
   });
 });
 
 describe("TalosClient signer integration", () => {
   it("signs the real fetch boundary when explicitly configured", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => ({ id: "1" }),
-      }),
-    );
-
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "1" }),
+    }));
     const sign = vi.fn<RequestSigner["sign"]>(async () => signature);
-
     const client = new TalosClient({
       baseUrl: "https://example.test",
       apiKey: "private-api-key",
@@ -236,10 +153,8 @@ describe("TalosClient signer integration", () => {
     await client.getTalos("1");
 
     expect(sign).toHaveBeenCalledOnce();
-
     const canonical = new TextDecoder().decode(sign.mock.calls[0][0].bytes);
     expect(canonical).not.toContain("private-api-key");
-
     expect(fetch).toHaveBeenCalledWith(
       "https://example.test/api/talos/1",
       expect.objectContaining({
@@ -252,21 +167,12 @@ describe("TalosClient signer integration", () => {
   });
 
   it("preserves unsigned legacy requests when no signer is configured", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => ({ id: "1" }),
-      }),
-    );
-
-    await new TalosClient({
-      baseUrl: "https://example.test",
-    }).getTalos("1");
-
-    const headers = vi.mocked(fetch).mock.calls[0][1]
-      ?.headers as Record<string, string>;
-
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "1" }),
+    }));
+    await new TalosClient({ baseUrl: "https://example.test" }).getTalos("1");
+    const headers = vi.mocked(fetch).mock.calls[0][1]?.headers as Record<string, string>;
     expect(headers["X-Talos-Signature"]).toBeUndefined();
   });
 });
@@ -281,21 +187,10 @@ describe("signRequestWithWallet", () => {
   };
 
   it("signs the canonical request bytes with the wallet", async () => {
-    const signMessage = vi.fn(async () => ({
-      signature: "AQID",
-      signerAddress: "GWALLET",
-    }));
-
-    const signer = new WalletMessageSigner({
-      keyId: "GWALLET",
-      signMessage,
-    });
-
+    const signMessage = vi.fn(async () => ({ signature: "AQID", signerAddress: "GWALLET" }));
+    const signer = new WalletMessageSigner({ keyId: "GWALLET", signMessage });
     const result = await signRequestWithWallet(signer, request);
-    const expected = new TextDecoder().decode(
-      await canonicalizeRequest(request),
-    );
-
+    const expected = new TextDecoder().decode(await canonicalizeRequest(request));
     expect(signMessage).toHaveBeenCalledWith(expected, expect.anything());
     expect(result.keyId).toBe("GWALLET");
     expect(Array.from(result.signature)).toEqual([1, 2, 3]);
@@ -308,12 +203,7 @@ describe("signRequestWithWallet", () => {
         throw Object.assign(new Error("User rejected"), { code: 4001 });
       },
     });
-
-    await expect(
-      signRequestWithWallet(signer, request),
-    ).rejects.toMatchObject({
-      code: "REJECTED",
-    });
+    await expect(signRequestWithWallet(signer, request)).rejects.toMatchObject({ code: "REJECTED" });
   });
 });
 

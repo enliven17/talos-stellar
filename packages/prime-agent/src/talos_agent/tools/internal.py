@@ -18,21 +18,21 @@ _settings: Settings = None  # type: ignore[assignment]
 
 def _content_history_max_limit() -> int:
     """Resolve the configured hard cap, falling back to a safe default."""
-    if _settings is not None:
-        try:
-            return int(_settings.content_history_max_limit)
-        except (AttributeError, TypeError, ValueError):
-            pass
+    settings = _deps().settings
+    value = getattr(settings, "content_history_max_limit", None)
+    # Only trust a real positive int (a mocked settings object coerces to 1).
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
     return 50
 
 
 def _research_notes_max_bytes() -> int:
     """Resolve the configured note size budget, falling back to a safe default."""
-    if _settings is not None:
-        try:
-            return int(_settings.research_notes_max_bytes)
-        except (AttributeError, TypeError, ValueError):
-            pass
+    settings = _deps().settings
+    value = getattr(settings, "research_notes_max_bytes", None)
+    # Only trust a real positive int (a mocked settings object coerces to 1).
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
     return 4096
 
 
@@ -62,7 +62,8 @@ def _truncate_notes(notes: str, max_bytes: int) -> str:
         # Shrink truncated so marker fits.
         budget = max_bytes - len(marker.encode("utf-8"))
         if budget < 0:
-            return marker
+            # Budget too small for the marker: keep the byte cap, drop the marker.
+            return truncated
         truncated = encoded[:budget].decode("utf-8", errors="ignore")
     return truncated + marker
 
@@ -74,8 +75,16 @@ def _deps():
 
 @tool("get_content_history", "Get recent content history to avoid duplicate posts")
 async def get_content_history(limit: int = 10) -> dict:
-    rows = _deps().db.get_recent_content(limit)
-    return {"history": rows}
+    max_limit = _content_history_max_limit()
+    clamped = _clamp_limit(limit, max_limit)
+    rows = _deps().db.get_recent_content(clamped)
+    return {
+        "history": rows,
+        "limit_requested": limit,
+        "limit_applied": clamped,
+        "limit_clamped": limit != clamped,
+        "max_limit": max_limit,
+    }
 
 
 @tool("get_schedule_status", "Get today's activity counts and last run times")
@@ -90,8 +99,18 @@ async def get_schedule_status() -> dict:
 
 @tool("save_research_notes", "Save research findings to local DB for future reference")
 async def save_research_notes(notes: str, channel: str = "research") -> dict:
-    _deps().db.add_activity("research", notes, channel)
-    return {"status": "saved"}
+    max_bytes = _research_notes_max_bytes()
+    original_len = len(notes.encode("utf-8")) if isinstance(notes, str) else 0
+    truncated = _truncate_notes(notes, max_bytes)
+    was_truncated = len(truncated.encode("utf-8")) != original_len or truncated != notes
+    _deps().db.add_activity("research", truncated, channel)
+    return {
+        "status": "saved",
+        "truncated": was_truncated,
+        "original_bytes": original_len,
+        "stored_bytes": len(truncated.encode("utf-8")),
+        "max_bytes": max_bytes,
+    }
 
 
 @tool("get_active_playbook", "Get the currently active GTM playbook strategy")

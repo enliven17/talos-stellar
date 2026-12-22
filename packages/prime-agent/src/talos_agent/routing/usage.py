@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Callable
 
 from talos_agent.routing.provider import ProviderRegistry
 
@@ -97,11 +98,36 @@ class BudgetConfig:
     """Time window for the budget (``None`` = all-time)."""
 
 
+DEFAULT_MAX_RECORDS: int = 10_000
+
+
 class UsageTracker:
     """Tracks token and cost usage per provider.
 
     Records usage after each provider call and provides aggregated
-    snapshots for telemetry and budget-aware routing.
+    snapshots for telemetry and budget-aware routing.  In-memory records
+    are bounded by ``max_records`` and, when a retention window is
+    configured (via ``max_window_seconds`` or ``budgets``), records older
+    than the longest configured budget window are evicted automatically.
+
+    Parameters
+    ----------
+    registry:
+        Provider registry used for cost estimation.
+    persist_callback:
+        Optional synchronous callback invoked with each newly recorded
+        :class:`UsageRecord`.
+    max_records:
+        Maximum number of records retained in memory (default:
+        :data:`DEFAULT_MAX_RECORDS`).  Must be positive.
+    max_window_seconds:
+        Optional retention window in seconds.  Records older than this
+        window are evicted.  Must be positive when provided.
+    budgets:
+        Optional sequence of :class:`BudgetConfig` instances.  When
+        provided, the longest non-``None`` ``window_seconds`` across
+        ``budgets`` (and ``max_window_seconds``, if also set) determines
+        the retention window.
 
     Usage
     -----
@@ -117,10 +143,50 @@ class UsageTracker:
         registry: ProviderRegistry,
         *,
         persist_callback: Callable[[UsageRecord], None] | None = None,
+        max_records: int = DEFAULT_MAX_RECORDS,
+        max_window_seconds: float | None = None,
+        budgets: Sequence[BudgetConfig] | None = None,
     ) -> None:
+        if max_records <= 0:
+            raise ValueError("max_records must be positive")
+
+        windows: list[float] = []
+        if max_window_seconds is not None:
+            if max_window_seconds <= 0:
+                raise ValueError("max_window_seconds must be positive")
+            windows.append(max_window_seconds)
+
+        if budgets is not None:
+            for budget in budgets:
+                if budget.window_seconds is not None:
+                    if budget.window_seconds <= 0:
+                        raise ValueError("budget window_seconds must be positive")
+                    windows.append(budget.window_seconds)
+
         self._registry = registry
         self._persist_callback = persist_callback
-        self._records: list[UsageRecord] = []
+        self._max_records = max_records
+        self._max_window_seconds: float | None = max(windows) if windows else None
+        self._records: deque[UsageRecord] = deque()
+        self._total_prompt_tokens: int = 0
+        self._total_completion_tokens: int = 0
+        self._total_cost_usd: Decimal = Decimal("0")
+        self._provider_totals: dict[str, dict[str, object]] = {}
+
+    @property
+    def max_records(self) -> int:
+        """Maximum number of usage records retained in memory."""
+        return self._max_records
+
+    @property
+    def max_window_seconds(self) -> float | None:
+        """Longest configured retention window in seconds, or ``None``."""
+        return self._max_window_seconds
+
+    @property
+    def record_count(self) -> int:
+        """Current number of usage records retained in memory."""
+        return len(self._records)
 
     # ── Recording ─────────────────────────────────────────────────────────
 
@@ -156,11 +222,16 @@ class UsageTracker:
 
         # Calculate cost
         try:
-            cost = self._registry.get_cost_estimate(provider_name, prompt_tokens, completion_tokens)
+            cost = self._registry.get_cost_estimate(
+                provider_name, prompt_tokens, completion_tokens
+            )
         except KeyError:
             cost = Decimal("0")
-            logger.debug("Cannot calculate cost for unknown provider '%s'", provider_name)
+            logger.debug(
+                "Cannot calculate cost for unknown provider '%s'", provider_name
+            )
 
+        now = time.time()
         record = UsageRecord(
             provider_name=provider_name,
             model=model,
@@ -168,19 +239,102 @@ class UsageTracker:
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
             cost_usd=cost,
-            timestamp=time.time(),
+            timestamp=now,
             success=success,
         )
 
         self._records.append(record)
+        self._add_to_totals(record)
+        self._evict(now=now)
 
         if self._persist_callback:
             try:
                 self._persist_callback(record)
             except Exception:
-                logger.exception("Usage persistence callback failed for %s/%s", provider_name, model)
+                logger.exception(
+                    "Usage persistence callback failed for %s/%s", provider_name, model
+                )
 
         return record
+
+    # ── Eviction & incremental totals ─────────────────────────────────────
+
+    def _add_to_totals(self, record: UsageRecord) -> None:
+        """Increment running totals for a newly appended record."""
+        self._total_prompt_tokens += record.prompt_tokens
+        self._total_completion_tokens += record.completion_tokens
+        self._total_cost_usd += record.cost_usd
+
+        prov = record.provider_name
+        pt = self._provider_totals.get(prov)
+        if pt is None:
+            pt = {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "cost_usd": Decimal("0"),
+                "request_count": 0,
+                "success_count": 0,
+                "failure_count": 0,
+            }
+            self._provider_totals[prov] = pt
+
+        pt["prompt_tokens"] = int(pt["prompt_tokens"]) + record.prompt_tokens
+        pt["completion_tokens"] = (
+            int(pt["completion_tokens"]) + record.completion_tokens
+        )
+        pt["total_tokens"] = int(pt["total_tokens"]) + record.total_tokens
+        pt["cost_usd"] = Decimal(str(pt["cost_usd"])) + record.cost_usd
+        pt["request_count"] = int(pt["request_count"]) + 1
+        if record.success:
+            pt["success_count"] = int(pt["success_count"]) + 1
+        else:
+            pt["failure_count"] = int(pt["failure_count"]) + 1
+
+    def _remove_from_totals(self, record: UsageRecord) -> None:
+        """Decrement running totals for an evicted record."""
+        self._total_prompt_tokens -= record.prompt_tokens
+        self._total_completion_tokens -= record.completion_tokens
+        self._total_cost_usd -= record.cost_usd
+
+        prov = record.provider_name
+        pt = self._provider_totals.get(prov)
+        if pt is None:
+            return
+
+        remaining = int(pt["request_count"]) - 1
+        if remaining <= 0:
+            del self._provider_totals[prov]
+            return
+
+        pt["prompt_tokens"] = int(pt["prompt_tokens"]) - record.prompt_tokens
+        pt["completion_tokens"] = (
+            int(pt["completion_tokens"]) - record.completion_tokens
+        )
+        pt["total_tokens"] = int(pt["total_tokens"]) - record.total_tokens
+        pt["cost_usd"] = Decimal(str(pt["cost_usd"])) - record.cost_usd
+        pt["request_count"] = remaining
+        if record.success:
+            pt["success_count"] = int(pt["success_count"]) - 1
+        else:
+            pt["failure_count"] = int(pt["failure_count"]) - 1
+
+    def _evict(self, now: float | None = None) -> int:
+        """Evict expired records and enforce ``max_records`` cap."""
+        evicted = 0
+        if self._max_window_seconds is not None:
+            cutoff = (time.time() if now is None else now) - self._max_window_seconds
+            while self._records and self._records[0].timestamp < cutoff:
+                old = self._records.popleft()
+                self._remove_from_totals(old)
+                evicted += 1
+
+        while len(self._records) > self._max_records:
+            old = self._records.popleft()
+            self._remove_from_totals(old)
+            evicted += 1
+
+        return evicted
 
     # ── Aggregation ───────────────────────────────────────────────────────
 
@@ -191,24 +345,41 @@ class UsageTracker:
         ----------
         window_seconds:
             If set, only include records within the last N seconds.
-            ``None`` includes all records.
+            ``None`` includes all retained records.
 
         Returns
         -------
         UsageSnapshot
             Aggregated usage data.
         """
-        records = self._records
-        if window_seconds is not None:
-            cutoff = time.time() - window_seconds
-            records = [r for r in records if r.timestamp >= cutoff]
+        now = time.time()
+        self._evict(now=now)
 
+        if window_seconds is None or (
+            self._max_window_seconds is not None
+            and window_seconds >= self._max_window_seconds
+        ):
+            return UsageSnapshot(
+                provider_totals={
+                    prov: dict(stats) for prov, stats in self._provider_totals.items()
+                },
+                total_prompt_tokens=self._total_prompt_tokens,
+                total_completion_tokens=self._total_completion_tokens,
+                total_cost_usd=self._total_cost_usd,
+                record_count=len(self._records),
+            )
+
+        cutoff = now - window_seconds
         provider_totals: dict[str, dict[str, object]] = {}
         total_prompt = 0
         total_completion = 0
         total_cost = Decimal("0")
+        record_count = 0
 
-        for record in records:
+        for record in reversed(self._records):
+            if record.timestamp < cutoff:
+                break
+            record_count += 1
             total_prompt += record.prompt_tokens
             total_completion += record.completion_tokens
             total_cost += record.cost_usd
@@ -226,7 +397,9 @@ class UsageTracker:
                 }
             pt = provider_totals[prov]
             pt["prompt_tokens"] = int(pt["prompt_tokens"]) + record.prompt_tokens
-            pt["completion_tokens"] = int(pt["completion_tokens"]) + record.completion_tokens
+            pt["completion_tokens"] = (
+                int(pt["completion_tokens"]) + record.completion_tokens
+            )
             pt["total_tokens"] = int(pt["total_tokens"]) + record.total_tokens
             pt["cost_usd"] = Decimal(str(pt["cost_usd"])) + record.cost_usd
             pt["request_count"] = int(pt["request_count"]) + 1
@@ -240,7 +413,7 @@ class UsageTracker:
             total_prompt_tokens=total_prompt,
             total_completion_tokens=total_completion,
             total_cost_usd=total_cost,
-            record_count=len(records),
+            record_count=record_count,
         )
 
     def provider_usage(self, provider_name: str) -> dict[str, object]:
@@ -280,7 +453,9 @@ class UsageTracker:
             total_requests = int(prov_usage.get("request_count", 0))
         else:
             total_cost = snapshot.total_cost_usd
-            total_tokens = snapshot.total_prompt_tokens + snapshot.total_completion_tokens
+            total_tokens = (
+                snapshot.total_prompt_tokens + snapshot.total_completion_tokens
+            )
             total_requests = snapshot.record_count
 
         if config.max_cost_usd is not None and total_cost >= config.max_cost_usd:
@@ -292,7 +467,10 @@ class UsageTracker:
             )
             return False
 
-        if config.max_total_tokens is not None and total_tokens >= config.max_total_tokens:
+        if (
+            config.max_total_tokens is not None
+            and total_tokens >= config.max_total_tokens
+        ):
             logger.warning(
                 "Budget exceeded: tokens %d >= %d (provider=%s)",
                 total_tokens,
@@ -315,11 +493,16 @@ class UsageTracker:
     def clear(self) -> None:
         """Clear all recorded usage data."""
         self._records.clear()
+        self._total_prompt_tokens = 0
+        self._total_completion_tokens = 0
+        self._total_cost_usd = Decimal("0")
+        self._provider_totals.clear()
         logger.debug("Usage tracker cleared")
 
 
 __all__ = [
     "BudgetConfig",
+    "DEFAULT_MAX_RECORDS",
     "UsageRecord",
     "UsageSnapshot",
     "UsageTracker",

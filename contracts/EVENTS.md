@@ -1,7 +1,7 @@
 # Talos Contract Event Indexing Specification
 
-**Spec version:** 1.3.0
-**Applies to:** talos_registry, talos_governance, talos_name_service, talos_dividends
+**Spec version:** 1.4.0
+**Applies to:** talos_registry, talos_governance, talos_name_service, talos_dividends, the `pause_control` and `admin_controls` primitives, and the shared `storage_migration` primitive
 
 ## 1. Event envelope
 
@@ -70,11 +70,13 @@ is idempotent per cursor (see §4).
 | (`tl_cfg`,) | (old_min_delay: u64, new_min_delay: u64, grace_period: u64) | timelock config changed |
 
 ### talos_governance
+Governance action proposals store a domain-separated digest of their canonical action at creation. Execution recomputes and checks this digest before dispatch. Successful execution emits `act_rcpt`; existing proposal and action event shapes stay unchanged.
 | topics | data |
 |---|---|
 | (`prop_crt`, proposal_id: u32) | (talos_id: u32, proposer: Address) |
 | (`vote`, proposal_id: u32) | (voter: Address, choice: VoteChoice, weight: i128) |
 | (`prop_stat`, proposal_id: u32) | status: ProposalStatus |
+| (`act_rcpt`, proposal_id: u64) | (namespace: String, action_digest: BytesN<32>, executed_at: u64) | immutable action execution receipt |
 | (`qrm_rchd`, proposal_id: u32) | (proposal_id: u32, votes_cast: i128, quorum_threshold: i128, approval_bps: i128) |
 | (`cfg_upd`,) | (old_quorum_threshold: i128, new_quorum_threshold: i128, old_consensus_threshold: i128, new_consensus_threshold: i128, old_voting_period_ledgers: u32, new_voting_period_ledgers: u32, old_pulse_token_address: Address, new_pulse_token_address: Address) |
 | (`dlg_chg`, delegator: Address) | (delegatee: Option<Address>) |
@@ -89,19 +91,46 @@ is idempotent per cursor (see §4).
 
 `qrm_rchd` is emitted **at most once** per proposal, on the first vote that brings `votes_cast` to or above `quorum_threshold`. A `DataKey::QuorumReached(proposal_id)` sentinel prevents re-emission for subsequent votes.
 
+Execution timelock and delayed cancellation (#1373). These reuse the shared `admin_controls` timelock topics; for governance the `action` slot carries the proposal's canonical action digest:
+
+| topics | data | when |
+|---|---|---|
+| (`tl_cfg`,) | (old_min_delay: u64, new_min_delay: u64, grace_period: u64) | `set_execution_timelock` / `remove_execution_timelock` (`new_min_delay = 0` on removal) |
+| (`tl_sch`, proposal_id: u64) | (action_digest: BytesN<32>, eta: u64, proposer: Address) | `queue_proposal`; followed by `prop_stat` = `Queued` |
+| (`tl_cnl`, proposal_id: u64) | (action_digest: BytesN<32>, canceller: Address) | `cancel_queued_proposal` (admin, before `eta`); followed by `prop_stat` = `Cancelled` |
+
 ### talos_name_service
 | topics | data |
 |---|---|
 | (`name_reg`, talos_id: u32) | (name: String, owner: Address) |
 | (`name_reg2`, talos_id: u32) | (version: u32, name: String, owner: Address) |
+| (`name_trf`, source_talos_id: u32) | (name: String, recipient_talos_id: u32, recipient: Address, expires_at: u64) |
+| (`name_acc`, source_talos_id: u32) | (name: String, recipient_talos_id: u32, recipient: Address) |
+| (`name_cnl`, source_talos_id: u32) | (name: String,) |
 | (`reg_upd`,) | (old_registry: Address, new_registry: Address) |
 | (`tl_sch`/`tl_exec`/`tl_cnl`/`tl_cfg`) | same shape as registry timelock events |
+| (`nm_prp`, proposal_id: u64) | (action_kind: Symbol, subject: Address, actor: Address, recorded_at: u64) |
+| (`nm_acc`, proposal_id: u64) | (action_kind: Symbol, subject: Address, actor: Address, recorded_at: u64) |
+| (`nm_cnl`, proposal_id: u64) | (action_kind: Symbol, subject: Address, actor: Address, recorded_at: u64) |
+| (`nm_exp`, proposal_id: u64) | (action_kind: Symbol, subject: Address, actor: Address, recorded_at: u64) |
 | (`pause_on`, domain: PauseDomain) | (actor: Address, expires_at: u64) |
 | (`pause_off`, domain: PauseDomain) | (actor: Address,) |
 | (`guard_add`,) | (guardian: Address,) |
 | (`guard_rem`,) | (guardian: Address,) |
 | (`name_fee`, talos_id: u32) | (payer: Address, asset: Address, fee: i128) |
 | (`dep_path`,) | (deprecated: String, replacement: String) |
+
+Name transfer proposals expire at `expires_at` (Unix timestamp), seven days
+after proposal. `name_trf` is emitted when a proposal is recorded, `name_acc`
+when the recipient accepts and the name mappings move, and `name_cnl` when
+the source creator cancels.
+
+The `nm_*` events are the bounded name-transfer history: `action_kind` is
+`set_admin` or `set_registry`, `subject` is the transfer target, and
+`actor` is the proposer/canceller. They mirror a bounded on-chain log
+(`transfer_history_len` / `transfer_record_at`), FIFO-capped at
+`MAX_TRANSFER_HISTORY`. Historical agent identifiers (`talos_id`) are never
+mutated by these transfers, so name ownership stays stable across them.
 
 **`pause_on` semantics:**
 - `domain` identifies the paused write path (`NameRegistration`).
@@ -117,6 +146,24 @@ is idempotent per cursor (see §4).
   without removing it from storage; explicit `unpause` removes the record and emits `pause_off`.
 - `pause_off` is only emitted on an explicit admin `unpause` call, not on lazy expiry.
 
+### Shared `pause_control` and `admin_controls`
+
+These helper crates publish events through the calling contract's event stream.
+The domain pause events are distinct from the `pause_on` / `pause_off` events
+used by `talos_name_service`.
+
+| topics | data | meaning |
+|---|---|---|
+| (`dom_paus`, actor: Address) | (domain_id: u32, duration: u64) | domain paused; `duration = 0` is indefinite |
+| (`dom_resm`, actor: Address) | (domain_id: u32,) | domain explicitly unpaused |
+| (`dom_expd`,) | (domain_id: u32,) | domain pause expired at or after its expiry timestamp |
+| (`guard_add`,) | (guardian: Address,) | guardian registered |
+| (`guard_rem`,) | (guardian: Address,) | guardian deregistered |
+
+`dom_expd` is emitted only when `expire_if_elapsed` observes an active pause
+at or beyond its expiry timestamp. These event shapes have typed fixtures and
+round-trip checks in `contracts/indexer_fixtures`.
+
 ### talos_dividends
 | topics | data |
 |---|---|
@@ -128,8 +175,19 @@ is idempotent per cursor (see §4).
 | (`adm_acc`,) | (new_admin: Address,) |
 | (`adm_cnl`,) | (cancelled: Address,) |
 
+### Shared `storage_migration` primitive
+
+These events are emitted by the shared migration helpers through the calling
+contract's event stream.
+
+| topics | data | meaning |
+|---|---|---|
+| (`sch_mig`,) | (from_version: u32, to_version: u32) | migration completed |
+| (`sch_rbk`,) | (from_version: u32, to_version: u32) | schema version rolled back |
+| (`sch_abt`,) | (from_version: u32, to_version: u32) | pending migration step aborted; schema version remains unchanged |
+
 `VoteChoice` is `{ Approve | Reject }`; `ProposalStatus` is
-`{ Active | Approved | Rejected | Executed }`; `PatronRole` is
+`{ Active | Approved | Rejected | Executed | Cancelled | Queued }`; `PatronRole` is
 `{ Creator | Investor | Treasury }`. These enums are `#[contracttype]` and
 additive-only (new variants are appended at the end).
 

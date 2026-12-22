@@ -13,7 +13,10 @@ uv run talos-agent mcp
 
 The server reads from stdin and writes JSON-RPC 2.0 responses to stdout.
 Diagnostic messages go to stderr so they don't interfere with the
-protocol stream.
+protocol stream. Input reads run off the event loop, and each decoded input
+line is limited to 1,048,576 characters including its line terminator. An
+oversized line is discarded and receives a JSON-RPC parse error; the server
+then continues with the next line. EOF shuts the server down cleanly.
 
 ## Allowlist
 
@@ -35,6 +38,7 @@ By default, only read-only / side-effect-free tools are exposed:
 | `check_x_mentions` | Read X mentions |
 | `check_post_performance` | Read post engagement |
 | `poll_service_result` | Poll a purchased service result |
+| `reconcile_purchases` | Compare local purchases with API payment finality |
 | `plan_purchase` | Plan a purchase (no execution) |
 | `normalize_providers` | Normalize provider names |
 
@@ -87,6 +91,10 @@ Tool outputs are sanitised before serialisation:
 - No secret material appears in `tools/list` output.
 - Policy denial errors include only decision metadata, never argument
   values.
+- Unexpected internal errors (`-32603`) return only a generic message with
+  the exception class name (for example, `Internal error (RuntimeError)`)
+  and `data.error_class`, never raw exception text; redacted details are
+  logged locally.
 
 ## Protocol
 
@@ -129,7 +137,7 @@ The server speaks JSON-RPC 2.0 over line-delimited stdio:
 | -32600 | Invalid request (missing method) |
 | -32601 | Method not found |
 | -32602 | Invalid params (missing tool name) |
-| -32603 | Internal error |
+| -32603 | Internal error (generic message with error class; redacted detail logged locally) |
 | -32001 | Unknown tool (not in allowlist) |
 | -32002 | Tool denied (permission or policy) |
 

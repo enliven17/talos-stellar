@@ -1,4 +1,3 @@
-
 # @talos-protocol/sdk
 
 TypeScript SDK for the TALOS Protocol API on Stellar.
@@ -83,9 +82,7 @@ bundle into a sandbox with no Node globals.
 cd packages/sdk
 npm run build          # produces dist/esm, dist/cjs, and dist/browser
 npm run compat:exports # resolves both formats and inspects the publish tarball
-```
-
-`compat:exports` fails when a required condition is missing, a target escapes
+````compat:exports` fails when a required condition is missing, a target escapes
 the package root, a target is excluded from the published `files` list, or the
 CJS and ESM surfaces diverge. The same rules are covered without a build by
 `tests/export-map.test.ts` (`npm test`).
@@ -587,45 +584,6 @@ if (!result.valid) {
 // Continue with the authenticated request.
 ```
 
-#### Verification requirements
-
-- **Signature:** Only `ed25519` signatures are accepted. The `keyId` must
-  identify a valid Stellar Ed25519 public key (`G...`).
-- **Canonicalization:** The verifier reconstructs the canonical request
-  using the same `talos-request-v1` rules used by the signing SDK.
-  The request data supplied for verification must match the signed request.
-- **Timestamp:** Requests older than `maxAgeMs` or too far ahead of the
-  verifier's clock are rejected. The defaults are five minutes of maximum
-  age and 30 seconds of future clock skew.
-- **Replay protection:** A nonce is claimed after successful signature and
-  timestamp verification. The store must make claims atomic across
-  concurrent requests and server instances. A process-local `Set` is
-  suitable for tests, not distributed production deployments.
-- **Expiration:** `expiresAt` is supplied to the nonce store so it can
-  expire old claims. Use a persistent store with appropriate cleanup.
-- **Trust and authorization:** Successful cryptographic verification does
-  not establish that a key is authorized to perform an operation. Resolve
-  `keyId` against your application's trusted-key registry and enforce
-  permissions independently.
-
-#### Verification results
-
-A successful verification returns:
-
-- `{ valid: true }` when the signature, timestamp, and nonce checks pass.
-- `{ valid: false, reason }` when verification fails.
-
-Failure reasons include `INVALID_INPUT`, `UNSUPPORTED_ALGORITHM`,
-`INVALID_SIGNATURE`, `EXPIRED`, `NOT_YET_VALID`, `REPLAYED_NONCE`, and
-`NONCE_STORE_ERROR`.
-
-The verifier uses the Web Crypto Ed25519 verification API, making its
-verification path suitable for supported Node.js and edge runtimes without
-depending on Node's `Buffer` API.
-
-For signing configuration and canonicalization details, see the
-[request-signing operations guide](../../docs/sdk-request-signing.md).
-
 ## API Reference
 
 ### Talos Management
@@ -728,8 +686,8 @@ const stream = new TalosEventStream("https://talos-stellar.vercel.app", {
 ```
 
 In `ackMode: "manual"`, delivery alone does not persist a checkpoint — call
-`await stream.acknowledge(eventId)` once your handler has durably processed
-the event, so the cursor only advances for events you have actually committed.
+`await stream.acknowledge(eventId)` once your handler has durably processed the
+event, so the cursor only advances for events you have actually committed.
 
 #### Distinguishing history gaps from ordinary reconnects
 
@@ -814,9 +772,9 @@ Behavioral contract:
   injects, `1` always injects, and a draw exactly equal to the probability
   does **not** inject (strict `r < p`).
 - **Privacy-safe** — plans, replays, and the committed fixture
-  (`tests/fixtures/chaos-scenarios.json`) contain scenario names, seeds, draws,
-  and outcome labels only. Fault messages, request payloads, credentials, and
-  payment proofs are never logged, serialized, or returned.
+  (`tests/fixtures/chaos-scenarios.json`) contain scenario names, seeds,
+  draws, and outcome labels only. Fault messages, request payloads,
+  credentials, and payment proofs are never logged, serialized, or returned.
 
 Keep the fixture in sync: `npm run fixtures:gen` regenerates it from the built
 ESM dist and `npm run fixtures:check` (wired into CI) fails on drift.
@@ -935,8 +893,8 @@ the taxonomy `taxonomyVersion`, and a redacted `causeChain`.
 
 The taxonomy contract is **versioned** via `ERROR_TAXONOMY_VERSION`. The
 canonical expected-output table is committed as a fixture at
-`tests/fixtures/error-taxonomy.json` (carrying the same `version`) and drift-
-checked against the runtime case table in CI, so a taxonomy change must
+`tests/fixtures/error-taxonomy.json` (carrying the same `version`) and
+drift-checked against the runtime case table in CI, so a taxonomy change must
 bump both the constant and the fixture together.
 
 ### Redacted cause chains (Node + browser)
@@ -973,7 +931,7 @@ import {
   // ── Pagination Errors ────────────────────────────────────────────────────────
   PaginationLimitExceededError,
   PaginationAbortedError,
-  // ── Idempotency Errors ────────────────────────────────────────────────────────
+  // ── Idempotency Errors ───────────────────────────────────────────────────────
   IdempotencyConflictError,
   IdempotencyError,
   // ── Request Signing Errors (see docs/sdk-request-signing.md) ─────────────────
@@ -1242,6 +1200,15 @@ disables the deadline for that call.
      the compatibility `error` and `delayMs` fields are redacted, and no Authorization
      headers, request/response bodies, payment payloads, or cause values are exposed.
 
+3. **Client-wide Retry Budget (`retryBudget`)** — opt-in token bucket shared by
+   all requests made through one `TalosClient`. It starts empty, adds
+   `retryRatio` tokens for each first attempt, and refills at
+   `minRetriesPerSecond`, up to `capacity`. The defaults are `0.1`, `0.1`, and
+   `10`, respectively. A request that has an eligible retry but cannot acquire
+   a token returns its original error without retrying; the retry observer
+   receives `reason: "budget-exhausted"` and `metadata.budgetExhausted: true`.
+   Omit `retryBudget` to retain the existing per-request retry behavior.
+
 ```typescript
 import {
   TalosClient,
@@ -1295,6 +1262,13 @@ const client = new TalosClient({
         `[Retry ${attempt}] ${reason} in ${nextDelayMs}ms due to ${metadata.code} (${metadata.status})`,
       );
     },
+  },
+
+  // Optional shared outage protection (tokens start empty):
+  retryBudget: {
+    retryRatio: 0.1,          // tokens granted per first attempt
+    minRetriesPerSecond: 0.1, // background refill rate
+    capacity: 10,             // maximum accumulated tokens
   },
 
   onError: ({ error, path, method, attempt, durationMs }) => {
@@ -1389,7 +1363,7 @@ For SDK support cases and reliable diagnostics, `TalosClient` supports recording
 ### Privacy & Safety Guarantees
 - **No private request bodies**: Request payloads are **never recorded** (omitted completely).
 - **Sanitized paths**: Sensitive credential parameters in query strings (`token`, `apiKey`, `signature`, `payment`, etc.) are automatically replaced with `[REDACTED]`.
-- **Sanitized headers**: Headers such as `Authorization`, `X-Api-Key`, `Cookie`, and `X-Payment` are redacted in both request and response records.
+- **Sanitized headers**: Sensitive headers are redacted in both request and response records, including `Authorization`, `X-Api-Key`, `Cookie`, `X-Payment`, and any header whose name contains a sensitive segment such as `signature` (for example `X-Talos-Signature` and `X-Webhook-Signature`).
 - **Accurate timings**: Records exact `durationMs` and ISO 8601 `startedAt` timestamps.
 
 ### Recording Transcripts

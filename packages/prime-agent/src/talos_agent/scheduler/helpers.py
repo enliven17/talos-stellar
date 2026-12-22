@@ -17,7 +17,14 @@ logger = logging.getLogger(__name__)
 
 
 def _is_stellar_public_key(value: object) -> bool:
-    return isinstance(value, str) and value.startswith("G") and len(value) == 56
+    if not isinstance(value, str):
+        return False
+    try:
+        from stellar_sdk import StrKey
+
+        return StrKey.is_valid_ed25519_public_key(value)
+    except Exception:
+        return False
 
 
 async def run_dividend_distribution(
@@ -28,6 +35,7 @@ async def run_dividend_distribution(
     stellar,
     api,
     db,
+    execution_id: str | None = None,
 ) -> str:
     """Core dividend distribution logic extracted for testability.
 
@@ -58,10 +66,10 @@ async def run_dividend_distribution(
     if not creator_public_key:
         return "missing_creator"
 
-    result = await api.distribute_dividends(
-        talos_id,
-        requester_public_key=creator_public_key,
-    )
+    kwargs = {"requester_public_key": creator_public_key}
+    if execution_id is not None:
+        kwargs["idempotency_key"] = execution_id
+    result = await api.distribute_dividends(talos_id, **kwargs)
 
     if not result or "error" in result:
         return "distribution_failed"
@@ -77,6 +85,7 @@ async def run_loan_repayment(
     api,
     db,
     days: int = 7,
+    execution_id: str | None = None,
 ) -> dict:
     """Monitor and auto-repay due loans. Returns a structured result summary."""
     loans_due = db.get_loans_due_soon(days=days)
@@ -158,10 +167,14 @@ async def run_loan_repayment(
             result["warnings"] += 1
             continue
 
+        transfer_kwargs = {}
+        if execution_id is not None:
+            transfer_kwargs["idempotency_key"] = f"{execution_id}:{loan_id}"
         transfer_result = await api.request_transfer(
             to_account=repayment_address,
             amount=repay_amount,
             currency="XLM",
+            **transfer_kwargs,
         )
 
         if not transfer_result or "error" in transfer_result:
@@ -173,14 +186,18 @@ async def run_loan_repayment(
             result["errors"] += 1
             # Classify so the operator-facing summary distinguishes a
             # transient outage (retryable) from a terminal failure.
-            failure = classify_stellar_result(transfer_result) or classify_stellar_failure()
+            failure = (
+                classify_stellar_result(transfer_result) or classify_stellar_failure()
+            )
             classes = result["failure_classes"]
             classes[failure.classification.value] = (
                 classes.get(failure.classification.value, 0) + 1
             )
             continue
 
-        db.record_repayment(loan_id, repay_amount, tx_hash=transfer_result.get("tx_hash"))
+        db.record_repayment(
+            loan_id, repay_amount, tx_hash=transfer_result.get("tx_hash")
+        )
         db.add_activity(
             "loan_repayment",
             f"Auto-repaid loan {loan_id}: {repay_amount} XLM. TX: {transfer_result.get('tx_hash', 'pending')}",

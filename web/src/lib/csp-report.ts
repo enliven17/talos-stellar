@@ -7,26 +7,98 @@
  *  - legacy `report-uri` / `application/csp-report`:
  *    `{ "csp-report": { "violated-directive", ... } }`.
  *
+ * The Reporting API (report-to) sends camelCase body keys
+ * (`effectiveDirective`, `blockedURL`, `documentURL`, `sourceFile`,
+ * `lineNumber`) while the legacy report-uri format uses kebab-case keys
+ * (`violated-directive`, `blocked-uri`, `document-uri`, `source-file`,
+ * `line-number`).  Both styles are recognised and normalised here.
+ *
  * Reports are unauthenticated input, so everything extracted here is
  * type-checked, control-character stripped, query-stripped and truncated
  * before it can reach a log line.
  */
 
-/** Reject oversized request bodies before parsing them. */
+/**
+ * Maximum CSP report body size in UTF-8 wire bytes.
+ *
+ * `content-length` is only an early hint; chunked requests are bounded while
+ * streaming. Multibyte characters count as their encoded byte length, not
+ * their JavaScript UTF-16 string length.
+ */
 export const MAX_CSP_REPORT_BYTES = 16 * 1024;
 
 /** Bound the number of log lines a single report batch can produce. */
 export const MAX_REPORTS_PER_BATCH = 10;
 
+const UTF8_DECODER = new TextDecoder("utf-8");
+
+export type CspReportBodyRead =
+  | { text: string; tooLarge: false }
+  | { text: null; tooLarge: true };
+
+/**
+ * Read and decode a CSP report body without buffering past the byte cap.
+ *
+ * The reader is cancelled as soon as a chunk crosses the cap, so remaining
+ * chunks are never requested. A missing body is treated as an empty body and
+ * left to the JSON parser to reject.
+ */
+export async function readCspReportBody(
+  body: ReadableStream<Uint8Array> | null,
+): Promise<CspReportBodyRead> {
+  if (body === null) return { text: "", tooLarge: false };
+
+  const reader = body.getReader();
+  const bytes = new Uint8Array(MAX_CSP_REPORT_BYTES);
+  let byteLength = 0;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+
+      if (byteLength + value.byteLength > MAX_CSP_REPORT_BYTES) {
+        await reader.cancel();
+        return { text: null, tooLarge: true };
+      }
+
+      bytes.set(value, byteLength);
+      byteLength += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return {
+    text: UTF8_DECODER.decode(bytes.subarray(0, byteLength)),
+    tooLarge: false,
+  };
+}
+
 /** Truncate every extracted field so one report cannot bloat the log. */
 const MAX_FIELD_LENGTH = 300;
 
-const RECOGNIZED_KEYS = [
+/** Kebab-case keys used by the legacy report-uri format. */
+const RECOGNIZED_KEYS_KEBAB = [
   "violated-directive",
   "effective-directive",
   "document-uri",
   "blocked-uri",
   "source-file",
+] as const;
+
+/** CamelCase keys used by the modern Reporting API (report-to). */
+const RECOGNIZED_KEYS_CAMEL = [
+  "effectiveDirective",
+  "documentURL",
+  "blockedURL",
+  "sourceFile",
+  "lineNumber",
+] as const;
+
+const RECOGNIZED_KEYS = [
+  ...RECOGNIZED_KEYS_KEBAB,
+  ...RECOGNIZED_KEYS_CAMEL,
 ] as const;
 
 export interface CspReportSummary {
@@ -119,18 +191,20 @@ function unwrapReport(value: unknown): Record<string, unknown> | null {
 function summarize(record: Record<string, unknown>): CspReportSummary {
   return {
     directive: cleanString(
-      record["violated-directive"] ?? record["effective-directive"],
+      record["violated-directive"] ??
+        record["effective-directive"] ??
+        record["effectiveDirective"],
     ),
-    document: cleanUrl(record["document-uri"]),
-    blocked: cleanUrl(record["blocked-uri"]),
-    source: cleanUrl(record["source-file"]),
-    line: cleanNumber(record["line-number"]),
-    column: cleanNumber(record["column-number"]),
+    document: cleanUrl(record["document-uri"] ?? record["documentURL"]),
+    blocked: cleanUrl(record["blocked-uri"] ?? record["blockedURL"]),
+    source: cleanUrl(record["source-file"] ?? record["sourceFile"]),
+    line: cleanNumber(record["line-number"] ?? record["lineNumber"]),
+    column: cleanNumber(record["column-number"] ?? record["columnNumber"]),
   };
 }
 
 /**
- * Parse a raw CSP report body.
+ * Parse a raw CSP report body decoded by {@link readCspReportBody}.
  *
  * @returns `null` when the body is not valid JSON (caller should reject it),
  *          otherwise the recognised reports (possibly empty) capped at

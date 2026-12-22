@@ -1,4 +1,3 @@
-
 // ── Client ────────────────────────────────────────────────────────
 
 export {
@@ -14,6 +13,7 @@ export type {
   TalosClientOptions,
   RetryPolicyOptions,
   RetryOptions,
+  RetryBudgetOptions,
   ResolvedRetryPolicy,
   ResolvedRetryOptions,
   RetryDecisionReason,
@@ -71,6 +71,7 @@ export {
   isUuidV4,
   isPayloadConflict,
   IDEMPOTENCY_KEY_MAX_BYTES,
+  // Client-side idempotency helpers
   InMemoryIdempotencyStore,
   createIdempotencyStore,
   withIdempotency,
@@ -84,7 +85,10 @@ export type {
 } from "./idempotency.js";
 
 // ── Errors (typed hierarchy) ──────────────────────────────────────
-
+//
+// Re-export the existing `TalosAPIError` alias so legacy imports keep
+// working, then publish the full hierarchy for callers that want to catch
+// specific failure modes.
 export { TalosAPIError } from "./errors.js";
 export type { TalosAPIErrorOptions, TalosErrorCode } from "./errors.js";
 export {
@@ -355,7 +359,9 @@ export type {
 } from "./compat.js";
 
 // ── Persistent SeenStore (SQLite-backed) ────────────────────────────────────
-
+//
+// Node-only (requires node:sqlite ≥22 or better-sqlite3).  Browser consumers
+// should continue using InMemorySeenStore.
 export {
   SqliteSeenStore,
   SqliteSeenStoreError,
@@ -368,8 +374,7 @@ export type {
   SqliteSeenStoreErrorCode,
 } from "./seen-store-sqlite.js";
 
-// ── Request signing ──────────────────────────────────────────────────────────
-
+// Request signing
 export {
   REQUEST_SIGNATURE_VERSION,
   SigningController,
@@ -378,17 +383,16 @@ export {
   canonicalizeRequest,
   detectSignerCapability,
   encodeSignature,
-  verifyRequestSignature,
   WalletMessageSigner,
   signRequestWithWallet,
+  verifyRequestSignature,
 } from "./signing.js";
 export type {
   CanonicalRequest,
   RequestNonceStore,
+  RequestSigner,
   RequestVerificationFailure,
   RequestVerificationResult,
-  VerifyRequestSignatureOptions,
-  RequestSigner,
   SignatureResult,
   SignOptions,
   SigningCapability,
@@ -398,13 +402,13 @@ export type {
   SigningPayload,
   SignerCapabilities,
   StellarKeypairSignerOptions,
+  VerifyRequestSignatureOptions,
   WalletMessageSignerOptions,
   WalletSignMessageFn,
   WalletSignMessageResult,
 } from "./signing.js";
 
 // ── Generated types provenance ────────────────────────────────────────────────
-
 export {
   GENERATED_TYPES_PROVENANCE,
   GENERATED_TYPES_TOOL,
@@ -415,7 +419,6 @@ export {
 export type { GeneratedTypesProvenance } from "./provenance.js";
 
 // ── Drift detection ──────────────────────────────────────────────────────────
-
 export { DriftDetector, DriftError } from "./drift.js";
 export type {
   DriftMode,

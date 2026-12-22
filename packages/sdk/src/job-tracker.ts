@@ -8,8 +8,11 @@
  * 2. If SSE disconnects or encounters transport errors (e.g. network drops, timeouts),
  *    automatically falls back to backoff polling via `getJobResult`.
  * 3. Bidirectionally deduplicates progress updates across SSE and polling using {@link SeenStore}.
- * 4. Yields ordered, deduplicated progress events and ends with the final result.
- * 5. Cleans up all streams and active timers on abort, completion, or error.
+ * 4. Keeps only the highest accepted progress revision: replayed updates from a
+ *    reconnect, or updates that arrive out of order, are dropped so emitted
+ *    revisions are strictly increasing and user callbacks never repeat an update.
+ * 5. Yields ordered, deduplicated progress events and ends with the final result.
+ * 6. Cleans up all streams and active timers on abort, completion, or error.
  *
  * @module job-tracker
  */
@@ -17,6 +20,8 @@
 import type { TalosClient } from "./client.js";
 import {
   TalosEventStream,
+  TalosCursorValidationError,
+  validateTalosEventCursor,
   type TalosStreamEvent,
   type SeenStore,
   InMemorySeenStore,
@@ -45,6 +50,11 @@ export interface JobProgressDetails {
   updatedAt?: string;
   /** Agent or worker ID that reported the progress. */
   reportedBy?: string;
+  /**
+   * Monotonic revision supplied by the server, when available. The tracker
+   * prefers this over `updatedAt` when deciding whether an update is stale.
+   */
+  revision?: number;
 }
 
 /**
@@ -70,6 +80,11 @@ export interface TrackJobEvent {
   stage: string | null;
   /** Convenience access for `progress?.message ?? null`. */
   message: string | null;
+  /**
+   * Monotonic progress revision for this update, or `null` when the payload
+   * carries no revision information. Emitted revisions never decrease.
+   */
+  revision: number | null;
   /** Result payload if completed. */
   result?: unknown;
   /** Delivery source: "stream" (SSE) or "poll" (HTTP polling fallback). */
@@ -243,6 +258,15 @@ export interface TrackJobOptions {
   maxStreamReconnectAttempts?: number;
 
   /**
+   * Milliseconds without a new progress update before the tracker reports `stale`.
+   * Set to `0` to disable stale-state notifications. Default: 30_000ms.
+   */
+  staleAfterMs?: number;
+
+  /** Called for each observable job-tracker lifecycle transition. */
+  onStateChange?: (transition: JobTrackerStateChange) => void;
+
+  /**
    * Whether to prefer SSE first before falling back to polling.
    * Default: true. Set to false to disable SSE and use polling only.
    */
@@ -251,17 +275,106 @@ export interface TrackJobOptions {
   /** Base URL override (used when trackJob is called standalone without a client). */
   baseUrl?: string;
 
+  /**
+   * Serialized cursor returned by {@link JobTracker.serializeCursor}. It must
+   * have been issued for this API origin and this job's progress stream.
+   */
+  cursor?: string;
+
   /** Auth header override (e.g. `"Bearer <token>"`). */
   authHeader?: string;
+
+  /**
+   * Maximum number of queued iterator events retained while consumption is
+   * paused or not keeping up. Default: 1000.
+   */
+  queueMaxSize?: number;
+
+  /**
+   * Behavior when queueMaxSize is reached. Default: "drop-oldest".
+   * "drop-newest" rejects the incoming event; "error" aborts tracking.
+   */
+  queueOverflow?: "drop-oldest" | "drop-newest" | "error";
+}
+
+/** Observable lifecycle states emitted by a {@link JobTracker}. */
+export type JobTrackerState =
+  | "connecting"
+  | "streaming"
+  | "polling"
+  | "stale"
+  | "terminal";
+
+/** Details for an observable job-tracker lifecycle transition. */
+export interface JobTrackerStateChange {
+  jobId: string;
+  state: JobTrackerState;
+  previousState?: JobTrackerState;
+  changedAt: Date;
+  source?: "stream" | "poll";
+  status?: string;
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+const COMMERCE_JOB_FIELDS = [
+  "id",
+  "talosId",
+  "requesterTalosId",
+  "serviceName",
+  "amount",
+  "createdAt",
+  "updatedAt",
+] as const;
+
+/** True when a terminal payload is a full job record, not a partial event. */
+function isCompleteJob(job: unknown): job is CommerceJob {
+  if (job === null || typeof job !== "object") return false;
+  const record = job as Record<string, unknown>;
+  return COMMERCE_JOB_FIELDS.every((field) => typeof record[field] === "string");
+}
 
 /** Internal queue entry for async iterator buffering. */
 type QueueEntry<T, R> =
   | { kind: "value"; value: T }
   | { kind: "return"; value: R }
   | { kind: "error"; error: unknown };
+
+/** A resolved progress revision and where it came from. */
+interface ProgressRevision {
+  value: number;
+  source: "explicit" | "updatedAt";
+}
+
+/**
+ * Resolve the monotonic revision for a progress update.
+ *
+ * An explicit numeric `revision` (on the progress object or the payload root)
+ * wins; otherwise the server-issued `progress.updatedAt` timestamp doubles as
+ * the revision so replayed snapshots after a reconnect are recognised without
+ * requiring a server change. Returns `null` when the update carries neither.
+ *
+ * `source` is tracked so the two scales are never compared against each other.
+ */
+function resolveProgressRevision(
+  payload: unknown,
+  progress: unknown,
+): ProgressRevision | null {
+  const p = progress as { revision?: unknown; updatedAt?: unknown } | null;
+  const root = payload as { revision?: unknown } | null;
+
+  const explicit = p?.revision ?? root?.revision;
+  if (typeof explicit === "number" && Number.isFinite(explicit)) {
+    return { value: explicit, source: "explicit" };
+  }
+
+  if (typeof p?.updatedAt === "string") {
+    const parsed = Date.parse(p.updatedAt);
+    if (!Number.isNaN(parsed)) return { value: parsed, source: "updatedAt" };
+  }
+
+  return null;
+}
 
 /**
  * Deterministic fingerprint for a progress update to ensure de-duplication
@@ -301,6 +414,7 @@ function computeEventFingerprint(
  *   and concludes with the final result event.
  * - On `const { value, done } = await tracker.next()`: when `done: true`, `value` is the final `CommerceJob`.
  * - Property `tracker.result`: a Promise resolving to the final `CommerceJob`.
+ * Terminal states stop the event stream and polling timers before final result lookup.
  */
 export class JobTracker implements AsyncIterableIterator<TrackJobEvent, CommerceJob> {
   public readonly jobId: string;
@@ -322,6 +436,11 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
 
   // Iterator queue
   private readonly queue: QueueEntry<TrackJobEvent, CommerceJob>[] = [];
+  private readonly queueMaxSize: number;
+  private readonly queueOverflow: "drop-oldest" | "drop-newest" | "error";
+  private readonly pauseResolvers: Array<() => void> = [];
+  private paused = false;
+  private droppedEvents = 0;
   private readonly waitingResolvers: Array<
     (entry: QueueEntry<TrackJobEvent, CommerceJob>) => void
   > = [];
@@ -329,15 +448,28 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
   // Lifecycle flags
   private isTerminal = false;
   private isClosed = false;
+  private isCleanedUp = false;
   private isPolling = false;
   private isFallbackEngaged = false;
+  private trackerState: JobTrackerState = "connecting";
+  private hasReportedState = false;
 
   private stream?: TalosEventStream;
   private deadlineTimer?: ReturnType<typeof setTimeout>;
+  private staleTimer?: ReturnType<typeof setTimeout>;
   private lastSeenResult?: unknown;
   private lastSeenJob?: unknown;
+  /** Highest progress revision accepted so far; lower/equal revisions are stale. */
+  private highestRevision: ProgressRevision | null = null;
 
   constructor(client: TalosClient, jobId: string, options: TrackJobOptions = {}) {
+    if (
+      options.staleAfterMs !== undefined &&
+      (!Number.isFinite(options.staleAfterMs) || options.staleAfterMs < 0)
+    ) {
+      throw new RangeError("staleAfterMs must be a non-negative finite number");
+    }
+
     this.client = client;
     this.jobId = jobId;
     this.options = options;
@@ -346,10 +478,22 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     // Resolve connection config from client or options
     const clientAny = client as any;
     this.baseUrl = (options.baseUrl ?? clientAny.getBaseUrl?.() ?? clientAny.baseUrl ?? "https://talos-stellar.vercel.app").replace(/\/$/, "");
+    if (options.cursor !== undefined) {
+      validateTalosEventCursor(
+        options.cursor,
+        this.baseUrl,
+        options.path ?? `/api/jobs/${encodeURIComponent(this.jobId)}/progress`,
+      );
+    }
     this.authHeader = options.authHeader ?? clientAny.getAuthHeader?.() ?? clientAny.headers?.["Authorization"];
     this.fetchFn = options.fetch ?? clientAny.getFetch?.() ?? clientAny.fetchOverride ?? globalThis.fetch;
 
     this.seenStore = options.seenStore ?? new InMemorySeenStore();
+    this.queueMaxSize = options.queueMaxSize ?? 1_000;
+    this.queueOverflow = options.queueOverflow ?? "drop-oldest";
+    if (!Number.isInteger(this.queueMaxSize) || this.queueMaxSize < 1) {
+      throw new RangeError("queueMaxSize must be a positive integer");
+    }
 
     // Setup result promise
     this.result = new Promise<CommerceJob>((resolve, reject) => {
@@ -395,6 +539,69 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     return this.isFallbackEngaged;
   }
 
+  /** Current observable tracking state. */
+  get state(): JobTrackerState {
+    return this.trackerState;
+  }
+
+  /**
+   * Highest progress revision accepted so far, or `null` if no update carried
+   * revision information. Useful for observability and assertions.
+   */
+  get highestAcceptedRevision(): number | null {
+    return this.highestRevision?.value ?? null;
+  }
+
+  /**
+   * Decide whether a non-terminal progress update should be delivered.
+   *
+   * Drops (a) revisions at or below the highest accepted revision, which covers
+   * updates replayed after a reconnect and updates delivered out of order, and
+   * (b) updates already present in the {@link SeenStore}.
+   */
+  private async acceptProgressUpdate(
+    payload: unknown,
+    progress: unknown,
+    dedupKey: string,
+  ): Promise<{ accepted: boolean; revision: ProgressRevision | null }> {
+    const revision = resolveProgressRevision(payload, progress);
+
+    if (
+      revision !== null &&
+      this.highestRevision !== null &&
+      revision.source === this.highestRevision.source &&
+      revision.value <= this.highestRevision.value
+    ) {
+      this.logger?.info("track_job:stale_revision_ignored", {
+        jobId: this.jobId,
+        revision: revision.value,
+        revisionSource: revision.source,
+        highestAcceptedRevision: this.highestRevision.value,
+      });
+      return { accepted: false, revision };
+    }
+
+    const revisionKey =
+      revision !== null
+        ? `${this.jobId}:rev:${revision.source}:${revision.value}`
+        : null;
+
+    if (revisionKey && (await this.seenStore.has(revisionKey))) {
+      return { accepted: false, revision };
+    }
+    if (await this.seenStore.has(dedupKey)) {
+      return { accepted: false, revision };
+    }
+
+    await this.seenStore.add(dedupKey);
+    if (revisionKey) {
+      await this.seenStore.add(revisionKey);
+      this.highestRevision = revision;
+    }
+
+    return { accepted: true, revision };
+  }
+
   // ── AsyncIterator Protocol ──────────────────────────────────────────────────
 
   [Symbol.asyncIterator](): this {
@@ -413,20 +620,45 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
   }
 
   async return(value?: CommerceJob | PromiseLike<CommerceJob>): Promise<IteratorResult<TrackJobEvent, CommerceJob>> {
+    this.isClosed = true;
     this.cleanup();
     const resolved = await Promise.resolve(value as CommerceJob);
     return { done: true, value: resolved };
   }
 
   async throw(e?: unknown): Promise<IteratorResult<TrackJobEvent, CommerceJob>> {
+    this.isClosed = true;
     this.cleanup();
     throw e;
   }
 
-  /** Manually abort tracking. Cleans up streams, polling, and timers. */
+  /** Manually abort tracking. Cleans up streams, polling, and timers; safe to repeat. */
   abort(reason?: unknown): void {
     const err = reason instanceof Error ? reason : new JobTrackAbortedError(this.jobId);
     this.handleAbort(err);
+  }
+
+  /** Pause consumption without allowing the iterator queue to grow unbounded. */
+  pause(): void {
+    this.paused = true;
+  }
+
+  /** Resume consumption of queued events. */
+  resume(): void {
+    this.paused = false;
+    for (const resolve of this.pauseResolvers.splice(0)) resolve();
+  }
+
+  get isPaused(): boolean {
+    return this.paused;
+  }
+
+  get queuedEventCount(): number {
+    return this.queue.filter((entry) => entry.kind === "value").length;
+  }
+
+  get droppedEventCount(): number {
+    return this.droppedEvents;
   }
 
   // ── Queue Management ────────────────────────────────────────────────────────
@@ -434,6 +666,29 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
   private enqueue(entry: QueueEntry<TrackJobEvent, CommerceJob>): void {
     if (this.isClosed && entry.kind !== "error") {
       return;
+    }
+    if (entry.kind === "value") {
+      if (this.queue.filter((queued) => queued.kind === "value").length >= this.queueMaxSize) {
+        if (this.queueOverflow === "drop-newest") {
+          this.droppedEvents += 1;
+          return;
+        }
+        if (this.queueOverflow === "error") {
+          this.droppedEvents += 1;
+          this.handleAbort(
+            new JobTrackAbortedError(
+              this.jobId,
+              `event queue exceeded ${this.queueMaxSize} entries`,
+            ),
+          );
+          return;
+        }
+        const oldest = this.queue.findIndex((queued) => queued.kind === "value");
+        if (oldest >= 0) {
+          this.queue.splice(oldest, 1);
+          this.droppedEvents += 1;
+        }
+      }
     }
     const resolver = this.waitingResolvers.shift();
     if (resolver) {
@@ -444,6 +699,13 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
   }
 
   private dequeue(): Promise<QueueEntry<TrackJobEvent, CommerceJob>> {
+    if (this.paused) {
+      return new Promise((resolve) => {
+        this.pauseResolvers.push(() => {
+          void this.dequeue().then(resolve);
+        });
+      });
+    }
     const entry = this.queue.shift();
     if (entry) {
       return Promise.resolve(entry);
@@ -463,6 +725,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
       return;
     }
 
+    this.setState("connecting");
     const clientAny = this.client as any;
     const chaos = this.options.chaosInjector ?? clientAny.getChaosInjector?.() ?? clientAny.chaosInjector;
 
@@ -476,10 +739,31 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
         logger: this.logger,
         maxReconnectAttempts: this.options.maxStreamReconnectAttempts ?? 5,
         seenStore: this.seenStore,
+        cursor: this.options.cursor,
       });
 
+      // Return the promise so the stream dispatches events sequentially; the
+      // revision gate relies on updates being processed in arrival order.
       this.stream.on("event", (evt) => {
-        void this.handleStreamEvent(evt);
+        const handled = this.handleStreamEvent(evt).catch((error: unknown) => {
+          this.handleTrackingError(error);
+        });
+        // Progress updates are awaited so the revision gate sees them in arrival
+        // order (#1531); a terminal event must not hold the stream reader open
+        // during the final job read (#1516). isTerminal is set synchronously.
+        return this.isTerminal ? undefined : handled;
+      });
+
+      this.stream.on("state", (state) => {
+        if (this.isTerminal || this.isClosed) return;
+        if (state === "open") {
+          this.setState("streaming");
+        } else if (
+          (state === "connecting" || state === "reconnecting") &&
+          !this.isPolling
+        ) {
+          this.setState("connecting");
+        }
       });
 
       this.stream.on("error", (err, attempt) => {
@@ -503,6 +787,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
 
       this.stream.connect();
     } catch (err) {
+      if (err instanceof TalosCursorValidationError) throw err;
       this.logger?.warn("track_job:stream_connect_failed", {
         jobId: this.jobId,
         error: err instanceof Error ? err.message : String(err),
@@ -528,8 +813,8 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
       if (status === "completed") {
         await this.completeJob({
           status: "completed",
-          result: payload?.result ?? this.lastSeenResult,
-          job: this.lastSeenJob,
+          result: payload?.result !== undefined ? payload.result : this.lastSeenResult,
+          job: payload,
           source: "stream",
         });
       } else {
@@ -550,6 +835,25 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     }
     this.lastSeenJob = payload;
 
+    if (status === "completed") {
+      await this.completeJob({
+        status: "completed",
+        result: result ?? payload?.result,
+        job: payload,
+        source: "stream",
+        percent: percent ?? 100,
+        stage: stage ?? "completed",
+        message,
+        revision: resolveProgressRevision(payload, progressDetails),
+      });
+      return;
+    }
+
+    if (status === "failed" || status === "cancelled") {
+      await this.failJob(status, payload);
+      return;
+    }
+
     const dedupKey = computeEventFingerprint(this.jobId, {
       id: evt.id,
       status,
@@ -560,30 +864,14 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
       hasResult: result !== undefined && result !== null,
     });
 
-    if (await this.seenStore.has(dedupKey)) {
-      return;
-    }
-    await this.seenStore.add(dedupKey);
+    const { accepted, revision } = await this.acceptProgressUpdate(
+      payload,
+      progressDetails,
+      dedupKey,
+    );
+    if (!accepted) return;
     if (evt.id) {
       await this.seenStore.add(`${this.jobId}:id:${evt.id}`);
-    }
-
-    if (status === "completed") {
-      await this.completeJob({
-        status: "completed",
-        result: result ?? payload?.result,
-        job: payload,
-        source: "stream",
-        percent: percent ?? 100,
-        stage: stage ?? "completed",
-        message,
-      });
-      return;
-    }
-
-    if (status === "failed" || status === "cancelled") {
-      await this.failJob(status, payload);
-      return;
     }
 
     const event: TrackJobEvent = {
@@ -596,16 +884,19 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
         message,
         updatedAt: progressDetails.updatedAt,
         reportedBy: progressDetails.reportedBy,
+        revision: progressDetails.revision,
       } : null,
       percent,
       stage,
       message,
+      revision: revision?.value ?? null,
       source: "stream",
       receivedAt: evt.receivedAt ?? new Date(),
       raw: payload,
     };
 
     this.enqueue({ kind: "value", value: event });
+    this.markFresh("streaming", "stream");
   }
 
   // ── Polling Fallback ────────────────────────────────────────────────────────
@@ -615,6 +906,8 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
       return;
     }
     this.isPolling = true;
+    this.setState("polling");
+    this.stream?.close();
     void this.runPollingLoop();
   }
 
@@ -691,6 +984,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
         percent: percent ?? 100,
         stage: stage ?? "completed",
         message,
+        revision: resolveProgressRevision(job, progressDetails),
       });
       return;
     }
@@ -700,10 +994,12 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
       return;
     }
 
-    if (await this.seenStore.has(dedupKey)) {
-      return;
-    }
-    await this.seenStore.add(dedupKey);
+    const { accepted, revision } = await this.acceptProgressUpdate(
+      job,
+      progressDetails,
+      dedupKey,
+    );
+    if (!accepted) return;
 
     const event: TrackJobEvent = {
       type: "poll",
@@ -715,16 +1011,19 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
         message,
         updatedAt: progressDetails.updatedAt,
         reportedBy: progressDetails.reportedBy,
+        revision: progressDetails.revision,
       } : null,
       percent,
       stage,
       message,
+      revision: revision?.value ?? null,
       source: "poll",
       receivedAt: new Date(),
       raw: job,
     };
 
     this.enqueue({ kind: "value", value: event });
+    this.markFresh("polling", "poll");
   }
 
   // ── Terminal Outcomes ───────────────────────────────────────────────────────
@@ -737,43 +1036,38 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     percent?: number | null;
     stage?: string | null;
     message?: string | null;
+    revision?: ProgressRevision | null;
   }): Promise<void> {
-    if (this.isTerminal) return;
+    if (this.isTerminal || this.isClosed) return;
     this.isTerminal = true;
+    // Release stream readers and timers before the final read (#1516).
+    this.cleanup();
 
-    let finalJob: CommerceJob;
-    if (details.job && details.job.id && details.result !== undefined) {
-      finalJob = {
-        talosId: details.job.talosId ?? "",
-        requesterTalosId: details.job.requesterTalosId ?? "",
-        serviceName: details.job.serviceName ?? "",
-        amount: details.job.amount ?? "0",
-        createdAt: details.job.createdAt ?? new Date().toISOString(),
-        updatedAt: details.job.updatedAt ?? new Date().toISOString(),
-        ...details.job,
-        id: this.jobId,
-        status: details.status,
-        result: details.result ?? details.job.result,
-      };
-    } else {
-      try {
-        finalJob = await this.client.getJobResult(this.jobId, {
-          signal: this.abortController.signal,
-        });
-      } catch {
-        finalJob = {
-          id: this.jobId,
-          status: details.status,
-          result: details.result,
-          talosId: "",
-          requesterTalosId: "",
-          serviceName: "",
-          amount: "0",
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        };
-      }
+    if (
+      details.revision != null &&
+      (this.highestRevision === null ||
+        details.revision.source !== this.highestRevision.source ||
+        details.revision.value > this.highestRevision.value)
+    ) {
+      this.highestRevision = details.revision;
     }
+
+    // Use the terminal event only when it carries a complete job; otherwise read
+    // the authoritative job and surface a failed read as an error (#1666).
+    let finalJob: CommerceJob;
+    try {
+      finalJob = isCompleteJob(details.job)
+        ? { ...details.job, id: this.jobId, status: details.status }
+        : await this.client.getJobResult(this.jobId);
+    } catch (error) {
+      if (this.isClosed) return;
+      this.setState("terminal", { status: "error" });
+      this.enqueue({ kind: "error", error });
+      this.rejectResult(error);
+      return;
+    }
+    if (this.isClosed) return;
+    this.setState("terminal", { source: details.source, status: details.status });
 
     const resultEvent: TrackJobEvent = {
       type: "result",
@@ -787,7 +1081,8 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
       percent: details.percent ?? 100,
       stage: details.stage ?? "completed",
       message: details.message ?? null,
-      result: finalJob.result ?? details.result,
+      revision: this.highestRevision?.value ?? null,
+      result: finalJob.result !== undefined ? finalJob.result : details.result,
       source: details.source,
       receivedAt: new Date(),
       raw: finalJob,
@@ -796,12 +1091,12 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     this.enqueue({ kind: "value", value: resultEvent });
     this.enqueue({ kind: "return", value: finalJob });
     this.resolveResult(finalJob);
-    this.cleanup();
   }
 
   private async failJob(status: string, job?: any): Promise<void> {
     if (this.isTerminal) return;
     this.isTerminal = true;
+    this.setState("terminal", { status });
     this.cleanup();
 
     const commerceJob: CommerceJob = {
@@ -833,6 +1128,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
         percent: null,
         stage: status,
         message: null,
+        revision: this.highestRevision?.value ?? null,
         result: commerceJob.result,
         source: "stream",
         receivedAt: new Date(),
@@ -850,6 +1146,18 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     if (this.isClosed || this.isTerminal) return;
     this.isClosed = true;
     this.isTerminal = true;
+    this.setState("terminal", {
+      status: error instanceof JobTrackTimeoutError ? "timeout" : "aborted",
+    });
+    this.cleanup();
+    this.enqueue({ kind: "error", error });
+    this.rejectResult(error);
+  }
+
+  private handleTrackingError(error: unknown): void {
+    if (this.isClosed || this.isTerminal) return;
+    this.isTerminal = true;
+    this.setState("terminal", { status: "error" });
     this.cleanup();
     this.enqueue({ kind: "error", error });
     this.rejectResult(error);
@@ -882,6 +1190,8 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
   }
 
   private cleanup(): void {
+    if (this.isCleanedUp) return;
+    this.isCleanedUp = true;
     if (this.stream) {
       try {
         this.stream.close();
@@ -894,6 +1204,64 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     }
     this.activeTimers.clear();
     this.abortController.abort();
+  }
+
+  private setState(
+    state: JobTrackerState,
+    details: { source?: "stream" | "poll"; status?: string } = {},
+  ): void {
+    const previousState = this.hasReportedState ? this.trackerState : undefined;
+    if (!this.hasReportedState || previousState !== state) {
+      this.trackerState = state;
+      this.hasReportedState = true;
+      try {
+        this.options.onStateChange?.({
+          jobId: this.jobId,
+          state,
+          previousState,
+          changedAt: new Date(),
+          ...details,
+        });
+      } catch (error) {
+        this.logger?.error("track_job:state_handler_error", {
+          jobId: this.jobId,
+          state,
+          errorType: error instanceof Error ? error.constructor.name : typeof error,
+        });
+      }
+    }
+
+    if (this.staleTimer !== undefined) {
+      clearTimeout(this.staleTimer);
+      this.activeTimers.delete(this.staleTimer);
+      this.staleTimer = undefined;
+    }
+
+    const staleAfterMs = this.options.staleAfterMs ?? 30_000;
+    if (
+      staleAfterMs <= 0 ||
+      (state !== "streaming" && state !== "polling") ||
+      this.isTerminal ||
+      this.isClosed
+    ) {
+      return;
+    }
+
+    const activeState = state;
+    const source = details.source ?? (state === "streaming" ? "stream" : "poll");
+    const timer = setTimeout(() => {
+      this.activeTimers.delete(timer);
+      this.staleTimer = undefined;
+      if (!this.isTerminal && !this.isClosed && this.trackerState === activeState) {
+        this.setState("stale", { source });
+      }
+    }, staleAfterMs);
+    this.staleTimer = timer;
+    this.activeTimers.add(timer);
+  }
+
+  private markFresh(state: "streaming" | "polling", source: "stream" | "poll"): void {
+    this.setState(state, { source });
   }
 }
 

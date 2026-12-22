@@ -18,7 +18,11 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from talos_agent.adapters.base import BaseSocialAdapter, ChannelCapabilities, PublishResult
+from talos_agent.adapters.base import (
+    BaseSocialAdapter,
+    ChannelCapabilities,
+    PublishResult,
+)
 from talos_agent.adapters.capability import (
     AdapterHTTPClient,
     AdapterSandboxError,
@@ -27,6 +31,7 @@ from talos_agent.adapters.capability import (
 )
 from talos_agent.adapters.snapshots import MastodonHealthSnapshot
 from talos_agent.config import resolve_setting_secret
+from talos_agent.response_bounds import bounded_error_body
 
 if TYPE_CHECKING:
     from talos_agent.config import Settings
@@ -183,7 +188,9 @@ class MastodonAdapter(BaseSocialAdapter):
         }
         return await self._send(payload, content)
 
-    async def reply(self, target_url: str, content: str, **kwargs: Any) -> PublishResult:
+    async def reply(
+        self, target_url: str, content: str, **kwargs: Any
+    ) -> PublishResult:
         if not self._is_configured():
             return PublishResult(
                 status="failed",
@@ -270,7 +277,7 @@ class MastodonAdapter(BaseSocialAdapter):
                 channel=self.channel_name,
                 content=original_content,
                 error=(
-                    f"Mastodon API error {response.status_code}: {response.text[:256]}"
+                    f"Mastodon API error {response.status_code}: {bounded_error_body(response.content, 256)}"
                 ),
             )
 

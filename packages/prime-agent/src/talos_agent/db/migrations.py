@@ -7,6 +7,7 @@ applies any pending entries in a single transaction.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from pathlib import Path
 
@@ -15,15 +16,39 @@ from talos_agent.config import APP_DIR
 DB_PATH = APP_DIR / "talos-agent.db"
 
 
+_ADD_COLUMN_RE = re.compile(
+    r"^\s*ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(\w+)", re.IGNORECASE
+)
+
+
+def _column_already_added(cursor: sqlite3.Cursor, stmt: str) -> bool:
+    """True when ``stmt`` adds a column that already exists.
+
+    Every other migration statement is idempotent (``IF NOT EXISTS``); this
+    keeps ``ADD COLUMN`` re-runnable too when an older ``user_version`` is
+    replayed over a newer schema.
+    """
+    match = _ADD_COLUMN_RE.match(stmt)
+    if not match:
+        return False
+    table, column = match.groups()
+    return any(
+        row[1] == column for row in cursor.execute(f"PRAGMA table_info({table})")
+    )
+
+
 def get_db_path(agent_id: str | None = None) -> Path:
     """Return per-agent DB path when running multi-agent, else default.
 
     Resolved lazily so tests (and ops tooling) can monkeypatch ``APP_DIR``
     to redirect ``get_db_path()`` without rewriting module-level constants.
     """
+    import talos_agent.db as _db_pkg
+
+    base_dir = getattr(_db_pkg, "APP_DIR", APP_DIR)
     if agent_id:
-        return APP_DIR / f"agent-{agent_id}.db"
-    return APP_DIR / "talos-agent.db"
+        return base_dir / f"agent-{agent_id}.db"
+    return base_dir / "talos-agent.db"
 
 
 def normalize_playbook_name(name: str) -> str:
@@ -532,6 +557,56 @@ CREATE INDEX IF NOT EXISTS idx_cycle_summaries_talos_id
     ON cycle_summaries(talos_id, created_at DESC);
         """,
     ),
+    (
+        14,
+        """
+CREATE TABLE IF NOT EXISTS task_executions (
+    execution_id TEXT PRIMARY KEY,
+    task_name    TEXT NOT NULL,
+    status       TEXT NOT NULL CHECK (
+        status IN ('reserved', 'succeeded', 'retryable', 'uncertain')
+    ),
+    owner_id     TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_executions_task_status
+    ON task_executions(task_name, status, created_at DESC);
+ALTER TABLE commerce_queue ADD COLUMN payload_retained_until TEXT;
+UPDATE commerce_queue
+SET payload_retained_until = datetime(updated_at, '+30 days')
+WHERE status = 'completed' AND payload IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_commerce_queue_retention
+    ON commerce_queue(status, payload_retained_until);
+        """,
+    ),
+    (
+        15,
+        """
+CREATE TABLE IF NOT EXISTS task_failure_history (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    talos_id         TEXT NOT NULL DEFAULT '',
+    task_name        TEXT NOT NULL,
+    attempt_number   INTEGER NOT NULL,
+    error_code       TEXT NOT NULL,
+    next_eligible_at TEXT NOT NULL,
+    recorded_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_failure_history_lookup
+    ON task_failure_history(talos_id, task_name, recorded_at DESC);
+        """,
+    ),
+    (
+        16,
+        """
+ALTER TABLE approval_cache ADD COLUMN action_digest TEXT;
+ALTER TABLE approval_cache ADD COLUMN policy_digest TEXT;
+ALTER TABLE approval_cache ADD COLUMN canonical_action TEXT;
+ALTER TABLE approval_cache ADD COLUMN simulated_result_digest TEXT;
+        """,
+    ),
 ]
 
 
@@ -578,6 +653,8 @@ def run_migrations(
                     statements.append(remaining)
 
             for stmt in statements:
+                if _column_already_added(cursor, stmt):
+                    continue
                 cursor.execute(stmt)
 
         latest_version = pending[-1][0]

@@ -18,12 +18,16 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
+from talos_agent.payments import USDC_UNIT_SCALE
 from talos_agent.tools import context as _context
+from talos_agent.tools.commerce import price_to_usdc_units
 from talos_agent.tools.registry import tool
 
 if TYPE_CHECKING:
@@ -50,9 +54,11 @@ def _deps():
 
 #: Maximum price accepted as valid (USDC).  Anything above is flagged stale.
 MAX_PRICE_USDC: float = 10_000.0
+MAX_PRICE_USDC_UNITS: int = price_to_usdc_units("10000")
 
 #: Minimum price; zero or negative prices are incomplete.
 MIN_PRICE_USDC: float = 0.000_001
+MIN_PRICE_USDC_UNITS: int = price_to_usdc_units("0.000001")
 
 #: A service record must have at least these keys to be considered complete.
 REQUIRED_SERVICE_KEYS: frozenset[str] = frozenset(
@@ -111,6 +117,35 @@ def _assert_read_only(method_name: str) -> None:
         )
 
 
+def _to_usdc_units(value: Any) -> int | None:
+    """Convert a numeric or string USDC amount to exact smallest units.
+
+    Delegates parsing to ``price_to_usdc_units`` from ``commerce.py`` so
+    planner validation, filtering, and ranking match commerce checks exactly.
+    Returns ``None`` for invalid, negative, non-finite, or over-precise inputs.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        raw = value.strip()
+    elif isinstance(value, int):
+        raw = str(value)
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        raw = format(Decimal(str(value)), "f")
+    elif isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+        raw = format(value, "f")
+    else:
+        return None
+    try:
+        return price_to_usdc_units(raw)
+    except ValueError:
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Data structures
 # ---------------------------------------------------------------------------
@@ -136,19 +171,22 @@ class ProviderNormalized:
     # Pricing
     price_usdc: float
     currency: str
-    price_valid: bool          # within (MIN_PRICE_USDC, MAX_PRICE_USDC]
+    price_valid: bool  # within [MIN_PRICE_USDC_UNITS, MAX_PRICE_USDC_UNITS]
 
     # Chain support
     chains: list[str]
-    chain_supported: bool      # at least one chain in SUPPORTED_CHAINS
+    chain_supported: bool  # at least one chain in SUPPORTED_CHAINS
 
     # Schema completeness
-    schema_complete: bool      # all REQUIRED_SERVICE_KEYS present + non-empty
+    schema_complete: bool  # all REQUIRED_SERVICE_KEYS present + non-empty
+
+    # Exact unit pricing (defaulted for backward compatibility with positional callers)
+    price_usdc_units: int = 0
 
     # Candidate flags (set by CandidateMarker)
-    is_stale: bool = False           # price out of bounds or data looks stale
-    is_incomplete: bool = False      # missing required fields
-    is_unverified: bool = False      # talos_id format suspicious / identity unconfirmed
+    is_stale: bool = False  # price out of bounds or data looks stale
+    is_incomplete: bool = False  # missing required fields
+    is_unverified: bool = False  # talos_id format suspicious / identity unconfirmed
     is_policy_ineligible: bool = False  # violates agent spend policy
 
     # Evidence bag: human-readable reasons for each flag
@@ -182,7 +220,7 @@ class DryRunPlan:
 
     # Planning metadata
     assumptions: list[str]
-    confidence: float          # 0.0–1.0
+    confidence: float  # 0.0–1.0
     estimated_cost_usdc: float
 
     # Budget context (read from DB, never mutated)
@@ -191,10 +229,10 @@ class DryRunPlan:
     budget_headroom_usdc: float
 
     # Digest for plan identity / caching
-    plan_digest: str           # sha256 hex of canonical JSON
+    plan_digest: str  # sha256 hex of canonical JSON
 
     # Timestamp
-    planned_at: str            # ISO-8601 UTC
+    planned_at: str  # ISO-8601 UTC
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -238,14 +276,19 @@ class ProviderNormalizer:
         description = str(raw.get("description") or "").strip()
         currency = str(raw.get("currency") or CANONICAL_CURRENCY).strip().upper()
 
-        # Price normalisation — accept numeric or string
+        # Price normalisation — convert via commerce helper to exact USDC units
         raw_price = raw.get("price", 0)
-        try:
-            price_usdc = float(raw_price)
-        except (TypeError, ValueError):
+        parsed_units = _to_usdc_units(raw_price)
+        if parsed_units is None:
+            price_usdc_units = 0
             price_usdc = 0.0
-
-        price_valid = MIN_PRICE_USDC <= price_usdc <= MAX_PRICE_USDC
+            price_valid = False
+        else:
+            price_usdc_units = parsed_units
+            price_usdc = price_usdc_units / USDC_UNIT_SCALE
+            price_valid = (
+                MIN_PRICE_USDC_UNITS <= price_usdc_units <= MAX_PRICE_USDC_UNITS
+            )
 
         # Chain normalisation — always a list of lowercase strings
         raw_chains = raw.get("chains") or []
@@ -258,8 +301,7 @@ class ProviderNormalizer:
 
         # Schema completeness: all required keys must be present + truthy
         schema_complete = all(
-            raw.get(k) not in (None, "", 0, [])
-            for k in REQUIRED_SERVICE_KEYS
+            raw.get(k) not in (None, "", 0, []) for k in REQUIRED_SERVICE_KEYS
         )
 
         return ProviderNormalized(
@@ -271,6 +313,7 @@ class ProviderNormalizer:
             price_usdc=price_usdc,
             currency=currency,
             price_valid=price_valid,
+            price_usdc_units=price_usdc_units,
             chains=chains,
             chain_supported=chain_supported,
             schema_complete=schema_complete,
@@ -314,6 +357,9 @@ class CandidateMarker:
         self.gtm_budget = gtm_budget
         self.spent_this_period = spent_this_period
         self.approval_threshold = approval_threshold
+        self._gtm_budget_units = _to_usdc_units(gtm_budget) or 0
+        self._spent_units = _to_usdc_units(spent_this_period) or 0
+        self._approval_threshold_units = _to_usdc_units(approval_threshold) or 0
 
     # ── individual checks ────────────────────────────────────────
 
@@ -340,7 +386,9 @@ class CandidateMarker:
         """Flag providers with missing or empty required fields."""
         if not p.schema_complete:
             p.is_incomplete = True
-            p.evidence.append("schema_incomplete: one or more required fields are missing or empty")
+            p.evidence.append(
+                "schema_incomplete: one or more required fields are missing or empty"
+            )
         if not p.talos_id:
             p.is_incomplete = True
             p.evidence.append("missing_talos_id")
@@ -373,8 +421,9 @@ class CandidateMarker:
         - price exceeds approval threshold (requires human sign-off, so
           the agent cannot self-authorise the purchase in a dry-run)
         """
-        budget_remaining = self.gtm_budget - self.spent_this_period
-        if self.spent_this_period >= self.gtm_budget:
+        budget_remaining_units = self._gtm_budget_units - self._spent_units
+        budget_remaining = budget_remaining_units / USDC_UNIT_SCALE
+        if self._spent_units >= self._gtm_budget_units:
             p.is_policy_ineligible = True
             p.evidence.append(
                 f"budget_exhausted: spent {self.spent_this_period} of "
@@ -382,14 +431,14 @@ class CandidateMarker:
             )
             return  # no further policy checks needed
 
-        if p.price_usdc > budget_remaining:
+        if p.price_usdc_units > budget_remaining_units:
             p.is_policy_ineligible = True
             p.evidence.append(
                 f"insufficient_budget: price {p.price_usdc} USDC > "
                 f"remaining {budget_remaining:.6f} USDC"
             )
 
-        if p.price_usdc > self.approval_threshold:
+        if p.price_usdc_units > self._approval_threshold_units:
             p.is_policy_ineligible = True
             p.evidence.append(
                 f"requires_approval: price {p.price_usdc} USDC > "
@@ -427,6 +476,9 @@ class PlanEmitter:
         self.gtm_budget = gtm_budget
         self.spent_this_period = spent_this_period
         self.approval_threshold = approval_threshold
+        self._gtm_budget_units = _to_usdc_units(gtm_budget) or 0
+        self._spent_units = _to_usdc_units(spent_this_period) or 0
+        self._approval_threshold_units = _to_usdc_units(approval_threshold) or 0
 
     def build(
         self,
@@ -453,13 +505,21 @@ class PlanEmitter:
         ineligible = [p for p in providers if not p.is_eligible()]
 
         # Rank eligible providers: exact/partial service-name match first,
-        # then by ascending price (cheapest first within same relevance tier).
+        # then by ascending price (cheapest first within same relevance tier),
+        # then deterministically by talos_id and service_name so discovery
+        # order never affects ranking or plan_digest.
         target_lower = target_service.strip().lower()
 
-        def _rank_key(p: ProviderNormalized) -> tuple[int, float]:
+        def _rank_key(p: ProviderNormalized) -> tuple[int, int, str, str, str]:
             name_lower = p.service_name.lower()
             relevance = 0 if (target_lower and target_lower in name_lower) else 1
-            return (relevance, p.price_usdc)
+            return (
+                relevance,
+                p.price_usdc_units,
+                p.talos_id,
+                name_lower,
+                p.service_name,
+            )
 
         ranked_eligible = sorted(eligible, key=_rank_key)
 
@@ -470,7 +530,9 @@ class PlanEmitter:
         confidence = self._compute_confidence(ranked_eligible, providers)
 
         # Budget headroom
-        budget_headroom = max(0.0, self.gtm_budget - self.spent_this_period)
+        budget_headroom = (
+            max(0, self._gtm_budget_units - self._spent_units) / USDC_UNIT_SCALE
+        )
 
         # Assumptions — always explicit
         assumptions = self._build_assumptions(
@@ -531,11 +593,13 @@ class PlanEmitter:
         n_eligible = len(eligible)
         provider_ratio = n_eligible / total
 
-        budget_remaining = max(0.0, self.gtm_budget - self.spent_this_period)
+        budget_remaining_units = max(0, self._gtm_budget_units - self._spent_units)
         if n_eligible == 0:
             price_ok = 0.0
         else:
-            within_budget = sum(1 for p in eligible if p.price_usdc <= budget_remaining)
+            within_budget = sum(
+                1 for p in eligible if p.price_usdc_units <= budget_remaining_units
+            )
             price_ok = within_budget / n_eligible
 
         if n_eligible == 0:
@@ -634,7 +698,9 @@ def _read_budget_context() -> tuple[float, float, float]:
 async def _fetch_services(category: str, target: str) -> list[dict[str, Any]]:
     """Fetch services from the API.  Uses only the read-only discover_services endpoint."""
     # Explicitly assert no forbidden method is called
-    _assert_read_only("discover_services")  # will NOT raise — discover_services is allowed
+    _assert_read_only(
+        "discover_services"
+    )  # will NOT raise — discover_services is allowed
     # The check above is a no-op for allowed methods; the real guard is below
     # ensuring we never call any mutating method inside this module.
     if _deps().api is None:
@@ -784,10 +850,15 @@ async def plan_purchase(
     providers = normalizer.normalize_many(raw_services)
     marker.mark_all(providers)
 
-    # Apply optional caller-supplied price cap
+    # Apply optional caller-supplied price cap in exact USDC units
     if max_price_usdc > 0.0:
+        max_price_units = _to_usdc_units(max_price_usdc)
+        if max_price_units is None:
+            raise ValueError(
+                f"Invalid max_price_usdc {max_price_usdc!r}: expected a valid USDC decimal amount"
+            )
         for p in providers:
-            if p.price_usdc > max_price_usdc and not p.is_policy_ineligible:
+            if p.price_usdc_units > max_price_units and not p.is_policy_ineligible:
                 p.is_policy_ineligible = True
                 p.evidence.append(
                     f"caller_price_cap: {p.price_usdc} USDC > requested cap {max_price_usdc} USDC"

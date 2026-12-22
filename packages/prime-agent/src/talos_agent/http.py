@@ -1,8 +1,14 @@
 """Shared retry helpers for external HTTP and LLM calls.
 
-Transient failures (network timeouts, 429/502/503/504) automatically retry
-with exponential backoff plus jitter before propagating. Without this,
-every agent cycle pays full price for a single hiccup.
+Transient failures (network timeouts, connection-establishment errors,
+429/502/503/504) automatically retry with exponential backoff plus jitter
+before propagating. Other transport errors that may occur after request
+transmission are not retried because the operation's outcome can be ambiguous.
+For 429 and 503 responses that include a valid ``Retry-After`` header
+(delay-seconds or HTTP-date), the wait honors the provider's value clamped to
+``WAIT_MAX``, falling back to exponential jitter when the header is missing or
+malformed.
+Without this, every agent cycle pays full price for a single hiccup.
 
 Circuit Breaker Integration
 ---------------------------
@@ -25,6 +31,8 @@ import asyncio
 import logging
 import math
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import TypeVar
 from urllib.parse import urlsplit
 
@@ -42,6 +50,7 @@ from talos_agent.circuit_breaker import (
     ProviderCircuitBreaker,
     cb_registry,
 )
+from talos_agent.response_bounds import bounded_error_body
 from talos_agent.redact import (
     redact_text as _sanitize_response_text,
     redact_value as _strip_control_chars,
@@ -50,6 +59,7 @@ from talos_agent.redact import (
 logger = logging.getLogger(__name__)
 
 RETRYABLE_STATUSES: frozenset[int] = frozenset({429, 502, 503, 504})
+RETRY_AFTER_STATUSES: frozenset[int] = frozenset({429, 503})
 MAX_ATTEMPTS = 3
 WAIT_INITIAL = 1.0
 WAIT_MAX = 10.0
@@ -120,12 +130,12 @@ class ResponseTooLargeError(Exception):
 
 def _extract_safe_response_summary(response: httpx.Response) -> str | None:
     try:
-        body = response.text
+        body = response.content
     except Exception:
         return None
     if not body:
         return None
-    return _sanitize_response_text(body)
+    return bounded_error_body(body, LOG_RESPONSE_SUMMARY_MAX_CHARS)
 
 
 def _extract_safe_exception_summary(exc: BaseException) -> str | None:
@@ -139,7 +149,15 @@ def _extract_safe_exception_summary(exc: BaseException) -> str | None:
 
 
 def _is_retryable(exc: BaseException) -> bool:
-    if isinstance(exc, (RetryableHTTPError, httpx.TimeoutException)):
+    if isinstance(
+        exc,
+        (
+            RetryableHTTPError,
+            httpx.TimeoutException,
+            httpx.ConnectError,
+            httpx.ProxyError,
+        ),
+    ):
         return True
     # openai SDK errors — imported lazily so http.py doesn't hard-require openai.
     try:
@@ -179,10 +197,103 @@ def _log_before_sleep(retry_state: RetryCallState) -> None:
         )
 
 
+def parse_retry_after(
+    value: str | None,
+    *,
+    max_wait: float = WAIT_MAX,
+    now: datetime | None = None,
+) -> float | None:
+    """Parse an HTTP ``Retry-After`` header into a clamped wait duration.
+
+    Supports both ``delay-seconds`` (non-negative numeric value) and
+    ``HTTP-date`` formats per RFC 9110. Returns ``None`` when the header is
+    missing or malformed so callers can fall back to exponential jitter.
+    """
+    if value is None:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+
+    try:
+        seconds = float(raw)
+    except ValueError:
+        seconds = None
+
+    if seconds is not None:
+        if not math.isfinite(seconds) or seconds < 0:
+            return None
+        return min(seconds, max_wait)
+
+    try:
+        retry_dt = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if retry_dt is None:
+        return None
+    if retry_dt.tzinfo is None:
+        retry_dt = retry_dt.replace(tzinfo=timezone.utc)
+
+    current = now if now is not None else datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+
+    delay = (retry_dt - current).total_seconds()
+    return max(0.0, min(delay, max_wait))
+
+
+def _extract_retry_after(
+    exc: BaseException | None,
+    *,
+    max_wait: float = WAIT_MAX,
+    now: datetime | None = None,
+) -> float | None:
+    """Extract a clamped ``Retry-After`` wait from a 429/503 exception."""
+    if exc is None:
+        return None
+    response = getattr(exc, "response", None)
+    if response is None:
+        return None
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(response, "status_code", None)
+    if status not in RETRY_AFTER_STATUSES:
+        return None
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    return parse_retry_after(headers.get("retry-after"), max_wait=max_wait, now=now)
+
+
+def _wait_retry_after_or_jitter(
+    fallback: Callable[[RetryCallState], float] | None = None,
+    *,
+    max_wait: float = WAIT_MAX,
+    now: Callable[[], datetime] | None = None,
+) -> Callable[[RetryCallState], float]:
+    """Wait using ``Retry-After`` on 429/503, else fall back to jitter."""
+    fallback_wait = fallback or wait_exponential_jitter(
+        initial=WAIT_INITIAL, max=max_wait
+    )
+
+    def _wait(retry_state: RetryCallState) -> float:
+        exc = retry_state.outcome.exception() if retry_state.outcome else None
+        retry_after = _extract_retry_after(
+            exc,
+            max_wait=max_wait,
+            now=now() if now is not None else None,
+        )
+        if retry_after is not None:
+            return retry_after
+        return float(fallback_wait(retry_state))
+
+    return _wait
+
+
 def _retry_policy() -> AsyncRetrying:
     return AsyncRetrying(
         stop=stop_after_attempt(MAX_ATTEMPTS),
-        wait=wait_exponential_jitter(initial=WAIT_INITIAL, max=WAIT_MAX),
+        wait=_wait_retry_after_or_jitter(),
         retry=retry_if_exception(_is_retryable),
         before_sleep=_log_before_sleep,
         reraise=True,
@@ -244,7 +355,9 @@ async def request_with_retry(
     Parameters
     ----------
     send:
-        Async callable that returns an httpx.Response.
+        Async callable that returns an httpx.Response. Retries timeouts and
+        connection-establishment failures, but not transport errors such as
+        read/write failures that may follow request transmission.
     provider:
         Optional provider name for circuit-breaker gating (e.g.
         ``"groq"``, ``"talos_web_api"``, ``"discord"``).  When set,
@@ -263,6 +376,8 @@ async def request_with_retry(
         After MAX_ATTEMPTS retryable failures.
     httpx.TimeoutException
         After MAX_ATTEMPTS timeouts.
+    httpx.ConnectError or httpx.ProxyError
+        After MAX_ATTEMPTS connection-establishment failures.
 
     Non-retryable responses (including other 4xx/5xx) are returned
     so callers can inspect status_code as before.
@@ -306,8 +421,9 @@ async def call_with_retry(
     """Retry an arbitrary awaitable on transient external failures.
 
     Used for SDK calls (OpenAI/Groq) where the caller doesn't see the
-    raw httpx.Response. Retries on httpx.TimeoutException plus openai
-    SDK exceptions matching {429, 502, 503, 504} or connection/timeout.
+    raw httpx.Response. Retries on timeout and connection-establishment
+    errors plus openai SDK exceptions matching {429, 502, 503, 504} or
+    connection/timeout.
 
     Parameters
     ----------

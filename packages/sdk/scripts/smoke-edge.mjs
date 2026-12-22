@@ -1,4 +1,3 @@
-
 #!/usr/bin/env node
 /**
  * Edge / Worker-like runtime smoke test.

@@ -1,5 +1,8 @@
 const REDACTED = "[REDACTED]";
 
+/** Stable identifier for the field-redaction rules used by exported data. */
+export const AUDIT_REDACTION_POLICY_VERSION = "talos.audit.redaction.v1";
+
 /**
  * Canonical sensitive field names (normalized: lowercased, `_`/`-` stripped).
  * Shared by payload redaction and public-URL query scrubbing so there is a
@@ -72,6 +75,16 @@ export function redactSensitiveQueryFields(input: string): string {
     // Relative paths / opaque strings: scrub only the query portion.
     return redactQuerySuffix(input);
   }
+}
+
+/**
+ * Redact sensitive terms and query fields from arbitrary error text.
+ */
+export function redactSensitiveText(input: string): string {
+  return redactSensitiveQueryFields(input).replace(
+    /secret|token|key|auth|password/gi,
+    REDACTED,
+  );
 }
 
 function applyQueryRedaction(url: URL): URL {
