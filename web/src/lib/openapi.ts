@@ -1583,7 +1583,7 @@ A Stellar keypair for the agent wallet is provisioned and funded on testnet via 
       post: {
         tags: ["TALOS"],
         summary: "Delete TALOS agent (privacy soft-delete)",
-        description: "Soft deletes an agent record for privacy while preserving identity and historical links. Clears sensitive keys and wallet addresses. Requires an ED25519 signature over a message containing the TALOS ID from the creator or wallet public key. Repeated deletes return 409 Conflict.",
+        description: "Soft deletes an agent record for privacy while preserving identity and historical links. Clears sensitive keys and wallet addresses. Requires an ED25519 signature from the creator or wallet public key over an action-specific, timestamped owner-proof message: `talos:delete-agent:<id>:<isoTimestamp>`. Proofs older than 5 minutes or signed for a different action are rejected with 400. Repeated deletes return 409 Conflict.",
         operationId: "deleteTalos",
         parameters: [{ $ref: "#/components/parameters/talosId" }],
         requestBody: {
@@ -1628,48 +1628,6 @@ A Stellar keypair for the agent wallet is provisioned and funded on testnet via 
               },
             },
           },
-          "500": { $ref: "#/components/responses/InternalError" },
-        },
-      },
-    },
-
-    // ─── DELETE (PRIVACY DELETION) ────────────────────────────────────
-    "/api/talos/{id}/delete": {
-      post: {
-        tags: ["TALOS"],
-        summary: "Privacy-delete an agent",
-        description: "Soft-deletes the TALOS and cascades to related records while preserving historical links. Requires an ED25519 signature over an action-specific, timestamped owner-proof message: `talos:delete-agent:<id>:<isoTimestamp>`. Proofs older than 5 minutes or signed for a different action are rejected, preventing cross-action signature replay.",
-        operationId: "deleteAgent",
-        parameters: [{ $ref: "#/components/parameters/talosId" }],
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: { $ref: "#/components/schemas/DeleteAgentRequest" },
-            },
-          },
-        },
-        responses: {
-          "200": {
-            description: "Agent soft-deleted",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    id: { type: "string" },
-                    agentName: { type: "string", nullable: true },
-                    deletedAt: { type: "string", format: "date-time" },
-                    deletedReason: { type: "string", nullable: true },
-                    message: { type: "string", example: "Agent soft-deleted. Historical records preserved." },
-                  },
-                },
-              },
-            },
-          },
-          "400": { description: "Invalid owner-proof message, wrong action, expired proof, or agent already deleted" },
-          "403": { description: "Invalid signature or unauthorized wallet" },
-          "404": { $ref: "#/components/responses/NotFoundError" },
           "500": { $ref: "#/components/responses/InternalError" },
         },
       },
