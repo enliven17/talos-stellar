@@ -41,6 +41,7 @@ from talos_agent.routing.provider import (
     TaskType,
 )
 
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Test helpers
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -54,8 +55,8 @@ class _FakeProvider(LLMProvider):
         name: str = "fake",
         *,
         capabilities: ProviderCapabilities | None = None,
-        cost_per_1k_input: Decimal = Decimal(0),
-        cost_per_1k_output: Decimal = Decimal(0),
+        cost_per_1k_input: Decimal = Decimal("0"),
+        cost_per_1k_output: Decimal = Decimal("0"),
         avg_latency_ms: float = 500.0,
         privacy_level: str = "external",
         default_model: str = "fake-model",
@@ -306,7 +307,7 @@ class TestProviderRegistry:
         registry.register(p)
         # 1000 input + 500 output tokens
         cost = registry.get_cost_estimate("costly", 1000, 500)
-        expected = Decimal("0.01") * Decimal(1) + Decimal("0.03") * Decimal("0.5")
+        expected = Decimal("0.01") * Decimal("1") + Decimal("0.03") * Decimal("0.5")
         assert cost == expected
 
     def test_get_cost_estimate_for_unknown_provider(self):
@@ -623,6 +624,28 @@ class TestUsageTracker:
         return self._tracker
 
     @pytest.mark.asyncio
+    async def test_record_rejects_negative_token_counts(self):
+        with pytest.raises(UsageValidationError, match="prompt_tokens"):
+            await self.tracker.record("tracked-provider", "m", -1, 5)
+        with pytest.raises(UsageValidationError, match="completion_tokens"):
+            await self.tracker.record("tracked-provider", "m", 1, -5)
+        assert self.tracker.snapshot().record_count == 0
+
+    @pytest.mark.asyncio
+    async def test_record_rejects_non_integer_token_counts(self):
+        with pytest.raises(UsageValidationError, match="prompt_tokens"):
+            await self.tracker.record("tracked-provider", "m", 1.5, 5)  # type: ignore[arg-type]
+        with pytest.raises(UsageValidationError, match="completion_tokens"):
+            await self.tracker.record("tracked-provider", "m", 1, True)  # type: ignore[arg-type]
+        assert self.tracker.snapshot().record_count == 0
+
+    @pytest.mark.asyncio
+    async def test_record_accepts_zero_token_counts(self):
+        record = await self.tracker.record("tracked-provider", "m", 0, 0)
+        assert record.total_tokens == 0
+        assert self.tracker.snapshot().record_count == 1
+
+    @pytest.mark.asyncio
     async def test_record_creates_usage_record(self):
         record = await self.tracker.record(
             provider_name="tracked-provider",
@@ -636,7 +659,7 @@ class TestUsageTracker:
         assert record.completion_tokens == 50
         assert record.total_tokens == 150
         assert record.success is True
-        assert record.cost_usd > Decimal(0)
+        assert record.cost_usd > Decimal("0")
         assert record.timestamp > 0
 
     @pytest.mark.asyncio
@@ -647,7 +670,7 @@ class TestUsageTracker:
             prompt_tokens=100,
             completion_tokens=50,
         )
-        assert record.cost_usd == Decimal(0)
+        assert record.cost_usd == Decimal("0")
 
     @pytest.mark.asyncio
     async def test_snapshot_aggregates_correctly(self):
@@ -657,7 +680,7 @@ class TestUsageTracker:
         snapshot = self.tracker.snapshot()
         assert snapshot.total_prompt_tokens == 300
         assert snapshot.total_completion_tokens == 150
-        assert snapshot.total_cost_usd > Decimal(0)
+        assert snapshot.total_cost_usd > Decimal("0")
         assert snapshot.record_count == 2
 
         prov = snapshot.provider_totals["tracked-provider"]
@@ -671,7 +694,7 @@ class TestUsageTracker:
         snapshot = self.tracker.snapshot()
         assert snapshot.total_prompt_tokens == 0
         assert snapshot.total_completion_tokens == 0
-        assert snapshot.total_cost_usd == Decimal(0)
+        assert snapshot.total_cost_usd == Decimal("0")
         assert snapshot.record_count == 0
         assert snapshot.provider_totals == {}
 
@@ -681,7 +704,7 @@ class TestUsageTracker:
         assert usage == {}
 
     def test_check_budget_within_limits(self):
-        config = BudgetConfig(max_cost_usd=Decimal(100))
+        config = BudgetConfig(max_cost_usd=Decimal("100"))
         within = self.tracker.check_budget(config)
         assert within is True
 
@@ -735,20 +758,101 @@ class TestUsageTracker:
         assert callback_records[0].provider_name == "tracked-provider"
 
     @pytest.mark.asyncio
-    async def test_record_rejects_negative_token_counts(self):
-        with pytest.raises(UsageValidationError, match="prompt_tokens"):
-            await self.tracker.record("tracked-provider", "m", -1, 5)
-        with pytest.raises(UsageValidationError, match="completion_tokens"):
-            await self.tracker.record("tracked-provider", "m", 1, -5)
-        assert self.tracker.snapshot().record_count == 0
+    async def test_evicts_records_older_than_longest_budget_window(self, monkeypatch):
+        now = 1_000.0
+        monkeypatch.setattr("talos_agent.routing.usage.time.time", lambda: now)
+
+        budgets = [
+            BudgetConfig(max_requests=10, window_seconds=60.0),
+            BudgetConfig(max_requests=100, window_seconds=300.0),
+        ]
+        tracker = UsageTracker(self.registry, budgets=budgets)
+        assert tracker.max_window_seconds == 300.0
+
+        await tracker.record("tracked-provider", "m1", 100, 50)
+        now = 1_100.0
+        await tracker.record("tracked-provider", "m2", 200, 100)
+        # Advance past the 300s window for the first record (t=1000), while keeping t=1100
+        now = 1_350.0
+        await tracker.record("tracked-provider", "m3", 50, 25)
+
+        assert tracker.record_count == 2
+        snap = tracker.snapshot()
+        assert snap.record_count == 2
+        assert snap.total_prompt_tokens == 250
+        assert snap.total_completion_tokens == 125
+        expected_cost = self.registry.get_cost_estimate(
+            "tracked-provider", 200, 100
+        ) + self.registry.get_cost_estimate("tracked-provider", 50, 25)
+        assert snap.total_cost_usd == expected_cost
+
+        # Narrower sub-window snapshot only includes t=1350 record
+        narrow = tracker.snapshot(window_seconds=60.0)
+        assert narrow.record_count == 1
+        assert narrow.total_prompt_tokens == 50
+        assert narrow.total_completion_tokens == 25
 
     @pytest.mark.asyncio
-    async def test_record_rejects_non_integer_token_counts(self):
-        with pytest.raises(UsageValidationError, match="prompt_tokens"):
-            await self.tracker.record("tracked-provider", "m", 1.5, 5)  # type: ignore[arg-type]
-        with pytest.raises(UsageValidationError, match="completion_tokens"):
-            await self.tracker.record("tracked-provider", "m", 1, True)  # type: ignore[arg-type]
-        assert self.tracker.snapshot().record_count == 0
+    async def test_caps_in_memory_record_count_and_keeps_totals_accurate(self):
+        self.registry.register(
+            _FakeProvider(
+                name="other-provider",
+                cost_per_1k_input=Decimal("0.02"),
+                cost_per_1k_output=Decimal("0.04"),
+            )
+        )
+        tracker = UsageTracker(self.registry, max_records=3)
+        assert tracker.max_records == 3
+
+        await tracker.record("other-provider", "m0", 10, 5, success=False)
+        await tracker.record("tracked-provider", "m1", 100, 50)
+        await tracker.record("tracked-provider", "m2", 200, 100)
+        await tracker.record("tracked-provider", "m3", 300, 150)
+
+        assert tracker.record_count == 3
+        snap = tracker.snapshot()
+        assert snap.record_count == 3
+        assert snap.total_prompt_tokens == 600
+        assert snap.total_completion_tokens == 300
+        assert "other-provider" not in snap.provider_totals
+        assert snap.provider_totals["tracked-provider"]["request_count"] == 3
+        assert snap.provider_totals["tracked-provider"]["failure_count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_clear_resets_records_and_running_totals(self):
+        await self.tracker.record("tracked-provider", "m1", 100, 50)
+        assert self.tracker.record_count == 1
+        self.tracker.clear()
+        assert self.tracker.record_count == 0
+        snap = self.tracker.snapshot()
+        assert snap.record_count == 0
+        assert snap.total_prompt_tokens == 0
+        assert snap.total_completion_tokens == 0
+        assert snap.total_cost_usd == Decimal("0")
+        assert snap.provider_totals == {}
+
+    @pytest.mark.asyncio
+    async def test_snapshot_returns_defensive_copy_of_provider_totals(self):
+        await self.tracker.record("tracked-provider", "m1", 100, 50)
+        snap1 = self.tracker.snapshot()
+        snap1.provider_totals["tracked-provider"]["prompt_tokens"] = 999_999
+        snap2 = self.tracker.snapshot()
+        assert snap2.provider_totals["tracked-provider"]["prompt_tokens"] == 100
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"max_records": 0},
+            {"max_records": -5},
+            {"max_window_seconds": 0.0},
+            {"max_window_seconds": -10.0},
+            {"budgets": [BudgetConfig(window_seconds=0.0)]},
+            {"budgets": [BudgetConfig(window_seconds=-1.0)]},
+        ],
+    )
+    def test_invalid_retention_configuration_raises(self, kwargs):
+        with pytest.raises(ValueError):
+            UsageTracker(self.registry, **kwargs)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

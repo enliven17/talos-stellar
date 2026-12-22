@@ -36,16 +36,6 @@ Quick start
 
 from __future__ import annotations
 
-from talos_agent.routing.fallback import (
-    FallbackChain,
-    FallbackResult,
-    FallbackStrategy,
-)
-from talos_agent.routing.policy import (
-    RoutingConstraints,
-    RoutingDecision,
-    RoutingPolicy,
-)
 from talos_agent.routing.provider import (
     LLMProvider,
     OpenAIClientProvider,
@@ -55,6 +45,16 @@ from talos_agent.routing.provider import (
     ProviderStatus,
     TaskType,
     _build_default_registry,
+)
+from talos_agent.routing.policy import (
+    RoutingConstraints,
+    RoutingDecision,
+    RoutingPolicy,
+)
+from talos_agent.routing.fallback import (
+    FallbackChain,
+    FallbackResult,
+    FallbackStrategy,
 )
 from talos_agent.routing.usage import (
     BudgetConfig,
@@ -69,6 +69,7 @@ __all__ = [
     "FallbackChain",
     "FallbackResult",
     "FallbackStrategy",
+    "_build_default_registry",
     "LLMProvider",
     "OpenAIClientProvider",
     "ProviderCapabilities",
@@ -83,5 +84,4 @@ __all__ = [
     "UsageSnapshot",
     "UsageTracker",
     "UsageValidationError",
-    "_build_default_registry",
 ]
