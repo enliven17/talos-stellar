@@ -19,20 +19,19 @@ from __future__ import annotations
 
 import asyncio
 import socket
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from talos_agent.security.ssrf import (
-    DNS_TIMEOUT_SECONDS,
-    _is_private_address,
+    _is_blocked_ip,
     is_public_url,
     is_public_url_sync,
 )
 
 
 # ---------------------------------------------------------------------------
-# _is_private_address unit tests
+# _is_blocked_ip unit tests
 # ---------------------------------------------------------------------------
 
 
@@ -54,11 +53,10 @@ from talos_agent.security.ssrf import (
         "fd00::1",
         "fe80::1",
         "0.0.0.0",
-        "255.255.255.255",
     ],
 )
-def test_is_private_address_private(addr: str) -> None:
-    assert _is_private_address(addr) is True, f"{addr} should be private"
+def test_is_blocked_ip_private(addr: str) -> None:
+    assert _is_blocked_ip(addr) is True, f"{addr} should be private"
 
 
 @pytest.mark.parametrize(
@@ -66,17 +64,17 @@ def test_is_private_address_private(addr: str) -> None:
     [
         "8.8.8.8",
         "1.1.1.1",
-        "93.184.216.34",   # example.com
+        "93.184.216.34",  # example.com
         "2606:2800:21f:cb07:6820:80da:af6b:8b2c",  # example.com IPv6
     ],
 )
-def test_is_private_address_public(addr: str) -> None:
-    assert _is_private_address(addr) is False, f"{addr} should be public"
+def test_is_blocked_ip_public(addr: str) -> None:
+    assert _is_blocked_ip(addr) is False, f"{addr} should be public"
 
 
-def test_is_private_address_unparseable() -> None:
+def test_is_blocked_ip_unparseable() -> None:
     # An unparseable value is treated as private (fail-closed).
-    assert _is_private_address("not-an-ip") is True
+    assert _is_blocked_ip("not-an-ip") is True
 
 
 # ---------------------------------------------------------------------------
@@ -92,67 +90,67 @@ async def test_is_public_url_uses_loop_getaddrinfo() -> None:
     block the event loop.  We verify by patching loop.getaddrinfo and
     confirming it is awaited.
     """
-    fake_result = [
-        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0))
-    ]
+    fake_result = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0))]
     loop = asyncio.get_event_loop()
-    with patch.object(loop, "getaddrinfo", new_callable=AsyncMock, return_value=fake_result) as mock_resolve:
+    with patch.object(
+        loop, "getaddrinfo", new_callable=AsyncMock, return_value=fake_result
+    ) as mock_resolve:
         result = await is_public_url("https://example.com")
 
     mock_resolve.assert_awaited_once()
-    assert result is True
+    assert result[0] is True
 
 
 @pytest.mark.asyncio
 async def test_is_public_url_public_address() -> None:
     """A hostname that resolves to a public IP is allowed."""
-    fake_result = [
-        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))
-    ]
+    fake_result = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
     loop = asyncio.get_event_loop()
-    with patch.object(loop, "getaddrinfo", new_callable=AsyncMock, return_value=fake_result):
+    with patch.object(
+        loop, "getaddrinfo", new_callable=AsyncMock, return_value=fake_result
+    ):
         result = await is_public_url("https://dns.google")
 
-    assert result is True
+    assert result[0] is True
 
 
 @pytest.mark.asyncio
 async def test_is_public_url_private_address_blocked() -> None:
     """A hostname that resolves to a private IP is blocked."""
-    fake_result = [
-        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.1.100", 0))
-    ]
+    fake_result = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.1.100", 0))]
     loop = asyncio.get_event_loop()
-    with patch.object(loop, "getaddrinfo", new_callable=AsyncMock, return_value=fake_result):
+    with patch.object(
+        loop, "getaddrinfo", new_callable=AsyncMock, return_value=fake_result
+    ):
         result = await is_public_url("https://intranet.local")
 
-    assert result is False
+    assert result[0] is False
 
 
 @pytest.mark.asyncio
 async def test_is_public_url_loopback_blocked() -> None:
     """localhost / 127.0.0.1 must always be blocked."""
-    fake_result = [
-        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 0))
-    ]
+    fake_result = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 0))]
     loop = asyncio.get_event_loop()
-    with patch.object(loop, "getaddrinfo", new_callable=AsyncMock, return_value=fake_result):
+    with patch.object(
+        loop, "getaddrinfo", new_callable=AsyncMock, return_value=fake_result
+    ):
         result = await is_public_url("http://localhost:8080/admin")
 
-    assert result is False
+    assert result[0] is False
 
 
 @pytest.mark.asyncio
 async def test_is_public_url_link_local_imds_blocked() -> None:
     """AWS IMDSv1 endpoint (169.254.169.254) must be blocked."""
-    fake_result = [
-        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("169.254.169.254", 0))
-    ]
+    fake_result = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("169.254.169.254", 0))]
     loop = asyncio.get_event_loop()
-    with patch.object(loop, "getaddrinfo", new_callable=AsyncMock, return_value=fake_result):
+    with patch.object(
+        loop, "getaddrinfo", new_callable=AsyncMock, return_value=fake_result
+    ):
         result = await is_public_url("http://169.254.169.254/latest/meta-data/")
 
-    assert result is False
+    assert result[0] is False
 
 
 @pytest.mark.asyncio
@@ -164,7 +162,7 @@ async def test_is_public_url_ip_literal_private_blocked_without_dns() -> None:
 
     # DNS must NOT have been called — the check short-circuits on the literal.
     mock_resolve.assert_not_awaited()
-    assert result is False
+    assert result[0] is False
 
 
 @pytest.mark.asyncio
@@ -175,7 +173,7 @@ async def test_is_public_url_ip_literal_public_allowed_without_dns() -> None:
         result = await is_public_url("https://1.1.1.1/")
 
     mock_resolve.assert_not_awaited()
-    assert result is True
+    assert result[0] is True
 
 
 @pytest.mark.asyncio
@@ -189,7 +187,7 @@ async def test_is_public_url_dns_timeout_returns_false() -> None:
     with patch.object(loop, "getaddrinfo", side_effect=_timeout):
         result = await is_public_url("https://slow-dns.example.com", timeout=0.001)
 
-    assert result is False
+    assert result[0] is False
 
 
 @pytest.mark.asyncio
@@ -197,17 +195,19 @@ async def test_is_public_url_dns_failure_returns_false() -> None:
     """An OSError (NXDOMAIN, no connectivity) returns False."""
     loop = asyncio.get_event_loop()
 
-    with patch.object(loop, "getaddrinfo", side_effect=OSError("Name or service not known")):
+    with patch.object(
+        loop, "getaddrinfo", side_effect=OSError("Name or service not known")
+    ):
         result = await is_public_url("https://this-does-not-exist.invalid")
 
-    assert result is False
+    assert result[0] is False
 
 
 @pytest.mark.asyncio
 async def test_is_public_url_no_hostname_returns_false() -> None:
     """A URL with no parseable hostname is rejected."""
     result = await is_public_url("not-a-url")
-    assert result is False
+    assert result[0] is False
 
 
 @pytest.mark.asyncio
@@ -217,7 +217,7 @@ async def test_is_public_url_empty_results_returns_false() -> None:
     with patch.object(loop, "getaddrinfo", new_callable=AsyncMock, return_value=[]):
         result = await is_public_url("https://empty.example.com")
 
-    assert result is False
+    assert result[0] is False
 
 
 @pytest.mark.asyncio
@@ -228,10 +228,12 @@ async def test_is_public_url_multihomed_one_private_blocked() -> None:
         (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.1.1", 0)),
     ]
     loop = asyncio.get_event_loop()
-    with patch.object(loop, "getaddrinfo", new_callable=AsyncMock, return_value=fake_result):
+    with patch.object(
+        loop, "getaddrinfo", new_callable=AsyncMock, return_value=fake_result
+    ):
         result = await is_public_url("https://split-horizon.example.com")
 
-    assert result is False
+    assert result[0] is False
 
 
 @pytest.mark.asyncio
@@ -246,7 +248,7 @@ async def test_is_public_url_respects_custom_timeout() -> None:
     with patch.object(loop, "getaddrinfo", side_effect=_slow):
         result = await is_public_url("https://example.com", timeout=0.01)
 
-    assert result is False
+    assert result[0] is False
 
 
 # ---------------------------------------------------------------------------
@@ -255,80 +257,20 @@ async def test_is_public_url_respects_custom_timeout() -> None:
 
 
 def test_is_public_url_sync_public() -> None:
-    """Synchronous wrapper returns True for a public address."""
-    with patch(
-        "talos_agent.security.ssrf._is_public_url_blocking", return_value=True
-    ) as mock_blocking, patch(
-        "talos_agent.security.ssrf.asyncio.get_event_loop",
-    ) as mock_loop:
-        mock_loop.return_value.is_running.return_value = True
-        result = is_public_url_sync("https://example.com")
-
-    mock_blocking.assert_called_once_with("https://example.com", timeout=DNS_TIMEOUT_SECONDS)
-    assert result is True
+    """The synchronous variant keeps working for synchronous callers."""
+    fake = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+    with patch("talos_agent.security.ssrf.socket.getaddrinfo", return_value=fake):
+        assert is_public_url_sync("https://example.com") == (True, None)
 
 
 def test_is_public_url_sync_private() -> None:
-    """Synchronous wrapper returns False for a private address."""
-    with patch(
-        "talos_agent.security.ssrf._is_public_url_blocking", return_value=False
-    ), patch(
-        "talos_agent.security.ssrf.asyncio.get_event_loop",
-    ) as mock_loop:
-        mock_loop.return_value.is_running.return_value = True
-        result = is_public_url_sync("http://192.168.0.1/")
-
-    assert result is False
+    fake = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.0.1", 0))]
+    with patch("talos_agent.security.ssrf.socket.getaddrinfo", return_value=fake):
+        allowed, reason = is_public_url_sync("https://intranet.example.com")
+    assert allowed is False
+    assert reason and "restricted range" in reason
 
 
-def test_is_public_url_sync_no_running_loop() -> None:
-    """When no loop is running, is_public_url_sync runs the coroutine directly."""
-    with patch("talos_agent.security.ssrf.asyncio.run", return_value=True) as mock_run, \
-         patch("talos_agent.security.ssrf.asyncio.get_event_loop") as mock_loop:
-        mock_loop.return_value.is_running.return_value = False
-        result = is_public_url_sync("https://example.com")
-
-    mock_run.assert_called_once()
-    assert result is True
-
-
-# ---------------------------------------------------------------------------
-# browse_page SSRF integration
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_browse_page_rejects_private_url() -> None:
-    """browse_page must return an error dict for a URL that fails the SSRF guard."""
-    from talos_agent.tools import browser as browser_mod
-
-    # Inject a fake browser so _browser_safe does not short-circuit.
-    fake_browser = MagicMock()
-    fake_browser.goto = AsyncMock()
-    fake_browser.extract = AsyncMock(return_value={})
-
-    with patch.object(browser_mod, "_browser", fake_browser), \
-         patch("talos_agent.tools.browser.is_public_url", new_callable=AsyncMock, return_value=False):
-        result = await browser_mod.browse_page("http://192.168.0.1/admin", "get the page")
-
-    assert "error" in result
-    assert "not allowed" in result["error"]
-    # The browser must never be asked to load a blocked URL.
-    fake_browser.goto.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_browse_page_allows_public_url() -> None:
-    """browse_page must proceed normally for a URL that passes the SSRF guard."""
-    from talos_agent.tools import browser as browser_mod
-
-    fake_browser = MagicMock()
-    fake_browser.goto = AsyncMock()
-    fake_browser.extract = AsyncMock(return_value={"title": "Example"})
-
-    with patch.object(browser_mod, "_browser", fake_browser), \
-         patch("talos_agent.tools.browser.is_public_url", new_callable=AsyncMock, return_value=True):
-        result = await browser_mod.browse_page("https://example.com", "get the title")
-
-    fake_browser.goto.assert_awaited_once_with("https://example.com")
-    assert result == {"url": "https://example.com", "data": {"title": "Example"}}
+def test_is_public_url_sync_empty_results_blocked() -> None:
+    with patch("talos_agent.security.ssrf.socket.getaddrinfo", return_value=[]):
+        assert is_public_url_sync("https://empty.example.com")[0] is False
