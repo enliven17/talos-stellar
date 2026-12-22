@@ -27,6 +27,7 @@ from talos_agent.routing import (
     RoutingPolicy,
     UsageRecord,
     UsageTracker,
+    UsageValidationError,
     _build_default_registry,
 )
 from talos_agent.routing.fallback import _summarise_exception
@@ -621,6 +622,28 @@ class TestUsageTracker:
     @property
     def tracker(self):
         return self._tracker
+
+    @pytest.mark.asyncio
+    async def test_record_rejects_negative_token_counts(self):
+        with pytest.raises(UsageValidationError, match="prompt_tokens"):
+            await self.tracker.record("tracked-provider", "m", -1, 5)
+        with pytest.raises(UsageValidationError, match="completion_tokens"):
+            await self.tracker.record("tracked-provider", "m", 1, -5)
+        assert self.tracker.snapshot().record_count == 0
+
+    @pytest.mark.asyncio
+    async def test_record_rejects_non_integer_token_counts(self):
+        with pytest.raises(UsageValidationError, match="prompt_tokens"):
+            await self.tracker.record("tracked-provider", "m", 1.5, 5)  # type: ignore[arg-type]
+        with pytest.raises(UsageValidationError, match="completion_tokens"):
+            await self.tracker.record("tracked-provider", "m", 1, True)  # type: ignore[arg-type]
+        assert self.tracker.snapshot().record_count == 0
+
+    @pytest.mark.asyncio
+    async def test_record_accepts_zero_token_counts(self):
+        record = await self.tracker.record("tracked-provider", "m", 0, 0)
+        assert record.total_tokens == 0
+        assert self.tracker.snapshot().record_count == 1
 
     @pytest.mark.asyncio
     async def test_record_creates_usage_record(self):

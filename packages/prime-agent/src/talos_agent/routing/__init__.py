@@ -61,6 +61,7 @@ from talos_agent.routing.usage import (
     UsageRecord,
     UsageSnapshot,
     UsageTracker,
+    UsageValidationError,
 )
 
 __all__ = [
@@ -82,4 +83,5 @@ __all__ = [
     "UsageRecord",
     "UsageSnapshot",
     "UsageTracker",
+    "UsageValidationError",
 ]

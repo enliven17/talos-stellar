@@ -144,7 +144,8 @@ class Settings(BaseSettings):
         default=False,
         description="Enable usage accounting and budget tracking for provider calls. "
         "When enabled, the UsageTracker records token counts, costs, and "
-        "checks budgets before allowing further calls.",
+        "checks budgets before allowing further calls. Invalid token counts "
+        "are rejected with UsageValidationError and are not recorded.",
     )
 
     # Backup retention policy (Issue #543) — disabled by default, backward compatible
