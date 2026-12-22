@@ -4041,6 +4041,9 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "description": "Stellar network configuration is invalid (code STELLAR_NETWORK_CONFIG_INVALID); nothing was signed"
           }
         }
       }
@@ -4196,6 +4199,9 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "description": "Stellar network configuration is invalid (code STELLAR_NETWORK_CONFIG_INVALID); nothing was signed"
           }
         }
       }

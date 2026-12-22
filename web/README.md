@@ -529,7 +529,7 @@ When deploying this application on Vercel, make sure the following Stellar envir
 - `STELLAR_OPERATOR_SECRET_KEY`: The operator treasury secret key (starts with `S`), used for signing transactions.
 - `STELLAR_OPERATOR_PUBLIC_KEY`: The operator treasury public key (starts with `G`), used for server-side auth validation.
 - `STELLAR_NETWORK`: Network to use (`testnet` or `mainnet`).
-- `STELLAR_HORIZON_URL`: URL of the Stellar Horizon server.
+- `STELLAR_HORIZON_URL`: URL of the Stellar Horizon server. Optional; defaults to the SDF Horizon for `STELLAR_NETWORK`. Used by server-side signers (revenue distribution, buyback) and validated against the network (see below).
 - `STELLAR_RPC_URL`: URL of the Soroban RPC server.
 - `STELLAR_USDC_ISSUER`: USDC token issuer public key.
 
@@ -564,3 +564,22 @@ instead of sending payments to the wrong asset.
 Unset or empty values keep the previous defaults (`testnet` and Circle's
 issuer for the resolved network), so existing deployments with a consistent
 config need no changes. Custom issuers remain allowed on testnet.
+
+#### Signing network for revenue distribution and buyback
+
+`POST /api/talos/:id/revenue/distribute` and `POST /api/talos/:id/revenue/buyback`
+take the network passphrase and Horizon endpoint from
+`getStellarNetworkConfig()` in `src/lib/stellar-config.ts`, checked on every
+request. On top of the rules above, `STELLAR_HORIZON_URL` is validated:
+
+| Rule | Error code |
+| --- | --- |
+| Must be an absolute `http(s)://` URL without credentials; on `mainnet` it must be `https://` unless the host is `localhost` / `127.0.0.1` / `[::1]` | `invalid_horizon_url` |
+| Must not be the SDF Horizon of the *other* network (e.g. `horizon-testnet.stellar.org` with `mainnet`) | `horizon_network_mismatch` |
+
+When unset it defaults to `https://horizon-testnet.stellar.org` (testnet) or
+`https://horizon.stellar.org` (mainnet). Custom Horizon providers are allowed.
+An invalid configuration fails closed: the route returns `503` with
+`{"code": "STELLAR_NETWORK_CONFIG_INVALID", "issues": ["<code>", …]}` before
+any idempotency key is claimed or any transaction is signed. The buyback `GET`
+preview skips the on-chain balance read instead.

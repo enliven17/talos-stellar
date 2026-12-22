@@ -3111,6 +3111,13 @@ export interface operations {
             };
             404: components["responses"]["NotFoundError"];
             500: components["responses"]["InternalError"];
+            /** @description Stellar network configuration is invalid (code STELLAR_NETWORK_CONFIG_INVALID); nothing was signed */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     getDistributePreview: {
@@ -3209,6 +3216,13 @@ export interface operations {
             };
             404: components["responses"]["NotFoundError"];
             500: components["responses"]["InternalError"];
+            /** @description Stellar network configuration is invalid (code STELLAR_NETWORK_CONFIG_INVALID); nothing was signed */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     getTalosWallet: {

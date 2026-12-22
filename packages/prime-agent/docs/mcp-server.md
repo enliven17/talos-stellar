@@ -13,7 +13,10 @@ uv run talos-agent mcp
 
 The server reads from stdin and writes JSON-RPC 2.0 responses to stdout.
 Diagnostic messages go to stderr so they don't interfere with the
-protocol stream.
+protocol stream. Input reads run off the event loop, and each decoded input
+line is limited to 1,048,576 characters including its line terminator. An
+oversized line is discarded and receives a JSON-RPC parse error; the server
+then continues with the next line. EOF shuts the server down cleanly.
 
 ## Allowlist
 

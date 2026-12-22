@@ -27,6 +27,7 @@ Design notes
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sys
@@ -108,6 +109,9 @@ INTERNAL_ERROR = -32603
 # MCP-specific errors (use the -32000 to -32099 band)
 UNKNOWN_TOOL = -32001
 TOOL_DENIED = -32002
+
+# Maximum decoded characters in one line, including its line terminator.
+MAX_LINE_LENGTH = 1_048_576
 
 
 def _error(code: int, message: str, data: Any | None = None) -> dict[str, Any]:
@@ -368,9 +372,17 @@ class _MCPError(Exception):
 # ── Stdio run loop ────────────────────────────────────────────────────────────
 
 
-def _read_lines(stream: TextIO) -> list[str]:
-    """Read all available lines from a stream (non-blocking for testing)."""
-    return stream.readlines()
+async def _read_line(stream: TextIO) -> tuple[str | None, bool]:
+    """Read one bounded line off the event loop, discarding oversized input."""
+    raw_line = await asyncio.to_thread(stream.readline, MAX_LINE_LENGTH + 1)
+    if not raw_line:
+        return None, False
+    if len(raw_line) <= MAX_LINE_LENGTH:
+        return raw_line, False
+
+    while raw_line and not raw_line.endswith("\n"):
+        raw_line = await asyncio.to_thread(stream.readline, MAX_LINE_LENGTH + 1)
+    return None, True
 
 
 async def run_stdio(
@@ -383,7 +395,9 @@ async def run_stdio(
     """Run the MCP server on stdio.
 
     Reads line-delimited JSON-RPC from ``stdin`` and writes responses to
-    ``stdout``. Exits cleanly on EOF.
+    ``stdout``. Lines are limited to :data:`MAX_LINE_LENGTH` characters,
+    including the line terminator. Input reads run off the event loop.
+    Exits cleanly on EOF.
 
     Parameters
     ----------
@@ -396,7 +410,25 @@ async def run_stdio(
     in_stream = stdin or sys.stdin
     out_stream = stdout or sys.stdout
 
-    for raw_line in in_stream:
+    while True:
+        raw_line, too_long = await _read_line(in_stream)
+        if raw_line is None and not too_long:
+            break
+        if too_long:
+            response = _response(
+                None,
+                error=_error(
+                    PARSE_ERROR,
+                    f"Line exceeds maximum length of {MAX_LINE_LENGTH} characters",
+                ),
+            )
+            out_line = json.dumps(response)
+            print(out_line, file=out_stream, flush=True)
+            if on_line:
+                on_line(out_line)
+            continue
+
+        assert raw_line is not None
         line = raw_line.strip()
         if not line:
             continue
