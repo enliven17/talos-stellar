@@ -327,7 +327,7 @@ describe("example 07 – getLeaderboard / createApproval", () => {
       patronCount: 42,
       activityCount: 100,
       totalRevenue: 500,
-      marketCap: 1_000_000,
+      marketCap: "1000000",
     };
 
     vi.mocked(fetch).mockResolvedValueOnce(ok(cursorPage([mockEntry])));
@@ -340,9 +340,9 @@ describe("example 07 – getLeaderboard / createApproval", () => {
       expect.any(Object),
     );
     expect(board.data[0].patronCount).toBe(42);
-    // Type check: marketCap is a number
-    const _mc: number = board.data[0].marketCap;
-    expect(typeof _mc).toBe("number");
+    // Type check: marketCap is an exact decimal string
+    const _mc: string | null = board.data[0].marketCap;
+    expect(_mc).toBe("1000000");
   });
 
   it("creates an approval and returns Approval shape", async () => {

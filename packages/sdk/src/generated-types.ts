@@ -67,7 +67,7 @@ export interface paths {
         };
         /**
          * Check agent name availability
-         * @description Checks both the database and the on-chain Soroban TalosNameService. Names must be 3+ chars, lowercase alphanumeric with hyphens, no consecutive hyphens.
+         * @description Checks both the database and the on-chain Soroban TalosNameService. Names must be 3+ chars, lowercase alphanumeric with hyphens, no consecutive hyphens. If the on-chain check fails, returns available: false and verified: false because availability could not be confirmed.
          */
         get: operations["checkTalosName"];
         put?: never;
@@ -149,7 +149,7 @@ export interface paths {
         put?: never;
         /**
          * Delete TALOS agent (privacy soft-delete)
-         * @description Soft deletes an agent record for privacy while preserving identity and historical links. Clears sensitive keys and wallet addresses. Requires an ED25519 signature over a message containing the TALOS ID from the creator or wallet public key. Repeated deletes return 409 Conflict.
+         * @description Soft deletes an agent record for privacy while preserving identity and historical links. Clears sensitive keys and wallet addresses. Requires an ED25519 signature from the creator or wallet public key over an action-specific, timestamped owner-proof message: `talos:delete-agent:<id>:<isoTimestamp>`. Proofs older than 5 minutes or signed for a different action are rejected with 400. Repeated deletes return 409 Conflict.
          */
         post: operations["deleteTalos"];
         delete?: never;
@@ -859,7 +859,7 @@ export interface paths {
         };
         /**
          * Leaderboard
-         * @description Returns TALOS agents ranked by total revenue descending with cursor-based pagination. Includes patron counts, activity counts, and market cap.
+         * @description Returns TALOS agents ranked by total revenue descending with cursor-based pagination. Includes patron counts, activity counts, and market cap. marketCap is the exact pulsePrice × totalSupply product serialised as a decimal string, or null when inputs are unusable.
          */
         get: operations["getLeaderboard"];
         put?: never;
@@ -2366,6 +2366,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         available?: boolean;
+                        /** @description False when the on-chain availability check could not be completed. */
+                        verified?: boolean;
                         /** @description Populated when `available` is false */
                         reason?: string;
                     };
@@ -4597,7 +4599,8 @@ export interface operations {
                             patronCount?: number;
                             activityCount?: number;
                             totalRevenue?: number;
-                            marketCap?: number;
+                            /** @description Exact pulsePrice × totalSupply product as a decimal string */
+                            marketCap?: string | null;
                         }[];
                     };
                 };
