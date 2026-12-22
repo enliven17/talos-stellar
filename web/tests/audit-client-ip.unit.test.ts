@@ -20,6 +20,7 @@ vi.mock("@stellar/stellar-sdk", () => ({
 }));
 
 import { verifyAgentApiKey } from "@/lib/auth";
+import { createVersionedOwnerProofMessage } from "@/lib/api-key-owner-message";
 import { POST } from "@/app/api/talos/[id]/regenerate-key/route";
 
 function selectChain(rows: unknown[]) {
@@ -89,7 +90,7 @@ describe("key regeneration audit IP", () => {
       headers: { "content-type": "application/json", "x-forwarded-for": chain },
       body: JSON.stringify({
         stellarPublicKey: `G${"A".repeat(55)}`, signature: "test-signature",
-        message: "regenerate-key:talos_1",
+        message: createVersionedOwnerProofMessage("regenerate-key", "talos_1"),
       }),
     });
     const response = await POST(request, { params: Promise.resolve({ id: "talos_1" }) });
