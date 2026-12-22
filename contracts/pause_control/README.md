@@ -19,7 +19,7 @@ Stored state for a single paused domain.
 ```rust
 pub struct PauseStatus {
     pub paused: bool,
-    pub paused_by: Address,   // address that triggered the pause/unpause
+    pub paused_by: Address,   // address that triggered the pause (preserved after unpause/expiry)
     pub paused_at: u64,       // ledger timestamp when pause was set
     pub expires_at: u64,      // Unix timestamp (seconds) of auto-expiry; 0 = indefinite
 }
@@ -63,7 +63,8 @@ Lift an active pause immediately.
 | `auth_addr` | `&Address` | Address that must authorise this call |
 
 - Panics with `"Domain is not paused"` if no active pause exists.
-- Emits event `("dom_resm", auth_addr)` with data `(domain_id,)`.
+- Preserves the original `paused_by` and `paused_at` in `PauseStatus` while setting `paused: false` and `expires_at: 0`.
+- Emits event `("dom_resm", auth_addr)` with data `(domain_id,)` recording the unpausing actor.
 
 ---
 
@@ -116,6 +117,22 @@ Return the full `PauseStatus` record, or `None` if the domain has never been pau
 ### `require_not_paused(env, domain_id)`
 
 Low-level panic guard — panics with `"Domain is paused"` without running expiry first. Prefer `check_not_paused` for most use cases.
+
+---
+
+### `remaining_seconds(env, domain_id) -> Option<u64>`
+
+Read-only helper - returns how many seconds remain in the active pause on a domain, recomputed from `expires_at` and the current ledger timestamp:
+
+| Condition | Return |
+|-----------|--------|
+| No pause record, `paused == false`, or indefinite pause (`expires_at == 0`) | `None` |
+| Pause has elapsed (`now >= expires_at`) | `Some(0)` |
+| Time still remaining | `Some(expires_at - now)` |
+
+- Never writes storage, never clears the pause record, and never emits events - unlike `expire_if_elapsed`, an elapsed pause is **not** cleared by this call.
+- Callers that want an elapsed record cleared must call `expire_if_elapsed` or `check_not_paused` themselves.
+- `None` means "no finite deadline exists": either the domain is not paused or the pause is indefinite. Use `is_paused` / `get_pause_status` to distinguish those cases.
 
 ---
 
