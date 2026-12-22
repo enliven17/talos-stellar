@@ -980,6 +980,37 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/contract-events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List indexed Soroban contract events
+         * @description Paginated list of Soroban contract events indexed from the Stellar network.
+         *
+         *     Events are ordered by the canonical Soroban cursor tuple `(ledger_sequence, tx_index_in_ledger, event_index_in_tx)` and paginated using opaque cursors of the form `${ledger}_${txIndex}_${eventIndex}`.
+         *
+         *     **Cursor rules:**
+         *     - Cursors must be values returned by a previous response's `nextCursor` field.
+         *     - Malformed, oversized, or unknown cursors return **400** — the endpoint never silently restarts from the first page.
+         *     - Valid `${ledger}_${txIndex}_${eventIndex}` cursors produced by earlier responses remain accepted across restarts.
+         *
+         *     **Limit rules:**
+         *     - Parsed strictly: floats (`1.5`), negatives (`-1`), non-numeric strings (`abc`), and empty strings are rejected with **400**.
+         *     - Values above the maximum (100) are silently clamped to 100.
+         */
+        get: operations["listContractEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/jobs": {
         parameters: {
             query?: never;
@@ -4725,6 +4756,81 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    listContractEvents: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Number of events per page (1–100, default 25). Values above 100 are clamped. Non-integer or non-positive values return 400.
+                 * @example 25
+                 */
+                limit?: number;
+                /**
+                 * @description Opaque pagination cursor from a previous response's `nextCursor` field. Format: `${ledger}_${txIndex}_${eventIndex}`. Malformed or unknown cursors return 400.
+                 * @example 48531902_3_7
+                 */
+                cursor?: string;
+                /**
+                 * @description Filter to events emitted by this contract address.
+                 * @example CAABC1234...
+                 */
+                contract?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Page of contract events */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        events: {
+                            /**
+                             * @description Opaque cursor identifying this event's position in the ledger.
+                             * @example 48531902_3_7
+                             */
+                            cursor: string;
+                            /** @example 48531902 */
+                            ledger: number;
+                            /** @example 3 */
+                            txIndex: number;
+                            /** @example 7 */
+                            eventIndex: number;
+                            /** @example abc123... */
+                            txHash: string;
+                            /** @example CAABC... */
+                            contractId: string;
+                            /** @description Decoded topic values; topics[0] is always the event-type symbol. */
+                            topics: unknown[];
+                            /** @description Decoded event data payload. */
+                            data: unknown;
+                        }[];
+                        /**
+                         * @description Pass to the next request's `cursor` parameter. Null on the last page.
+                         * @example 48531902_3_7
+                         */
+                        nextCursor: string | null;
+                    };
+                };
+            };
+            /** @description Invalid `limit` value or malformed / unknown `cursor` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example Invalid or unknown cursor */
+                        error?: string;
+                    };
+                };
             };
         };
     };
