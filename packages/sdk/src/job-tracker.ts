@@ -449,6 +449,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
   private isTerminal = false;
   private isClosed = false;
   private isCleanedUp = false;
+  private finalReadInFlight = false;
   private isPolling = false;
   private isFallbackEngaged = false;
   private trackerState: JobTrackerState = "connecting";
@@ -1040,8 +1041,9 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
   }): Promise<void> {
     if (this.isTerminal || this.isClosed) return;
     this.isTerminal = true;
-    // Release stream readers and timers before the final read (#1516).
-    this.cleanup();
+    // Release stream readers and timers before the final read (#1516), but keep
+    // the abort signal live so a caller abort can still cancel that read.
+    this.cleanup({ keepSignal: true });
 
     if (
       details.revision != null &&
@@ -1055,16 +1057,20 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     // Use the terminal event only when it carries a complete job; otherwise read
     // the authoritative job and surface a failed read as an error (#1666).
     let finalJob: CommerceJob;
+    this.finalReadInFlight = true;
     try {
       finalJob = isCompleteJob(details.job)
         ? { ...details.job, id: this.jobId, status: details.status }
-        : await this.client.getJobResult(this.jobId);
+        : await this.client.getJobResult(this.jobId, { signal: this.abortController.signal });
     } catch (error) {
       if (this.isClosed) return;
       this.setState("terminal", { status: "error" });
       this.enqueue({ kind: "error", error });
       this.rejectResult(error);
       return;
+    } finally {
+      this.finalReadInFlight = false;
+      this.abortController.abort();
     }
     if (this.isClosed) return;
     this.setState("terminal", { source: details.source, status: details.status });
@@ -1143,7 +1149,8 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
   // ── Abort & Cleanup ─────────────────────────────────────────────────────────
 
   private handleAbort(error: unknown): void {
-    if (this.isClosed || this.isTerminal) return;
+    // A caller abort or deadline still applies while the final result read runs.
+    if (this.isClosed || (this.isTerminal && !this.finalReadInFlight)) return;
     this.isClosed = true;
     this.isTerminal = true;
     this.setState("terminal", {
@@ -1189,21 +1196,22 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     });
   }
 
-  private cleanup(): void {
-    if (this.isCleanedUp) return;
-    this.isCleanedUp = true;
-    if (this.stream) {
-      try {
-        this.stream.close();
-      } catch {
-        // ignore
+  private cleanup(options: { keepSignal?: boolean } = {}): void {
+    if (!this.isCleanedUp) {
+      this.isCleanedUp = true;
+      if (this.stream) {
+        try {
+          this.stream.close();
+        } catch {
+          // ignore
+        }
       }
+      for (const t of this.activeTimers) {
+        clearTimeout(t);
+      }
+      this.activeTimers.clear();
     }
-    for (const t of this.activeTimers) {
-      clearTimeout(t);
-    }
-    this.activeTimers.clear();
-    this.abortController.abort();
+    if (!options.keepSignal) this.abortController.abort();
   }
 
   private setState(

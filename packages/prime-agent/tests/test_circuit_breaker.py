@@ -151,6 +151,32 @@ class TestResolveProviderFromUrl:
     def test_empty_url(self):
         assert _resolve_provider_from_url("") == "talos_web_api"
 
+    def test_box_domain_does_not_match_x_provider(self):
+        assert _resolve_provider_from_url("https://box.com") == "talos_web_api"
+
+    def test_provider_in_path_or_query_does_not_affect_routing(self):
+        assert _resolve_provider_from_url(
+            "https://box.com/path/groq.com?next=https://x.com"
+        ) == "talos_web_api"
+
+    def test_domain_suffix_attack_does_not_match_provider(self):
+        assert _resolve_provider_from_url("https://api.groq.com.attacker.test") == "talos_web_api"
+
+    def test_exact_provider_subdomains_are_supported(self):
+        assert _resolve_provider_from_url("https://v2.api.groq.com:443/chat") == "groq"
+        assert _resolve_provider_from_url("https://sub.discord.com/api") == "discord"
+
+    def test_userinfo_cannot_spoof_provider_hostname(self):
+        assert _resolve_provider_from_url("https://x.com@box.com/api") == "talos_web_api"
+
+    def test_unrelated_telegram_hostname_does_not_match(self):
+        assert _resolve_provider_from_url("https://example.com/telegram") == "talos_web_api"
+
+    def test_stellar_provider_name_in_query_does_not_match(self):
+        assert _resolve_provider_from_url("https://example.com/?next=horizon.stellar.org") == "talos_web_api"
+
+    def test_malformed_url_falls_back(self):
+        assert _resolve_provider_from_url("https://[::1") == "talos_web_api"
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # ProviderCircuitBreaker — state machine (async tests)

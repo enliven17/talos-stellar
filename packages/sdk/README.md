@@ -534,6 +534,56 @@ wallet, custody service, or custom provider. Signing is opt-in and existing
 clients are unchanged. See [the request-signing operations guide](../../docs/sdk-request-signing.md)
 for canonicalization, limits, observability, rollout, and rollback.
 
+### Server-side request signature verification
+
+The SDK exports `verifyRequestSignature` for servers that need to verify
+requests signed with the `talos-request-v1` format. It reconstructs the
+canonical request, verifies the Ed25519 signature, enforces a timestamp
+window, and claims the request nonce through a caller-supplied store.
+
+```typescript
+import {
+  verifyRequestSignature,
+  type RequestNonceStore,
+} from "@talos-protocol/sdk";
+
+// These values should be reconstructed from the incoming HTTP request
+// using the same request data and signature metadata that were signed.
+const canonicalRequest = getCanonicalRequestFromIncomingRequest(req);
+const signature = getSignatureFromIncomingRequest(req);
+
+const nonceStore: RequestNonceStore = {
+  async claim(keyId, nonce, expiresAt) {
+    // This operation must be atomic across concurrent requests and
+    // server instances. A database unique constraint on (keyId, nonce)
+    // is one suitable implementation.
+    return await database.claimRequestNonce({
+      keyId,
+      nonce,
+      expiresAt,
+    });
+  },
+};
+
+const result = await verifyRequestSignature(
+  canonicalRequest,
+  signature,
+  {
+    nonceStore,
+    maxAgeMs: 5 * 60 * 1000,    // Default: 5 minutes
+    maxFutureSkewMs: 30 * 1000, // Default: 30 seconds
+  },
+);
+
+if (!result.valid) {
+  // Reject the request. Do not process its operation.
+  console.error("Request verification failed:", result.reason);
+  return;
+}
+
+// Continue with the authenticated request.
+```
+
 ## API Reference
 
 ### Talos Management

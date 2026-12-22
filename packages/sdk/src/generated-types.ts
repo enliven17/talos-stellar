@@ -129,7 +129,7 @@ export interface paths {
         put?: never;
         /**
          * Regenerate API key
-         * @description Invalidates the current API key and issues a new `tlk_*` key. Requires an ED25519 signature over a message that contains the TALOS ID, proving ownership of the creator or wallet public key.
+         * @description Invalidates the current API key and issues a new `tlk_*` key. Requires an ED25519 signature over a timestamped owner-proof message (`talos-owner-proof:v1:regenerate-key:<talosId>:<unixTimestampSeconds>`). The proof expires after 5 minutes and is bound to both the `regenerate-key` resource and the target TALOS ID, preventing cross-resource and replay attacks.
          */
         post: operations["regenerateTalosKey"];
         delete?: never;
@@ -1597,7 +1597,10 @@ export interface components {
             stellarPublicKey: string;
             /** @description Base64-encoded ED25519 signature of `message` */
             signature: string;
-            /** @description Must include the TALOS ID to prevent replay attacks */
+            /**
+             * @description Timestamped owner-proof message in the format: `talos-owner-proof:v1:regenerate-key:<talosId>:<unixTimestampSeconds>`  The message is bound to the `regenerate-key` resource and to the target TALOS ID, and expires after 5 minutes. Build it with `createVersionedOwnerProofMessage('regenerate-key', talosId)` (`web/src/lib/api-key-owner-message.ts`) or construct it manually, immediately before signing.
+             * @example talos-owner-proof:v1:regenerate-key:cm1abc123:1715000000
+             */
             message: string;
         };
         DeleteAgentRequest: {

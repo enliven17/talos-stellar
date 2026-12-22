@@ -101,6 +101,17 @@ class BudgetConfig:
 DEFAULT_MAX_RECORDS: int = 10_000
 
 
+class UsageValidationError(ValueError):
+    """Raised when usage token counts are invalid."""
+
+
+def _validate_token_count(name: str, value: int) -> int:
+    # bool is an int subclass; True/False are never meaningful token counts.
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise UsageValidationError(f"{name} must be a non-negative integer")
+    return value
+
+
 class UsageTracker:
     """Tracks token and cost usage per provider.
 
@@ -207,9 +218,9 @@ class UsageTracker:
         model:
             The model used.
         prompt_tokens:
-            Number of input/prompt tokens.
+            Number of input/prompt tokens (non-negative integer).
         completion_tokens:
-            Number of output/completion tokens.
+            Number of output/completion tokens (non-negative integer).
         success:
             Whether the call succeeded.
 
@@ -217,7 +228,17 @@ class UsageTracker:
         -------
         UsageRecord
             The newly created usage record.
+
+        Raises
+        ------
+        UsageValidationError
+            If either token count is not a non-negative integer. Nothing is
+            recorded in that case.
         """
+        prompt_tokens = _validate_token_count("prompt_tokens", prompt_tokens)
+        completion_tokens = _validate_token_count(
+            "completion_tokens", completion_tokens
+        )
         total_tokens = prompt_tokens + completion_tokens
 
         # Calculate cost
@@ -506,4 +527,5 @@ __all__ = [
     "UsageRecord",
     "UsageSnapshot",
     "UsageTracker",
+    "UsageValidationError",
 ]

@@ -1,4 +1,4 @@
-import { Keypair } from "@stellar/stellar-sdk";
+import { Keypair, StrKey } from "@stellar/stellar-sdk";
 
 export const REQUEST_SIGNATURE_VERSION = "talos-request-v1" as const;
 
@@ -213,6 +213,184 @@ export async function canonicalizeRequest(request: CanonicalRequest): Promise<Ui
   );
 }
 
+/**
+ * The caller supplies an implementation backed by its own storage system.
+ *
+ * claim must be atomic: concurrent calls for the same keyId and nonce must
+ * allow at most one call to return true.
+ *
+ * expiresAt is a Unix timestamp in milliseconds.
+ */
+export interface RequestNonceStore {
+  claim(
+    keyId: string,
+    nonce: string,
+    expiresAt: number,
+  ): Promise<boolean>;
+}
+
+export type RequestVerificationFailure =
+  | "INVALID_INPUT"
+  | "UNSUPPORTED_ALGORITHM"
+  | "INVALID_SIGNATURE"
+  | "EXPIRED"
+  | "NOT_YET_VALID"
+  | "REPLAYED_NONCE"
+  | "NONCE_STORE_ERROR";
+
+export type RequestVerificationResult =
+  | { valid: true }
+  | { valid: false; reason: RequestVerificationFailure };
+
+export interface VerifyRequestSignatureOptions {
+  /** Maximum permitted age of a signed request, in milliseconds. */
+  maxAgeMs?: number;
+  /** Maximum permitted future timestamp difference, in milliseconds. */
+  maxFutureSkewMs?: number;
+  /** Current Unix time in milliseconds. Defaults to Date.now(). */
+  now?: number;
+  /** Required caller-provided atomic nonce store. */
+  nonceStore: RequestNonceStore;
+}
+
+function verificationFailure(
+  reason: RequestVerificationFailure,
+): RequestVerificationResult {
+  return { valid: false, reason };
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.length);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+/**
+ * Verifies a talos-request-v1 Ed25519 signature on the server.
+ *
+ * The signature keyId must be the signer's Stellar G... public key.
+ * The caller remains responsible for trusting and authorizing that key.
+ *
+ * Signature verification and timestamp validation happen before the nonce
+ * is claimed. The nonce store must implement an atomic claim operation.
+ */
+export async function verifyRequestSignature(
+  request: CanonicalRequest,
+  signature: SignatureResult,
+  options: VerifyRequestSignatureOptions,
+): Promise<RequestVerificationResult> {
+  if (
+    !request ||
+    !signature ||
+    !options ||
+    !options.nonceStore ||
+    typeof options.nonceStore.claim !== "function"
+  ) {
+    return verificationFailure("INVALID_INPUT");
+  }
+
+  const maxAgeMs = options.maxAgeMs ?? 300_000;
+  const maxFutureSkewMs = options.maxFutureSkewMs ?? 30_000;
+  const now = options.now ?? Date.now();
+
+  if (
+    !Number.isFinite(maxAgeMs) ||
+    maxAgeMs < 0 ||
+    !Number.isFinite(maxFutureSkewMs) ||
+    maxFutureSkewMs < 0 ||
+    !Number.isFinite(now)
+  ) {
+    return verificationFailure("INVALID_INPUT");
+  }
+
+  if (
+    signature.algorithm !== "ed25519" ||
+    typeof signature.keyId !== "string" ||
+    !signature.keyId ||
+    !(signature.signature instanceof Uint8Array) ||
+    signature.signature.length !== 64
+  ) {
+    return verificationFailure(
+      signature?.algorithm !== "ed25519"
+        ? "UNSUPPORTED_ALGORITHM"
+        : "INVALID_INPUT",
+    );
+  }
+
+  if (
+    typeof request.timestamp !== "string" ||
+    !request.timestamp ||
+    !Number.isFinite(Date.parse(request.timestamp))
+  ) {
+    return verificationFailure("INVALID_INPUT");
+  }
+
+  const timestamp = Date.parse(request.timestamp);
+
+  if (now - timestamp > maxAgeMs) {
+    return verificationFailure("EXPIRED");
+  }
+
+  if (timestamp - now > maxFutureSkewMs) {
+    return verificationFailure("NOT_YET_VALID");
+  }
+
+  let canonicalBytes: Uint8Array;
+
+  try {
+    canonicalBytes = await canonicalizeRequest(request);
+  } catch {
+    return verificationFailure("INVALID_INPUT");
+  }
+
+  let publicKeyBytes: Uint8Array;
+
+  try {
+    publicKeyBytes = StrKey.decodeEd25519PublicKey(signature.keyId);
+  } catch {
+    return verificationFailure("INVALID_INPUT");
+  }
+
+  try {
+    const cryptoKey = await globalThis.crypto.subtle.importKey(
+      "raw",
+      toArrayBuffer(publicKeyBytes),
+      { name: "Ed25519" },
+      false,
+      ["verify"],
+    );
+
+    const valid = await globalThis.crypto.subtle.verify(
+      { name: "Ed25519" },
+      cryptoKey,
+      toArrayBuffer(signature.signature),
+      toArrayBuffer(canonicalBytes),
+    );
+
+    if (!valid) {
+      return verificationFailure("INVALID_SIGNATURE");
+    }
+  } catch {
+    return verificationFailure("INVALID_SIGNATURE");
+  }
+
+  try {
+    const claimed = await options.nonceStore.claim(
+      signature.keyId,
+      request.nonce,
+      timestamp + maxAgeMs,
+    );
+
+    if (!claimed) {
+      return verificationFailure("REPLAYED_NONCE");
+    }
+  } catch {
+    return verificationFailure("NONCE_STORE_ERROR");
+  }
+
+  return { valid: true };
+}
+
 export async function detectSignerCapability(
   signer: RequestSigner,
   capability: SigningCapability,
@@ -404,6 +582,11 @@ export class StellarKeypairSigner implements RequestSigner {
   }
 }
 
+/**
+ * Encode raw signature bytes for the `X-Talos-Signature` header. The wire
+ * encoding is base64url (RFC 4648 section 5), the only alphabet the server
+ * verifier accepts. Pinned by `tests/signing.test.ts`.
+ */
 export function encodeSignature(bytes: Uint8Array): string {
   return base64Url(bytes);
 }

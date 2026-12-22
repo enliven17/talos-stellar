@@ -100,6 +100,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from talos_agent.observability import log
+from talos_agent.sql_identifiers import quote_identifier
 from talos_agent.state_classify import (
     StateCategory,
     registered_classification,
@@ -178,6 +179,8 @@ class RestoreTableDiff:
     removed_keys: list[str] = field(default_factory=list)
     changed_keys: list[str] = field(default_factory=list)
     key_column: str | None = None
+    # Set when the table could not be read; the counts are then meaningless.
+    skipped_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -196,6 +199,8 @@ class RestoreStateDiff:
     tables_removed: list[str] = field(default_factory=list)
     tables_changed: list[str] = field(default_factory=list)
     unchanged_tables: list[str] = field(default_factory=list)
+    # Tables that could not be read. They are left out of the row totals.
+    tables_skipped: list[str] = field(default_factory=list)
     total_rows_before: int = 0
     total_rows_after: int = 0
     would_commit: bool = True
@@ -207,6 +212,7 @@ class RestoreStateDiff:
             "tables_removed": list(self.tables_removed),
             "tables_changed": list(self.tables_changed),
             "unchanged_tables": list(self.unchanged_tables),
+            "tables_skipped": list(self.tables_skipped),
             "total_rows_before": self.total_rows_before,
             "total_rows_after": self.total_rows_after,
             "would_commit": self.would_commit,
@@ -221,42 +227,37 @@ def _list_user_tables(conn: sqlite3.Connection) -> set[str]:
 
 
 def _table_row_count(conn: sqlite3.Connection, table: str) -> int:
-    try:
-        return int(conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])
-    except sqlite3.Error:
-        return 0
+    """Count rows, letting ``sqlite3.Error`` reach the caller to be reported."""
+    return int(
+        conn.execute(f"SELECT COUNT(*) FROM {quote_identifier(table)}").fetchone()[0]
+    )
 
 
 def _table_key_map(
     conn: sqlite3.Connection, table: str, key_column: str
 ) -> dict[str, str]:
     """Map primary-key -> stable non-sensitive fingerprint (never raw secret values)."""
-    try:
-        col_info = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
-        cols = [r[1] for r in col_info]
-        if key_column not in cols:
-            return {}
-        other_cols = sorted(c for c in cols if c != key_column)
-        select_cols = [key_column, *other_cols]
-        col_sql = ", ".join(f'"{c}"' for c in select_cols)
-        out: dict[str, str] = {}
-        for row in conn.execute(f'SELECT {col_sql} FROM "{table}"').fetchall():
-            key = row[0]
-            if key is None:
-                continue
-            key_s = str(key)
-            if _is_sensitive_key(key_s):
-                # Keep the fact that a sensitive key exists/changes, but redact the name.
-                key_s = f"<redacted:{len(key_s)}>"
-            # Fingerprint is only used for equality; never expose raw values.
-            payload = json.dumps(list(row[1:]), sort_keys=False, default=str)
-            fp = hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[
-                :16
-            ]
-            out[key_s] = fp
-        return out
-    except sqlite3.Error:
+    table_sql = quote_identifier(table)
+    col_info = conn.execute(f"PRAGMA table_info({table_sql})").fetchall()
+    cols = [r[1] for r in col_info]
+    if key_column not in cols:
         return {}
+    other_cols = sorted(c for c in cols if c != key_column)
+    col_sql = ", ".join(quote_identifier(c) for c in [key_column, *other_cols])
+    out: dict[str, str] = {}
+    for row in conn.execute(f"SELECT {col_sql} FROM {table_sql}").fetchall():
+        key = row[0]
+        if key is None:
+            continue
+        key_s = str(key)
+        if _is_sensitive_key(key_s):
+            # Keep the fact that a sensitive key exists/changes, but redact the name.
+            key_s = f"<redacted:{len(key_s)}>"
+        # Fingerprint is only used for equality; never expose raw values.
+        payload = json.dumps(list(row[1:]), sort_keys=False, default=str)
+        fp = hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:16]
+        out[key_s] = fp
+    return out
 
 
 def compute_restore_state_diff(
@@ -266,7 +267,8 @@ def compute_restore_state_diff(
     """Compare active vs staged SQLite state for a restore dry-run.
 
     Missing current DB is treated as empty. Sensitive key names are redacted;
-    row values are never returned.
+    row values are never returned. A table that cannot be read is listed in
+    ``tables_skipped`` instead of being reported as empty.
     """
     staged_path = Path(staged_db_path)
     if not staged_path.exists():
@@ -285,12 +287,31 @@ def compute_restore_state_diff(
         diff = RestoreStateDiff(would_commit=True)
 
         for table in all_tables:
-            before = (
-                _table_row_count(current_conn, table) if current_conn is not None else 0
-            )
-            after = (
-                _table_row_count(staged_conn, table) if table in staged_tables else 0
-            )
+            in_current = current_conn is not None and table in current_tables
+            in_staged = table in staged_tables
+            key_col = _TABLE_KEY_COLUMNS.get(table)
+            before_keys: dict[str, str] = {}
+            after_keys: dict[str, str] = {}
+            try:
+                before = _table_row_count(current_conn, table) if in_current else 0
+                after = _table_row_count(staged_conn, table) if in_staged else 0
+                if key_col is not None:
+                    if in_current:
+                        before_keys = _table_key_map(current_conn, table, key_col)
+                    if in_staged:
+                        after_keys = _table_key_map(staged_conn, table, key_col)
+            except (sqlite3.Error, ValueError) as exc:
+                # Only the error type is kept: SQLite messages can quote stored data.
+                diff.tables.append(
+                    RestoreTableDiff(
+                        table=table,
+                        key_column=key_col,
+                        skipped_reason=type(exc).__name__,
+                    )
+                )
+                diff.tables_skipped.append(table)
+                continue
+
             table_diff = RestoreTableDiff(
                 table=table,
                 before_count=before,
@@ -298,19 +319,8 @@ def compute_restore_state_diff(
                 delta=after - before,
             )
 
-            key_col = _TABLE_KEY_COLUMNS.get(table)
             if key_col is not None:
                 table_diff.key_column = key_col
-                before_keys = (
-                    _table_key_map(current_conn, table, key_col)
-                    if current_conn is not None
-                    else {}
-                )
-                after_keys = (
-                    _table_key_map(staged_conn, table, key_col)
-                    if table in staged_tables
-                    else {}
-                )
                 before_set = set(before_keys)
                 after_set = set(after_keys)
                 table_diff.added_keys = sorted(after_set - before_set)
@@ -1413,8 +1423,11 @@ class StagedRestoreManager:
                             if isinstance(row, dict):
                                 cols = list(row.keys())
                                 placeholders = ", ".join(["?"] * len(cols))
-                                col_names = ", ".join([f'"{c}"' for c in cols])
-                                sql = f'INSERT OR REPLACE INTO "{table_name}" ({col_names}) VALUES ({placeholders})'
+                                col_names = ", ".join(quote_identifier(c) for c in cols)
+                                sql = (
+                                    f"INSERT OR REPLACE INTO {quote_identifier(table_name)} "
+                                    f"({col_names}) VALUES ({placeholders})"
+                                )
                                 staged_db._conn.execute(sql, list(row.values()))
                         staged_db._conn.commit()
 
@@ -1428,7 +1441,7 @@ class StagedRestoreManager:
             for table_name in _CHECKPOINT_TABLES:
                 try:
                     cnt = staged_db._conn.execute(
-                        f'SELECT COUNT(*) FROM "{table_name}"'
+                        f"SELECT COUNT(*) FROM {quote_identifier(table_name)}"
                     ).fetchone()[0]
                     staged_counts[table_name] = cnt
                 except sqlite3.OperationalError:
@@ -1484,7 +1497,9 @@ class StagedRestoreManager:
 
             for tbl in existing_tables:
                 if not tbl.startswith("sqlite_"):
-                    cnt = conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]
+                    cnt = conn.execute(
+                        f"SELECT COUNT(*) FROM {quote_identifier(tbl)}"
+                    ).fetchone()[0]
                     if cnt < 0:
                         raise InvariantError(f"Negative row count in table {tbl}")
 

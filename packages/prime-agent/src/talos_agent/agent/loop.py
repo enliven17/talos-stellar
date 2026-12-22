@@ -39,6 +39,7 @@ from talos_agent.routing import (
     RoutingConstraints,
     RoutingPolicy,
     UsageTracker,
+    UsageValidationError,
     _build_default_registry,
 )
 from talos_agent.routing.provider import TaskType
@@ -479,13 +480,21 @@ async def _routed_agent_loop(
             # Track usage
             if usage_tracker is not None:
                 usage = response_data.get("usage", {})
-                await usage_tracker.record(
-                    provider_name=used_provider,
-                    model=response_data.get("model", decision.model),
-                    prompt_tokens=usage.get("prompt_tokens", 0),
-                    completion_tokens=usage.get("completion_tokens", 0),
-                    success=True,
-                )
+                try:
+                    await usage_tracker.record(
+                        provider_name=used_provider,
+                        model=response_data.get("model", decision.model),
+                        prompt_tokens=usage.get("prompt_tokens", 0),
+                        completion_tokens=usage.get("completion_tokens", 0),
+                        success=True,
+                    )
+                except UsageValidationError as exc:
+                    log.warning(
+                        "usage_record_rejected",
+                        provider=used_provider,
+                        model=response_data.get("model", decision.model),
+                        reason=str(exc),
+                    )
 
             # Extract message from normalised response
             choices = response_data.get("choices", [])

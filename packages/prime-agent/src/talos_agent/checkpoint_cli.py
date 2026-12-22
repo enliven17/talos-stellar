@@ -634,6 +634,10 @@ def restore_checkpoint(
                             )
                 else:
                     click.echo("  none")
+                if res.state_diff.tables_skipped:
+                    click.echo("Skipped tables (could not be read):")
+                    for tbl in res.state_diff.tables_skipped:
+                        click.echo(f"  {tbl!r}")
         else:
             click.echo(
                 f"Successfully restored checkpoint for agent '{validated_agent_id}' in {res.duration_ms}ms"
