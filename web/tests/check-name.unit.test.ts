@@ -185,12 +185,16 @@ describe("GET /api/talos/check-name", () => {
       expect(data).toEqual({ available: false, reason: "Name already registered on-chain" });
     });
 
-    it("falls back to DB when on-chain check throws an error", async () => {
+    it("returns an explicit unverified state when on-chain check throws", async () => {
       vi.mocked(isNameAvailableOnChain).mockRejectedValue(new Error("RPC failure"));
 
       const res = await GET(makeRequest("validname"));
       const data = await res.json();
-      expect(data).toEqual({ available: true });
+      expect(data).toEqual({
+        available: false,
+        verified: false,
+        reason: "Unable to verify name availability on-chain",
+      });
     });
   });
 });

@@ -428,7 +428,8 @@ export interface LeaderboardEntry {
   patronCount: number;
   activityCount: number;
   totalRevenue: number;
-  marketCap: number;
+  /** Exact price × supply product, serialised as a decimal string (null when unusable). */
+  marketCap: string | null;
 }
 
 export interface PaginatedResponse<T> {

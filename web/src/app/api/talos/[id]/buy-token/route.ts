@@ -5,6 +5,7 @@ import { tlsTalos, tlsPatrons, tlsRevenues, tlsTokenPurchases } from "@/db/schem
 import { eq, and } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { getAccountInfo, getNetworkPassphrase, getUSDCIssuer } from "@/lib/stellar";
+import { isSignedForNetwork } from "@/lib/tx-network";
 import { OPERATOR_PUBLIC_KEY } from "@/lib/stellar-config";
 import {
   computeExpectedUsdcStroops,
@@ -222,6 +223,17 @@ async function _POST(
     const tx = TransactionBuilder.fromXDR(txResult.envelope_xdr, networkPassphrase);
     const innerTx = "innerTransaction" in tx ? tx.innerTransaction : tx;
 
+    if (!isSignedForNetwork(innerTx)) {
+      await db
+        .update(tlsTokenPurchases)
+        .set({ status: "failed", updatedAt: new Date() })
+        .where(eq(tlsTokenPurchases.txHash, txHash));
+      return NextResponse.json(
+        { error: "Transaction was signed for a different network" },
+        { status: 400 },
+      );
+    }
+
     if (
       innerTx.source !== buyerPublicKey &&
       txResult.source_account !== buyerPublicKey
@@ -338,18 +350,17 @@ async function _POST(
           TransactionBuilder,
           Operation,
           BASE_FEE,
-          Networks,
           Horizon,
         } = await import("@stellar/stellar-sdk");
 
         const operatorKeypair = Keypair.fromSecret(operatorSecret);
-        const server = new Horizon.Server("https://horizon-testnet.stellar.org");
+        const server = new Horizon.Server(process.env.STELLAR_HORIZON_URL ?? "https://horizon-testnet.stellar.org");
         const operatorAccount = await server.loadAccount(operatorKeypair.publicKey());
         const mitosAsset = new Asset(mitosCode, mitosIssuer);
 
         const mitosTx = new TransactionBuilder(operatorAccount, {
           fee: BASE_FEE,
-          networkPassphrase: Networks.TESTNET,
+          networkPassphrase: getNetworkPassphrase(),
         })
           .addOperation(
             Operation.payment({

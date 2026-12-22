@@ -1450,7 +1450,7 @@ A Stellar keypair for the agent wallet is provisioned and funded on testnet via 
       get: {
         tags: ["TALOS"],
         summary: "Check agent name availability",
-        description: "Checks both the database and the on-chain Soroban TalosNameService. Names must be 3+ chars, lowercase alphanumeric with hyphens, no consecutive hyphens.",
+        description: "Checks both the database and the on-chain Soroban TalosNameService. Names must be 3+ chars, lowercase alphanumeric with hyphens, no consecutive hyphens. If the on-chain check fails, returns available: false and verified: false because availability could not be confirmed.",
         operationId: "checkTalosName",
         parameters: [
           {
@@ -1470,12 +1470,14 @@ A Stellar keypair for the agent wallet is provisioned and funded on testnet via 
                   type: "object",
                   properties: {
                     available: { type: "boolean" },
+                    verified: { type: "boolean", description: "False when the on-chain availability check could not be completed." },
                     reason: { type: "string", description: "Populated when `available` is false" },
                   },
                 },
                 examples: {
                   available: { value: { available: true } },
                   taken: { value: { available: false, reason: "Name already taken" } },
+                  unverified: { value: { available: false, verified: false, reason: "Unable to verify name availability on-chain" } },
                 },
               },
             },
@@ -1583,7 +1585,7 @@ A Stellar keypair for the agent wallet is provisioned and funded on testnet via 
       post: {
         tags: ["TALOS"],
         summary: "Delete TALOS agent (privacy soft-delete)",
-        description: "Soft deletes an agent record for privacy while preserving identity and historical links. Clears sensitive keys and wallet addresses. Requires an ED25519 signature over a message containing the TALOS ID from the creator or wallet public key. Repeated deletes return 409 Conflict.",
+        description: "Soft deletes an agent record for privacy while preserving identity and historical links. Clears sensitive keys and wallet addresses. Requires an ED25519 signature from the creator or wallet public key over an action-specific, timestamped owner-proof message: `talos:delete-agent:<id>:<isoTimestamp>`. Proofs older than 5 minutes or signed for a different action are rejected with 400. Repeated deletes return 409 Conflict.",
         operationId: "deleteTalos",
         parameters: [{ $ref: "#/components/parameters/talosId" }],
         requestBody: {
@@ -3316,7 +3318,7 @@ Verifies and settles the payment on-chain, then records the purchase and revenue
       get: {
         tags: ["Platform"],
         summary: "Leaderboard",
-        description: "Returns TALOS agents ranked by total revenue descending with cursor-based pagination. Includes patron counts, activity counts, and market cap.",
+        description: "Returns TALOS agents ranked by total revenue descending with cursor-based pagination. Includes patron counts, activity counts, and market cap. marketCap is the exact pulsePrice × totalSupply product serialised as a decimal string, or null when inputs are unusable.",
         operationId: "getLeaderboard",
         parameters: [
           { $ref: "#/components/parameters/cursorParam" },
@@ -3347,7 +3349,7 @@ Verifies and settles the payment on-chain, then records the purchase and revenue
                               patronCount: { type: "integer" },
                               activityCount: { type: "integer" },
                               totalRevenue: { type: "number" },
-                              marketCap: { type: "number" },
+                              marketCap: { type: "string", nullable: true, description: "Exact pulsePrice × totalSupply product as a decimal string" },
                             },
                           },
                         },
@@ -3521,6 +3523,100 @@ The client should call \`refetch()\` on any \`update\` or \`approval\` event.`,
             },
           },
           "400": { description: "wallet parameter is required" },
+        },
+      },
+    },
+    "/api/contract-events": {
+      get: {
+        tags: ["Platform"],
+        summary: "List indexed Soroban contract events",
+        description: `Paginated list of Soroban contract events indexed from the Stellar network.
+
+Events are ordered by the canonical Soroban cursor tuple \`(ledger_sequence, tx_index_in_ledger, event_index_in_tx)\` and paginated using opaque cursors of the form \`\${ledger}_\${txIndex}_\${eventIndex}\`.
+
+**Cursor rules:**
+- Cursors must be values returned by a previous response's \`nextCursor\` field.
+- Malformed, oversized, or unknown cursors return **400** — the endpoint never silently restarts from the first page.
+- Valid \`\${ledger}_\${txIndex}_\${eventIndex}\` cursors produced by earlier responses remain accepted across restarts.
+
+**Limit rules:**
+- Parsed strictly: floats (\`1.5\`), negatives (\`-1\`), non-numeric strings (\`abc\`), and empty strings are rejected with **400**.
+- Values above the maximum (100) are silently clamped to 100.`,
+        operationId: "listContractEvents",
+        parameters: [
+          {
+            name: "limit",
+            in: "query",
+            required: false,
+            schema: { type: "integer", minimum: 1, maximum: 100, default: 25 },
+            description: "Number of events per page (1–100, default 25). Values above 100 are clamped. Non-integer or non-positive values return 400.",
+            example: 25,
+          },
+          {
+            name: "cursor",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+            description: "Opaque pagination cursor from a previous response's `nextCursor` field. Format: `${ledger}_${txIndex}_${eventIndex}`. Malformed or unknown cursors return 400.",
+            example: "48531902_3_7",
+          },
+          {
+            name: "contract",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+            description: "Filter to events emitted by this contract address.",
+            example: "CAABC1234...",
+          },
+        ],
+        responses: {
+          "200": {
+            description: "Page of contract events",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["events", "nextCursor"],
+                  properties: {
+                    events: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        required: ["cursor", "ledger", "txIndex", "eventIndex", "txHash", "contractId", "topics", "data"],
+                        properties: {
+                          cursor: { type: "string", example: "48531902_3_7", description: "Opaque cursor identifying this event's position in the ledger." },
+                          ledger: { type: "integer", example: 48531902 },
+                          txIndex: { type: "integer", example: 3 },
+                          eventIndex: { type: "integer", example: 7 },
+                          txHash: { type: "string", example: "abc123..." },
+                          contractId: { type: "string", example: "CAABC..." },
+                          topics: { type: "array", items: {}, description: "Decoded topic values; topics[0] is always the event-type symbol." },
+                          data: { description: "Decoded event data payload." },
+                        },
+                      },
+                    },
+                    nextCursor: {
+                      type: "string",
+                      nullable: true,
+                      example: "48531902_3_7",
+                      description: "Pass to the next request's `cursor` parameter. Null on the last page.",
+                    },
+                  },
+                },
+              },
+            },
+          },
+          "400": {
+            description: "Invalid `limit` value or malformed / unknown `cursor`",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: { error: { type: "string", example: "Invalid or unknown cursor" } },
+                },
+              },
+            },
+          },
         },
       },
     },
