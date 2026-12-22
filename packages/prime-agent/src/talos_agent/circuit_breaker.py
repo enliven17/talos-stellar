@@ -259,15 +259,14 @@ def _resolve_provider_from_url(url: str) -> str:
         return "discord"
     if _host_matches_domain(host, "telegram.org"):
         return "telegram"
-    if _host_matches_domain(host, "x.com") or _host_matches_domain(
-        host, "twitter.com"
-    ):
+    if _host_matches_domain(host, "x.com") or _host_matches_domain(host, "twitter.com"):
         return "x"
     if _host_matches_domain(host, "horizon.stellar.org"):
         return "stellar_horizon"
 
     # Fallback — anything not recognised goes through the talos_web_api breaker.
     return "talos_web_api"
+
 
 # ── Metrics ───────────────────────────────────────────────────────────────────
 
