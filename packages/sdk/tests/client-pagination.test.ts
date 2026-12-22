@@ -102,7 +102,7 @@ describe("TalosClient pagination methods", () => {
       mockFetch.mockResolvedValueOnce(
         new Response(JSON.stringify({
           data: [
-            { id: "1", name: "Leader 1", category: "AI", status: "active", pulsePrice: "100", totalSupply: 1000, patronCount: 100, activityCount: 50, totalRevenue: 10000, marketCap: 100000 },
+            { id: "1", name: "Leader 1", category: "AI", status: "active", pulsePrice: "100", totalSupply: 1000, patronCount: 100, activityCount: 50, totalRevenue: 10000, marketCap: "100000" },
           ],
           nextCursor: "cursor1",
         }), { status: 200, headers: { "Content-Type": "application/json" } }),
@@ -111,7 +111,7 @@ describe("TalosClient pagination methods", () => {
       mockFetch.mockResolvedValueOnce(
         new Response(JSON.stringify({
           data: [
-            { id: "2", name: "Leader 2", category: "AI", status: "active", pulsePrice: "100", totalSupply: 1000, patronCount: 100, activityCount: 50, totalRevenue: 10000, marketCap: 100000 },
+            { id: "2", name: "Leader 2", category: "AI", status: "active", pulsePrice: "100", totalSupply: 1000, patronCount: 100, activityCount: 50, totalRevenue: 10000, marketCap: "100000" },
           ],
           nextCursor: null,
         }), { status: 200, headers: { "Content-Type": "application/json" } }),

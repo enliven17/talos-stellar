@@ -224,6 +224,22 @@ export interface RetryOptions {
   onRetry?: (event: RetryDecisionEvent) => void;
 }
 
+/**
+ * Optional client-wide token bucket limiting retries across all requests.
+ * The bucket starts empty; each first attempt adds `retryRatio` tokens and
+ * time adds `minRetriesPerSecond` tokens, up to `capacity`.
+ */
+export interface RetryBudgetOptions {
+  /** Retry tokens granted per first attempt. Default 0.1. */
+  retryRatio?: number;
+  /** Background refill rate in tokens per second. Default 0.1. */
+  minRetriesPerSecond?: number;
+  /** Maximum accumulated retry tokens. Must be at least 1. Default 10. */
+  capacity?: number;
+  /** Injectable clock returning milliseconds since epoch. Defaults to Date.now. */
+  now?: () => number;
+}
+
 /** Why a retry decision was made. */
 export type RetryDecisionReason =
   | "retry-after"
@@ -231,7 +247,8 @@ export type RetryDecisionReason =
   | "exponential-backoff"
   | "retryable-error"
   | "transport"
-  | "timeout";
+  | "timeout"
+  | "budget-exhausted";
 
 /** Secret-free metadata delivered to retry observer hooks. */
 export interface RedactedRetryMetadata {
@@ -239,6 +256,7 @@ export interface RedactedRetryMetadata {
   status: number;
   isRetryable: boolean;
   retryAfterMs?: number;
+  budgetExhausted?: boolean;
 }
 
 /**
@@ -505,6 +523,13 @@ export interface TalosClientOptions {
    */
   retry?: RetryOptions;
   /**
+   * Optional client-wide retry budget shared across all requests. When the
+   * bucket is empty, otherwise-eligible retries are skipped and the original
+   * error is returned. Omit to preserve the existing unlimited-by-policy
+   * retry behavior.
+   */
+  retryBudget?: RetryBudgetOptions;
+  /**
    * Total per-request deadline in milliseconds, enforced via `AbortController`
    * across signing, every retry, backoff delays, and response parsing. Timeouts
    * surface as `TalosTimeoutError`.
@@ -720,6 +745,75 @@ const MAX_TYPED_RETRY_ATTEMPTS = 8;
 
 /** Methods considered safe to retry without further confirmation from the caller. */
 const IDEMPOTENT_METHODS = new Set(["GET", "HEAD"]);
+
+const DEFAULT_RETRY_BUDGET: Required<Omit<RetryBudgetOptions, "now">> = {
+  retryRatio: 0.1,
+  minRetriesPerSecond: 0.1,
+  capacity: 10,
+};
+
+class ClientRetryBudget {
+  private tokens = 0;
+  private lastRefillAt: number;
+  private readonly retryRatio: number;
+  private readonly minRetriesPerSecond: number;
+  private readonly capacity: number;
+  private readonly now: () => number;
+
+  constructor(options: RetryBudgetOptions) {
+    if (options === null || typeof options !== "object" || Array.isArray(options)) {
+      throw new TypeError("retryBudget must be an object when provided");
+    }
+    this.retryRatio = assertFiniteNumber(
+      options.retryRatio ?? DEFAULT_RETRY_BUDGET.retryRatio,
+      "retryBudget.retryRatio",
+    );
+    this.minRetriesPerSecond = assertFiniteNumber(
+      options.minRetriesPerSecond ?? DEFAULT_RETRY_BUDGET.minRetriesPerSecond,
+      "retryBudget.minRetriesPerSecond",
+    );
+    this.capacity = assertFiniteNumber(options.capacity ?? DEFAULT_RETRY_BUDGET.capacity, "retryBudget.capacity");
+    if (this.retryRatio < 0) {
+      throw new RangeError("retryBudget.retryRatio must be >= 0");
+    }
+    if (this.minRetriesPerSecond < 0) {
+      throw new RangeError("retryBudget.minRetriesPerSecond must be >= 0");
+    }
+    if (this.capacity < 1) {
+      throw new RangeError("retryBudget.capacity must be >= 1");
+    }
+    this.now = options.now ?? Date.now;
+    if (typeof this.now !== "function") {
+      throw new TypeError("retryBudget.now must be a function");
+    }
+    this.lastRefillAt = this.readNow();
+  }
+
+  recordFirstAttempt(): void {
+    const now = this.readNow();
+    this.refill(now);
+    this.tokens = Math.min(this.capacity, this.tokens + this.retryRatio);
+  }
+
+  tryConsumeRetry(): boolean {
+    const now = this.readNow();
+    this.refill(now);
+    if (this.tokens < 1) return false;
+    this.tokens -= 1;
+    return true;
+  }
+
+  private readNow(): number {
+    return assertFiniteNumber(this.now(), "retryBudget.now() result");
+  }
+
+  private refill(now: number): void {
+    if (now <= this.lastRefillAt) return;
+    const elapsedMs = now - this.lastRefillAt;
+    this.tokens = Math.min(this.capacity, this.tokens + (elapsedMs * this.minRetriesPerSecond) / 1000);
+    this.lastRefillAt = now;
+  }
+}
 
 function assertFiniteNumber(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
@@ -992,6 +1086,7 @@ export class TalosClient {
   private headers: Record<string, string>;
   private readonly retryPolicy: Required<RetryPolicyOptions>;
   private readonly retry: Required<RetryOptions>;
+  private readonly retryBudget?: ClientRetryBudget;
   private readonly networkConfig?: ResolvedNetworkConfig;
   private readonly timeoutMs?: number;
   private readonly onError?: (event: TalosErrorEvent) => void;
@@ -1038,6 +1133,7 @@ export class TalosClient {
     const policyEnabled = options.retryPolicy !== undefined || options.retry === undefined;
     this.retryPolicy = resolveRetryPolicy(options.retryPolicy, policyEnabled);
     this.retry = resolveRetryOptions(options.retry);
+    this.retryBudget = options.retryBudget === undefined ? undefined : new ClientRetryBudget(options.retryBudget);
     this.networkConfig = resolveNetworkConfig({
       network: options.network,
       networkPassphrase: options.networkPassphrase,
@@ -1747,6 +1843,7 @@ export class TalosClient {
     const typedMaxAttempts = this.computeMaxAttempts(idempotent);
     const maxAttempts = Math.max(this.retryPolicy.maxAttempts, typedMaxAttempts);
     const startedAt = Date.now();
+    this.retryBudget?.recordFirstAttempt();
 
     const timeout = this.acquireTimeoutController(callerSignal, callTimeoutMs);
     const effectiveSignal = timeout?.signal ?? callerSignal;
@@ -1917,6 +2014,35 @@ export class TalosClient {
               lastError = new TalosDeadlineExceededError(err, decision.delayMs, remainingMs);
               break;
             }
+          }
+          if (this.retryBudget && !this.retryBudget.tryConsumeRetry()) {
+            const event: RetryDecisionEvent = {
+              attempt,
+              reason: "budget-exhausted",
+              nextDelayMs: 0,
+              delayMs: 0,
+              metadata: {
+                code: err.code,
+                status: err.status,
+                isRetryable: err.isRetryable,
+                ...(err.retryAfterMs !== undefined ? { retryAfterMs: err.retryAfterMs } : {}),
+                budgetExhausted: true,
+              },
+              error: redactedRetryError(err),
+            };
+            if (decision.source === "status-code") {
+              try {
+                this.retryPolicy.onRetry(event);
+              } catch {
+                // A misbehaving observer must not break the bounded retry loop.
+              }
+            }
+            try {
+              this.retry.onRetry(event);
+            } catch {
+              // A misbehaving observer must not break the bounded retry loop.
+            }
+            break;
           }
           delayMs = decision.delayMs;
           const event: RetryDecisionEvent = {

@@ -17,6 +17,7 @@ import { db } from "@/db";
 import { eq, and, lt, or, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { logger } from "@/lib/logger";
+import { redactSensitiveText } from "@/lib/redact";
 import {
   tlsWebhookSubscriptions,
   tlsWebhookDeliveries,
@@ -32,7 +33,9 @@ import {
   DELIVERY_TIMEOUT_MS,
   MAX_PAYLOAD_BYTES,
   MAX_RESPONSE_BYTES,
+  WEBHOOK_EVENT_HEADER,
   WEBHOOK_KEY_ID_HEADER,
+  WEBHOOK_PAYLOAD_HASH_HEADER,
   WEBHOOK_SIGNATURE_HEADER,
 } from "./config";
 import { isWebhookDeliveryEnabled } from "./config";
@@ -195,6 +198,7 @@ export async function attemptDelivery(
       maxAttempts: tlsWebhookDeliveries.maxAttempts,
       fencingToken: tlsWebhookDeliveries.fencingToken,
       payloadHash: tlsWebhookDeliveries.payloadHash,
+      eventType: tlsWebhookDeliveries.eventType,
     });
 
   if (!claimed) {
@@ -265,13 +269,12 @@ export async function attemptDelivery(
 
     const response = await safeFetch(subscription.url, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        [WEBHOOK_SIGNATURE_HEADER]: signature,
-        [WEBHOOK_KEY_ID_HEADER]: keyIdHeader,
-        "X-Webhook-Event": claimed.payloadHash.slice(0, 16), // event type hint
-        "User-Agent": "Talos-Webhook/1.0",
-      },
+      headers: buildDeliveryHeaders({
+        signature,
+        keyIdHeader,
+        eventType: claimed.eventType,
+        payloadHash: claimed.payloadHash,
+      }),
       body: payloadJson,
       signal: controller.signal,
     });
@@ -281,8 +284,7 @@ export async function attemptDelivery(
     responseBody = await readBoundedResponseBody(response, MAX_RESPONSE_BYTES).catch(() => null);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    // Redact sensitive info from errors
-    error = message.replace(/secret|token|key|auth|password/i, "[REDACTED]");
+    error = redactSensitiveText(message);
   }
 
   const durationMs = Date.now() - startTime;
@@ -382,6 +384,69 @@ export async function attemptDelivery(
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────
+
+/** Event type sent when a delivery row carries no usable event type. */
+const FALLBACK_EVENT_TYPE = "webhook_retry";
+
+/**
+ * Resolve the event type for the `X-Webhook-Event` header.
+ *
+ * The delivery row's `event_type` column is authoritative. Older or partial
+ * rows fall back to the `<sha256>:<event_type>@<talos_id>` reference kept in
+ * `payload_hash`. The result is restricted to printable ASCII without spaces
+ * so it can never split or inject a header line.
+ */
+export function resolveDeliveryEventType(
+  eventType: string | null | undefined,
+  payloadHash: string,
+): string {
+  const clean = (value: string | null | undefined): string =>
+    typeof value === "string" ? value.replace(/[^\x21-\x7e]/g, "") : "";
+
+  const direct = clean(eventType);
+  if (direct) return direct;
+
+  const colonIndex = payloadHash.indexOf(":");
+  if (colonIndex > 0) {
+    const reference = payloadHash.slice(colonIndex + 1);
+    const atIndex = reference.indexOf("@");
+    if (atIndex > 0) {
+      const fromReference = clean(reference.slice(0, atIndex));
+      if (fromReference) return fromReference;
+    }
+  }
+
+  return FALLBACK_EVENT_TYPE;
+}
+
+/**
+ * Build the outgoing request headers for one delivery attempt.
+ *
+ * `X-Webhook-Event` is the event type. The payload hash lives in the separate
+ * `X-Webhook-Payload-Hash` header and is omitted when the stored value does not
+ * start with a SHA-256 hex digest (legacy rows).
+ */
+export function buildDeliveryHeaders(input: {
+  signature: string;
+  keyIdHeader: string;
+  eventType: string | null | undefined;
+  payloadHash: string;
+}): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    [WEBHOOK_SIGNATURE_HEADER]: input.signature,
+    [WEBHOOK_KEY_ID_HEADER]: input.keyIdHeader,
+    [WEBHOOK_EVENT_HEADER]: resolveDeliveryEventType(input.eventType, input.payloadHash),
+    "User-Agent": "Talos-Webhook/1.0",
+  };
+
+  const hashPrefix = /^[a-f0-9]{16}/.exec(input.payloadHash)?.[0];
+  if (hashPrefix) {
+    headers[WEBHOOK_PAYLOAD_HASH_HEADER] = hashPrefix;
+  }
+
+  return headers;
+}
 
 async function markDeliveryFailed(
   deliveryId: string,

@@ -1,3 +1,4 @@
+import { getClientIp } from "@/lib/client-ip";
 import { NextRequest } from "next/server";
 import { createHash, randomBytes, timingSafeEqual } from "crypto";
 import { db } from "@/db";
@@ -328,10 +329,7 @@ async function writeAuditLog(
   denialReason?: string,
   scopesRequired?: Scope[],
 ): Promise<void> {
-  const ip =
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-    request.headers.get("x-real-ip") ??
-    null;
+  const ip = getClientIp(request);
 
   const url = new URL(request.url);
 

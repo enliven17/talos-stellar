@@ -40,7 +40,7 @@ const baseInput = {
 };
 
 describe("owner financial statement builder", () => {
-  it("records exact six-decimal amounts, statuses, and transaction hashes", () => {
+  it("records exact seven-decimal amounts, statuses, and transaction hashes", () => {
     const statement = buildOwnerFinancialStatement(baseInput);
 
     expect(statement.schemaVersion).toBe(FINANCIAL_STATEMENT_SCHEMA_VERSION);
@@ -51,7 +51,7 @@ describe("owner financial statement builder", () => {
         id: "rev-1",
         category: "revenue",
         direction: "credit",
-        amountUsdc: "12.345678",
+        amountUsdc: "12.3456780",
         status: "recorded",
         bound: "observed",
         transactionHash: "tx-rev-1",
@@ -60,16 +60,16 @@ describe("owner financial statement builder", () => {
         id: "apr-1",
         category: "approval",
         direction: "debit",
-        amountUsdc: "3.250000",
+        amountUsdc: "3.2500000",
         status: "approved",
         bound: "observed",
         transactionHash: "tx-apr-1",
       }),
     ]);
     expect(statement.totals).toEqual({
-      creditsUsdc: "12.345678",
-      debitsUsdc: "3.250000",
-      netUsdc: "9.095678",
+      creditsUsdc: "12.3456780",
+      debitsUsdc: "3.2500000",
+      netUsdc: "9.0956780",
       unavailableEntries: 0,
     });
     expect(statement.digest).toMatch(/^sha256:[a-f0-9]{64}$/);
@@ -87,10 +87,10 @@ describe("owner financial statement builder", () => {
 
     expect(statement.entries.map((entry) => [entry.id, entry.amountUsdc, entry.bound])).toEqual([
       ["rev-missing", null, "unavailable"],
-      ["rev-zero", "0.000000", "observed"],
+      ["rev-zero", "0.0000000", "observed"],
     ]);
     expect(statement.totals.unavailableEntries).toBe(1);
-    expect(statement.totals.creditsUsdc).toBe("0.000000");
+    expect(statement.totals.creditsUsdc).toBe("0.0000000");
   });
 
   it("omits private credentials and internal notes even when present in raw rows", () => {
@@ -172,14 +172,72 @@ describe("owner financial statement builder", () => {
     expect(statement.limits).toEqual({ truncated: true, maxRows: 2 });
   });
 
-  it("derives a stable digest that changes when activity changes", () => {
-    const before = buildOwnerFinancialStatement(baseInput);
-    const after = buildOwnerFinancialStatement({
+  it("derives a stable digest that excludes generatedAt and changes when covered content changes", () => {
+    const first = buildOwnerFinancialStatement({
       ...baseInput,
-      revenues: [{ ...baseInput.revenues[0], amount: "12.345679" }],
+      generatedAt: "2026-11-23T12:00:00.000Z",
+    });
+    const second = buildOwnerFinancialStatement({
+      ...baseInput,
+      generatedAt: "2026-11-24T08:30:00.000Z",
     });
 
-    expect(before.digest).not.toBe(after.digest);
+    expect(first.generatedAt).toBe("2026-11-23T12:00:00.000Z");
+    expect(second.generatedAt).toBe("2026-11-24T08:30:00.000Z");
+    expect(first.digest).toBe(second.digest);
+
+    const changedActivity = buildOwnerFinancialStatement({
+      ...baseInput,
+      revenues: [{ ...baseInput.revenues[0], amount: "12.3456781" }],
+    });
+    const changedObservedAt = buildOwnerFinancialStatement({
+      ...baseInput,
+      talos: { ...baseInput.talos, observedAt: "2026-11-23T11:00:00.000Z" },
+    });
+
+    expect(first.digest).not.toBe(changedActivity.digest);
+    expect(first.digest).not.toBe(changedObservedAt.digest);
+  });
+
+  it("keeps seven-decimal USDC amounts observable and totals exact", () => {
+    const statement = buildOwnerFinancialStatement({
+      ...baseInput,
+      revenues: [
+        { id: "rev-stroop", amount: "1.0000001", source: "job-payment", createdAt: "2026-11-21T09:00:00.000Z" },
+        { id: "rev-rest", amount: "0.9999999", source: "job-payment", createdAt: "2026-11-21T10:00:00.000Z" },
+      ],
+      approvals: [
+        { id: "apr-stroop", amount: "0.0000001", title: "Fee", status: "approved", createdAt: "2026-11-22T09:00:00.000Z" },
+      ],
+    });
+
+    expect(statement.schemaVersion).toBe("2.0.0");
+    expect(statement.entries.map((entry) => [entry.id, entry.amountUsdc, entry.bound])).toEqual([
+      ["rev-stroop", "1.0000001", "observed"],
+      ["rev-rest", "0.9999999", "observed"],
+      ["apr-stroop", "0.0000001", "observed"],
+    ]);
+    expect(statement.totals).toEqual({
+      creditsUsdc: "2.0000000",
+      debitsUsdc: "0.0000001",
+      netUsdc: "1.9999999",
+      unavailableEntries: 0,
+    });
+    expect(FINANCIAL_STATEMENT_CSV_HEADER).toContain("amount_usdc_7dp");
+    expect(financialStatementToCsv(statement)).toContain('"1.0000001"');
+  });
+
+  it("still marks amounts past seven decimals unavailable instead of rounding them", () => {
+    const statement = buildOwnerFinancialStatement({
+      ...baseInput,
+      revenues: [{ id: "rev-sub-stroop", amount: "1.00000001", source: "job-payment" }],
+      approvals: [],
+    });
+
+    expect(statement.entries[0].amountUsdc).toBeNull();
+    expect(statement.entries[0].bound).toBe("unavailable");
+    expect(statement.totals.unavailableEntries).toBe(1);
+    expect(statement.totals.creditsUsdc).toBe("0.0000000");
   });
 
   it("escapes CSV cells and neutralizes formula injection", () => {
@@ -199,6 +257,6 @@ describe("owner financial statement builder", () => {
     const csv = financialStatementToCsv(statement);
     expect(csv.split("\n")[0]).toBe(FINANCIAL_STATEMENT_CSV_HEADER);
     expect(csv).toContain("'=cmd|'/c calc'!A0");
-    expect(csv).toContain("\"1.000000\"");
+    expect(csv).toContain("\"1.0000000\"");
   });
 });
