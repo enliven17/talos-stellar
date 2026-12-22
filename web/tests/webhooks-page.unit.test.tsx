@@ -1,4 +1,12 @@
+// @vitest-environment jsdom
 import { renderToStaticMarkup } from "react-dom/server";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   OneTimeSecretDialog,
@@ -17,6 +25,7 @@ import {
   rotateWebhookSubscriptionSecret,
   type WebhookSubscription,
 } from "@/app/webhooks/webhook-api";
+import { I18nProvider } from "@/lib/i18n/context";
 
 const subscription: WebhookSubscription = {
   id: "sub_1",
@@ -63,6 +72,7 @@ async function captureError(request: Promise<unknown>): Promise<WebhookApiError>
 }
 
 afterEach(() => {
+  cleanup();
   vi.unstubAllGlobals();
 });
 
@@ -198,6 +208,41 @@ describe("WebhooksClient", () => {
       /data-testid="webhook-event-activity\.post"[^>]*checked=""/,
     );
     expect(markup).toContain('data-testid="webhook-create-submit"');
+  });
+
+  it("uses test-locale copy and keeps a canceled delete from reaching the API", async () => {
+    const fetchMock = stubFetch(
+      jsonResponse({ data: [subscription] }),
+      jsonResponse({ data: [] }),
+    );
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+
+    render(
+      <I18nProvider initialLocale="test">
+        <WebhooksClient />
+      </I18nProvider>,
+    );
+
+    expect(
+      await screen.findByText("[TEST] Webhook subscriptions"),
+    ).toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId("webhooks-api-key"), {
+      target: { value: "test-key" },
+    });
+    fireEvent.click(screen.getByTestId("webhooks-load"));
+
+    expect(await screen.findByText("[TEST] 1 configured")).toBeInTheDocument();
+    expect(screen.getByText("[TEST] active")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId(`webhook-delete-${subscription.id}`));
+
+    await waitFor(() => {
+      expect(confirmSpy).toHaveBeenCalledWith(
+        `[TEST] Delete the subscription for ${subscription.url} (ID: ${subscription.id})? Deliveries stop immediately.`,
+      );
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
 
