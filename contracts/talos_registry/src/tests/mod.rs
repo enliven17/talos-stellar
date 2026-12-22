@@ -2323,6 +2323,66 @@ fn timelock_direct_admin_calls_rejected_when_min_delay_active() {
     assert!(res_prop.is_err());
 }
 
+#[test]
+fn schedule_action_rejects_overflowing_eta() {
+    let (env, contract_id) = setup();
+    let client = TalosRegistryClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    client.initialize(&admin);
+
+    // Position the ledger timestamp just below u64::MAX so that adding the
+    // requested delay overflows.
+    env.ledger().with_mut(|li| {
+        li.timestamp = u64::MAX - 10;
+    });
+
+    let action = AdminAction::SetProtocolFee(500);
+    let result = client
+        .mock_auths(&[MockAuth {
+            address: &admin,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "schedule_action",
+                args: (action.clone(), 100u64).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_schedule_action(&action, &100);
+    assert!(
+        result.is_err(),
+        "schedule_action must reject an ETA that overflows u64"
+    );
+}
+
+#[test]
+fn schedule_action_accepts_eta_at_u64_max_boundary() {
+    let (env, contract_id) = setup();
+    let client = TalosRegistryClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    client.initialize(&admin);
+
+    // Timestamp + delay lands exactly on u64::MAX — must be accepted.
+    env.ledger().with_mut(|li| {
+        li.timestamp = u64::MAX - 100;
+    });
+
+    let action = AdminAction::SetProtocolFee(500);
+    let proposal_id = client
+        .mock_auths(&[MockAuth {
+            address: &admin,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "schedule_action",
+                args: (action.clone(), 100u64).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .schedule_action(&action, &100);
+
+    let prop = client.get_timelock_proposal(&proposal_id).unwrap();
+    assert_eq!(prop.eta, u64::MAX);
+}
+
 // ── Storage schema migration tests ───────────────────────────────
 
 fn run_migrations_with_auth(
