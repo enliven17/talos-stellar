@@ -7,6 +7,10 @@ import {
   signTransferPayload,
   verifyTransferSignature,
   validateNonceWindow,
+  isNoncePastRetention,
+  NONCE_RETENTION_SECONDS,
+  NONCE_PRUNE_MAX_BATCH_SIZE,
+  pruneExpiredNonces,
   type TransferSignedPayload,
 } from "../src/lib/transfer-signature";
 
@@ -14,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   verifyAgentApiKey: vi.fn(),
   select: vi.fn(),
   insert: vi.fn(),
+  delete: vi.fn(),
   sendUSDC: vi.fn(),
 }));
 
@@ -25,6 +30,7 @@ vi.mock("@/db", () => ({
   db: {
     select: (...args: unknown[]) => mocks.select(...args),
     insert: (...args: unknown[]) => mocks.insert(...args),
+    delete: (...args: unknown[]) => mocks.delete(...args),
   },
 }));
 
@@ -94,6 +100,7 @@ describe("canonical transfer signatures", () => {
       ok: true,
       talos: { id: AGENT_ID, apiKey: API_KEY },
     });
+
     mocks.select.mockReturnValue({
       from: () => ({
         where: () => ({
@@ -106,6 +113,56 @@ describe("canonical transfer signatures", () => {
     // By default, db.insert().values() succeeds (nonce is fresh).
     mocks.insert.mockReturnValue({
       values: vi.fn().mockResolvedValue([{ id: "nonce-1" }]),
+    });
+  });
+
+  describe("consumed transfer nonce cleanup", () => {
+    it("keeps a nonce at the replay-retention boundary and prunes only older nonces", () => {
+      const nowSeconds = 1_000_000;
+      const cutoff = nowSeconds - NONCE_RETENTION_SECONDS;
+
+      expect(isNoncePastRetention(cutoff, nowSeconds)).toBe(false);
+      expect(isNoncePastRetention(cutoff - 1, nowSeconds)).toBe(true);
+    });
+
+    it("deletes only a bounded set of candidates past the retention window", async () => {
+      const nowSeconds = 1_000_000;
+      const limitQuery = vi.fn().mockResolvedValue([
+        { id: "expired-1", expiry: nowSeconds - NONCE_RETENTION_SECONDS - 1 },
+        { id: "boundary", expiry: nowSeconds - NONCE_RETENTION_SECONDS },
+        { id: "replayable", expiry: nowSeconds - 60 },
+      ]);
+      const query = {
+        limit: limitQuery,
+        orderBy: vi.fn(),
+      };
+      query.orderBy.mockReturnValue(query);
+      const whereQuery = { where: vi.fn().mockReturnValue(query) };
+      const fromQuery = { from: vi.fn().mockReturnValue(whereQuery) };
+      mocks.select.mockReturnValue(fromQuery);
+
+      const returning = vi.fn().mockResolvedValue([{ id: "expired-1" }]);
+      const deleteWhere = vi.fn().mockReturnValue({ returning });
+      mocks.delete.mockReturnValue({ where: deleteWhere });
+
+      const deleted = await pruneExpiredNonces({ limit: 1, nowSeconds });
+
+      expect(deleted).toBe(1);
+      expect(limitQuery).toHaveBeenCalledWith(1);
+      expect(returning).toHaveBeenCalledOnce();
+    });
+
+    it("hard-caps oversized batch limits", async () => {
+      const limitQuery = vi.fn().mockResolvedValue([]);
+      const query = { limit: limitQuery, orderBy: vi.fn() };
+      query.orderBy.mockReturnValue(query);
+      const whereQuery = { where: vi.fn().mockReturnValue(query) };
+      mocks.select.mockReturnValue({ from: vi.fn().mockReturnValue(whereQuery) });
+
+      await pruneExpiredNonces({ limit: NONCE_PRUNE_MAX_BATCH_SIZE + 1, nowSeconds: 1_000_000 });
+
+      expect(limitQuery).toHaveBeenCalledWith(NONCE_PRUNE_MAX_BATCH_SIZE);
+      expect(mocks.delete).not.toHaveBeenCalled();
     });
   });
 
