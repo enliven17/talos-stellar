@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 
 /**
- * Check that npm and pnpm commands documented in Markdown exist in the
- * relevant package.json. The checker only reads local files; it never
- * contacts a package registry or executes documented commands.
+ * Check that npm and pnpm commands documented in Markdown and justfile recipes
+ * exist in the relevant package.json. The checker only reads local files; it
+ * never contacts a package registry or executes documented commands.
  */
 
 import { readFile, readdir } from "node:fs/promises";
@@ -412,6 +412,56 @@ export function extractCodeSegments(markdown) {
   return segments;
 }
 
+/**
+ * Extract command lines from each recipe in a justfile. Recipes track their
+ * own shell `cd` state via `blockId` and preserve `recipe` name for reporting.
+ */
+export function extractJustfileSegments(justfileContent) {
+  const segments = [];
+  const lines = justfileContent.split(/\r?\n/);
+  let currentRecipe;
+  let blockId = 0;
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const rawLine = lines[index];
+    const trimmed = rawLine.trim();
+
+    if (!trimmed) continue;
+
+    if (!/^\s/.test(rawLine)) {
+      if (trimmed.startsWith("#")) continue;
+      const recipeMatch = rawLine.match(/^@?([A-Za-z0-9_][A-Za-z0-9_-]*)(?:\s+[^:]*)?:(?!=)/);
+      if (recipeMatch) {
+        currentRecipe = recipeMatch[1];
+        blockId += 1;
+      } else {
+        currentRecipe = undefined;
+      }
+      continue;
+    }
+
+    if (!currentRecipe) continue;
+
+    const startLine = index + 1;
+    let combined = trimmed.replace(/^[@-]+/, "").trim();
+    while (combined.endsWith("\\") && index + 1 < lines.length) {
+      combined = `${combined.slice(0, -1).trimEnd()} ${lines[++index].trim()}`.trim();
+    }
+
+    if (!combined || combined.startsWith("#")) continue;
+
+    segments.push({
+      line: startLine,
+      text: combined,
+      lineText: combined,
+      blockId,
+      recipe: currentRecipe,
+    });
+  }
+
+  return segments;
+}
+
 function inferWorkspaceDir(lineText, rootDir, packages) {
   const normalized = lineText.replace(/\\/g, "/");
   for (const pkg of packages.all) {
@@ -422,8 +472,81 @@ function inferWorkspaceDir(lineText, rootDir, packages) {
   return undefined;
 }
 
+function resolveSegmentInvocations({
+  relativePath,
+  segment,
+  cwd,
+  rootDir,
+  packages,
+  hint,
+}) {
+  const { cwd: nextCwd, invocations } = parseInvocationLine(segment.text, {
+    cwd,
+    rootDir,
+  });
+
+  const resolvedEntries = [];
+  for (const invocation of invocations) {
+    let resolved = resolvePackage({ ...invocation, rootDir, packages });
+    if (!resolved) continue;
+
+    if (
+      hint &&
+      !resolved.error &&
+      typeof resolved.pkg.scripts[invocation.script] !== "string"
+    ) {
+      const relativeHint = path
+        .relative(rootDir, hint)
+        .split(path.sep)
+        .join("/");
+      const hintPackage = packages.byDir.get(relativeHint);
+      if (hintPackage && typeof hintPackage.scripts[invocation.script] === "string") {
+        resolved = { pkg: hintPackage, inferredFromText: true };
+      }
+    }
+
+    const baseEntry = {
+      file: relativePath,
+      line: segment.line,
+      ...(segment.recipe ? { recipe: segment.recipe } : {}),
+      command: invocation.command,
+    };
+
+    if (resolved.error) {
+      resolvedEntries.push({
+        ...baseEntry,
+        workspace: invocation.filter,
+        script: invocation.script,
+        ok: false,
+        reason: resolved.error,
+      });
+      continue;
+    }
+
+    const { pkg } = resolved;
+    const exists = typeof pkg.scripts[invocation.script] === "string";
+    resolvedEntries.push({
+      ...baseEntry,
+      workspace: pkg.relativePath,
+      script: invocation.script,
+      ok: exists,
+      note: resolved.uniqueMatch
+        ? "unique workspace match"
+        : resolved.inferredFromText
+          ? "workspace inferred from surrounding text"
+          : undefined,
+      reason: exists
+        ? undefined
+        : `${pkg.relativePath} has no "${invocation.script}" script`,
+    });
+  }
+
+  return { nextCwd, entries: resolvedEntries };
+}
+
 /**
  * Check every documented npm/pnpm script against its package.json.
+ * Also checks npm/pnpm invocations in justfile recipes when a justfile exists.
  * Throws when a package.json is missing or malformed (fail closed).
  */
 export async function checkDocumentedScripts({ rootDir = process.cwd() } = {}) {
@@ -448,64 +571,36 @@ export async function checkDocumentedScripts({ rootDir = process.cwd() } = {}) {
           ? rootDir
           : blockCwd.get(segment.blockId) ?? rootDir;
 
-      const { cwd: nextCwd, invocations } = parseInvocationLine(segment.text, {
+      const { nextCwd, entries: resolvedEntries } = resolveSegmentInvocations({
+        relativePath,
+        segment,
         cwd,
         rootDir,
+        packages,
+        hint,
       });
       if (segment.blockId !== undefined) blockCwd.set(segment.blockId, nextCwd);
-
-      for (const invocation of invocations) {
-        let resolved = resolvePackage({ ...invocation, rootDir, packages });
-        if (!resolved) continue;
-
-        if (
-          hint &&
-          !resolved.error &&
-          typeof resolved.pkg.scripts[invocation.script] !== "string"
-        ) {
-          const relativeHint = path
-            .relative(rootDir, hint)
-            .split(path.sep)
-            .join("/");
-          const hintPackage = packages.byDir.get(relativeHint);
-          if (hintPackage && typeof hintPackage.scripts[invocation.script] === "string") {
-            resolved = { pkg: hintPackage, inferredFromText: true };
-          }
-        }
-
-        if (resolved.error) {
-          entries.push({
-            file: relativePath,
-            line: segment.line,
-            command: invocation.command,
-            workspace: invocation.filter,
-            script: invocation.script,
-            ok: false,
-            reason: resolved.error,
-          });
-          continue;
-        }
-
-        const { pkg } = resolved;
-        const exists = typeof pkg.scripts[invocation.script] === "string";
-        entries.push({
-          file: relativePath,
-          line: segment.line,
-          command: invocation.command,
-          workspace: pkg.relativePath,
-          script: invocation.script,
-          ok: exists,
-          note: resolved.uniqueMatch
-            ? "unique workspace match"
-            : resolved.inferredFromText
-              ? "workspace inferred from surrounding text"
-              : undefined,
-          reason: exists
-            ? undefined
-            : `${pkg.relativePath} has no "${invocation.script}" script`,
-        });
-      }
+      entries.push(...resolvedEntries);
     }
+  }
+
+  try {
+    const justfileContent = await readFile(path.join(rootDir, "justfile"), "utf8");
+    for (const segment of extractJustfileSegments(justfileContent)) {
+      // Each line in a standard justfile recipe runs in its own subshell, so
+      // `cd` on one line (e.g. `cd web && pnpm lint`) must not carry over to
+      // the next line (`cd web && pnpm test:unit`).
+      const { entries: resolvedEntries } = resolveSegmentInvocations({
+        relativePath: "justfile",
+        segment,
+        cwd: rootDir,
+        rootDir,
+        packages,
+      });
+      entries.push(...resolvedEntries);
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
   }
 
   entries.sort(
@@ -522,13 +617,19 @@ export async function checkDocumentedScripts({ rootDir = process.cwd() } = {}) {
   };
 }
 
+function formatEntryLocation(entry) {
+  return entry.recipe
+    ? `${entry.file}:${entry.line} (recipe ${entry.recipe})`
+    : `${entry.file}:${entry.line}`;
+}
+
 export function formatReport({ checked, missing, entries }, { verbose = false } = {}) {
   const lines = [`Documented scripts checked: ${checked}`];
 
   if (verbose) {
     for (const entry of entries) {
       lines.push(
-        `${entry.ok ? "ok  " : "MISS"} ${entry.file}:${entry.line}  ${entry.command}` +
+        `${entry.ok ? "ok  " : "MISS"} ${formatEntryLocation(entry)}  ${entry.command}` +
           (entry.ok
             ? ` -> ${entry.workspace}:${entry.script}` +
               (entry.note ? ` (${entry.note})` : "")
@@ -539,7 +640,9 @@ export function formatReport({ checked, missing, entries }, { verbose = false } 
 
   for (const entry of missing) {
     if (!verbose) {
-      lines.push(`MISSING ${entry.file}:${entry.line}  ${entry.command}  (${entry.reason})`);
+      lines.push(
+        `MISSING ${formatEntryLocation(entry)}  ${entry.command}  (${entry.reason})`,
+      );
     }
   }
 
@@ -558,8 +661,8 @@ Options:
   --json      Print machine-readable JSON.
   -h, --help  Show this help.
 
-The checker reads README.md, CONTRIBUTING.md, and docs/**/*.md, then
-verifies each documented npm/pnpm script against its local package.json.
+The checker reads README.md, CONTRIBUTING.md, docs/**/*.md, and justfile,
+then verifies each npm/pnpm script against its local package.json.
 It never contacts a package registry.`;
 
 async function main() {

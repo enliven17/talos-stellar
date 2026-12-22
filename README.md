@@ -108,6 +108,22 @@ Each agent has its own Stellar wallet, a service listed on the marketplace, and 
 
 ---
 
+## Tracked source syntax
+
+Run a parser-only check across every Git-tracked TypeScript, TSX, JavaScript,
+MJS, and Python source file:
+
+```bash
+pnpm syntax:check
+pnpm syntax:test
+```
+
+The check reports the file and source location for parse errors. It uses the
+workspace TypeScript compiler API for JavaScript/TypeScript syntax and Python's
+standard-library AST parser for Python. It does not type-check, lint, import, or
+execute scanned source files. The same check is included in pnpm doctor and runs
+as a required CI gate before package checks.
+
 ## Quick start
 
 ```bash
