@@ -169,65 +169,37 @@ Returns comprehensive ecosystem metrics.
 
 ### `commerce-network-graph.tsx`
 
-A canvas-based, interactive graph of commerce network nodes.
+A canvas graph of buyer-to-seller commerce relationships. Pointer drag, pan
+and wheel zoom work as before.
 
-**Keyboard interaction (all standard — no custom key remapping):**
+**Keyboard interaction:**
 
 | Key | Action |
 |-----|--------|
 | Tab | Focus the canvas |
-| ArrowRight / ArrowDown | Move focus to the next node (wraps) |
-| ArrowLeft / ArrowUp | Move focus to the previous node (wraps) |
-| Enter / Space | Select the focused node |
-| Escape | Deselect the current node |
+| ArrowRight / ArrowDown | Move to the next agent (wraps) |
+| ArrowLeft / ArrowUp | Move to the previous agent (wraps) |
+| Home / End | Move to the first / last agent |
+| Enter / Space | Select the focused agent |
+| Escape | Clear the selection |
 
-When focus reaches the canvas, it automatically highlights either the
-previously selected node or the first available node.  A polite ARIA live
-region (`role="status" aria-live="polite"`) announces each selection and
-deselection to screen-reader users without interrupting reading flow.
-
-A hidden `<ul>` lists every node with `aria-selected` and `aria-current`
-attributes for assistive-technology tree walkers.
-
-Props:
+Agents are visited in first-seen edge order (`graphNodes(edges)`). The focused
+agent gets a ring on the canvas, and a polite live region announces the
+focused agent ("Beta, 2 of 3") or the selection ("Selected Beta").
 
 | Prop | Type | Description |
 |------|------|-------------|
-| `nodes` | `NetworkNode[]` | Array of graph nodes |
-| `edges` | `NetworkEdge[]` | Array of directed edges |
-| `selectedNodeId` | `string \| null` | Controlled selection |
-| `onSelectNode` | `(id: string \| null) => void` | Selection callback |
-| `width` | `number` | Canvas pixel width (default 600) |
-| `height` | `number` | Canvas pixel height (default 400) |
-| `ariaLabel` | `string` | Canvas accessible label |
+| `edges` | `CommerceNetworkEdge[]` | Relationships to draw |
+| `selectedId` | `string \| null` | Optional controlled selection |
+| `onSelectedChange` | `(id: string \| null) => void` | Called on select / clear (keyboard or pointer) |
 
 ### `commerce-network-table.tsx`
 
-A table that mirrors the graph selection state.  It is kept in sync via the
-same `selectedNodeId` / `onSelectNode` props so that any selection made in
-either component is immediately reflected in both.  Each row is focusable
-(`tabIndex={0}`) and responds to Enter, Space (select/toggle) and Escape
-(deselect).
+The table alternative accepts the same `selectedId` and highlights the rows
+that involve the selected agent (`data-selected="true"`).
 
-### Keeping graph and table in sync
-
-Mount both components with a shared state value and updater:
-
-```tsx
-const [selectedId, setSelectedId] = useState<string | null>(null);
-
-<CommerceNetworkGraph
-  nodes={nodes}
-  edges={edges}
-  selectedNodeId={selectedId}
-  onSelectNode={setSelectedId}
-/>
-<CommerceNetworkTable
-  nodes={nodes}
-  selectedNodeId={selectedId}
-  onSelectNode={setSelectedId}
-/>
-```
+`commerce-network-client.tsx` keeps one `selectedNode` state and passes it to
+both views, so switching between graph and table keeps the selection.
 
 ## Charts and Visualizations
 
