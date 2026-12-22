@@ -286,7 +286,9 @@ class ProviderNormalizer:
         else:
             price_usdc_units = parsed_units
             price_usdc = price_usdc_units / USDC_UNIT_SCALE
-            price_valid = MIN_PRICE_USDC_UNITS <= price_usdc_units <= MAX_PRICE_USDC_UNITS
+            price_valid = (
+                MIN_PRICE_USDC_UNITS <= price_usdc_units <= MAX_PRICE_USDC_UNITS
+            )
 
         # Chain normalisation — always a list of lowercase strings
         raw_chains = raw.get("chains") or []
@@ -511,7 +513,13 @@ class PlanEmitter:
         def _rank_key(p: ProviderNormalized) -> tuple[int, int, str, str, str]:
             name_lower = p.service_name.lower()
             relevance = 0 if (target_lower and target_lower in name_lower) else 1
-            return (relevance, p.price_usdc_units, p.talos_id, name_lower, p.service_name)
+            return (
+                relevance,
+                p.price_usdc_units,
+                p.talos_id,
+                name_lower,
+                p.service_name,
+            )
 
         ranked_eligible = sorted(eligible, key=_rank_key)
 
