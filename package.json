@@ -7,6 +7,9 @@
     "doctor": "node scripts/doctor.mjs",
     "doctor:json": "node scripts/doctor.mjs --json",
     "doctor:test": "node --test scripts/doctor.test.mjs",
+    "codeowners:check": "node scripts/check-codeowners-patterns.mjs",
+    "codeowners:check:json": "node scripts/check-codeowners-patterns.mjs --json",
+    "test:codeowners": "node --test scripts/check-codeowners-patterns.test.mjs",
     "artifacts:check": "node scripts/check-package-artifacts.mjs",
     "test:package-artifacts": "node --test scripts/check-package-artifacts.test.mjs",
     "release:evidence": "node scripts/release-evidence.mjs",
@@ -53,10 +56,12 @@
     "docs:scripts:check": "node scripts/check-documented-scripts.mjs",
     "test:docs-scripts": "node --test scripts/check-documented-scripts.test.mjs",
     "paths:check": "node scripts/check-tracked-path-collisions.mjs",
-    "test:path-collisions": "node --test scripts/check-tracked-path-collisions.test.mjs"
+    "test:path-collisions": "node --test scripts/check-tracked-path-collisions.test.mjs",
+    "syntax:check": "node scripts/check-tracked-syntax.mjs",
+    "syntax:test": "node --test scripts/check-tracked-syntax.test.mjs"
   },
   "dependencies": {
-    "next": "16.4.2"
+    "next": "16.4.5"
   },
   "engines": {
     "node": ">=20"

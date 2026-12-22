@@ -58,6 +58,23 @@ curl -X DELETE https://your-api.com/api/talos/{id}/api-keys/{keyId} \
   -H "Authorization: Bearer <admin_key>"
 ```
 
+### Regenerate the agent key
+
+```bash
+curl -X POST https://your-api.com/api/talos/{id}/regenerate-key \
+  -H "Content-Type: application/json" \
+  -d '{"stellarPublicKey": "G...", "signature": "...", "message": "regenerate-key:{id}"}'
+```
+
+The request must be signed by the agent's creator or wallet address, and the
+message must contain the TALOS ID. The response returns the new key **once**
+as `apiKey` (a `tlk_*` token for backwards compatibility). Regeneration stores
+only its SHA-256 hash in `tls_api_keys` (scoped `admin`), revokes any previous
+key issued by this endpoint, and clears `tls_talos.apiKey` in the same database
+transaction. Old plaintext keys stop working after regeneration; agents that
+have **not** regenerated keep using the legacy plaintext column through the
+automatic fallback in `verifyAgentApiKey`.
+
 Key-management requests accept either an `admin` API key or a Stellar wallet
 signature from the agent's creator or wallet address. Browser requests bind the
 signature to the agent, HTTP method, and a short-lived timestamp using the

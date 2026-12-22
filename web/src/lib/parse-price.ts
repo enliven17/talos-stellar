@@ -32,6 +32,51 @@ export const USDC_DECIMALS = 7;
 
 const USDC_SCALE = BigInt(10) ** BigInt(USDC_DECIMALS);
 const STRICT_NON_NEGATIVE_DECIMAL_RE = /^\d+(?:\.\d+)?$/;
+const SCIENTIFIC_NON_NEGATIVE_RE = /^(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/;
+
+/**
+ * Normalize a finite non-negative `number` or decimal `string` into a plain
+ * base-10 decimal string without rounding or scientific notation.
+ *
+ * Returns `null` for negative, non-finite, empty, or malformed values.
+ */
+function normalizeNonNegativeDecimalText(raw: string | number): string | null {
+  let text: string;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw < 0) return null;
+    if (Number.isInteger(raw) && !Number.isSafeInteger(raw)) return null;
+    text = String(raw);
+  } else if (typeof raw === "string") {
+    text = raw.trim();
+  } else {
+    return null;
+  }
+
+  if (!text) return null;
+  if (STRICT_NON_NEGATIVE_DECIMAL_RE.test(text)) return text;
+
+  // JavaScript stringifies positive numbers < 1e-6 (e.g. 1e-7 = 1 stroop) in
+  // scientific notation; expand deterministically without toFixed rounding.
+  if (typeof raw === "number") {
+    const match = SCIENTIFIC_NON_NEGATIVE_RE.exec(text);
+    if (!match) return null;
+    const [, intDigits, fracDigits = "", expText] = match;
+    const exp = Number(expText);
+    if (!Number.isInteger(exp) || Math.abs(exp) > 100) return null;
+
+    const digits = intDigits + fracDigits;
+    const decimalPos = intDigits.length + exp;
+    if (decimalPos <= 0) {
+      return `0.${"0".repeat(-decimalPos)}${digits}`;
+    }
+    if (decimalPos >= digits.length) {
+      return `${digits}${"0".repeat(decimalPos - digits.length)}`;
+    }
+    return `${digits.slice(0, decimalPos)}.${digits.slice(decimalPos)}`;
+  }
+
+  return null;
+}
 
 export type PriceRangeField = "minPrice" | "maxPrice";
 
@@ -53,6 +98,65 @@ export function parseUsdcUnits(raw: string): bigint | null {
 
   const paddedFrac = fracPart.padEnd(USDC_DECIMALS, "0");
   return BigInt(intPart) * USDC_SCALE + BigInt(paddedFrac);
+}
+
+/**
+ * Format an exact non-negative USDC stroop count as a plain decimal string
+ * without floating-point conversion.
+ *
+ * When `options.fixed` is `true`, always emits `USDC_DECIMALS` (7) fractional
+ * digits (e.g. `"5.0000000"`); otherwise trims trailing fractional zeros
+ * (e.g. `"5"`, `"0.9999999"`).
+ */
+export function formatUsdcUnits(
+  stroops: bigint,
+  options?: { fixed?: boolean },
+): string {
+  if (stroops < BigInt(0)) {
+    throw new RangeError("USDC stroop amount must be non-negative");
+  }
+  const intPart = (stroops / USDC_SCALE).toString();
+  const rawFrac = (stroops % USDC_SCALE).toString().padStart(USDC_DECIMALS, "0");
+  if (options?.fixed) {
+    return `${intPart}.${rawFrac}`;
+  }
+  const trimmedFrac = rawFrac.replace(/0+$/, "");
+  return trimmedFrac ? `${intPart}.${trimmedFrac}` : intPart;
+}
+
+/**
+ * Derive the exact expected USDC cost in integer stroops from a unit price
+ * (`pulsePrice`) and a positive `quantity`, without floating-point arithmetic
+ * or 6-decimal rounding.
+ *
+ * Returns `null` if:
+ * - `rawPrice` is not a positive decimal with at most 7 decimal places,
+ * - `quantity` is not a positive finite number or plain decimal string, or
+ * - `unitPrice × quantity` has a sub-stroop remainder (would require rounding).
+ */
+export function computeExpectedUsdcStroops(
+  rawPrice: string | number,
+  quantity: number | string,
+): bigint | null {
+  const priceText = normalizeNonNegativeDecimalText(rawPrice);
+  if (priceText === null) return null;
+
+  const unitStroops = parseUsdcUnits(priceText);
+  if (unitStroops === null || unitStroops <= BigInt(0)) return null;
+
+  const qtyText = normalizeNonNegativeDecimalText(quantity);
+  if (qtyText === null) return null;
+
+  const [qtyInt, qtyFrac = ""] = qtyText.split(".");
+  const qtyScaled = BigInt(qtyInt + qtyFrac);
+  if (qtyScaled <= BigInt(0)) return null;
+
+  const qtyScale = BigInt(10) ** BigInt(qtyFrac.length);
+  const numerator = unitStroops * qtyScaled;
+  if (numerator % qtyScale !== BigInt(0)) return null;
+
+  const totalStroops = numerator / qtyScale;
+  return totalStroops > BigInt(0) ? totalStroops : null;
 }
 
 /**

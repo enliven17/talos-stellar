@@ -1,9 +1,21 @@
 //! Storage schema migration logic for TalosRegistry.
 
-use soroban_sdk::Env;
+use soroban_sdk::{Address, Env, Vec};
 use storage_migration;
 
-use crate::{DataKey, TimelockConfig, DEFAULT_GRACE_PERIOD, SCHEMA_GENESIS, SCHEMA_TIMELOCK_DEFAULTS};
+use crate::{
+    allowlist::AssetAllowlist, DataKey, TimelockConfig, DEFAULT_GRACE_PERIOD, SCHEMA_GENESIS,
+    SCHEMA_TIMELOCK_DEFAULTS,
+};
+
+/// Migrate legacy instance-storage allowlist entries for the given assets into
+/// persistent storage with TTL extension, removing the instance entries so they
+/// no longer inflate the contract's instance storage footprint.
+///
+/// Idempotent: assets without a legacy instance entry are safely skipped.
+pub(crate) fn migrate_allowlist_entries(e: &Env, assets: &Vec<Address>) -> u32 {
+    AssetAllowlist::migrate_entries(e, assets)
+}
 
 /// Apply all pending migrations in order, returning the new schema version.
 ///
