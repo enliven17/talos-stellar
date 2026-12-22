@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { CommerceNetworkEdge } from "./commerce-network-table";
 
 interface Point {
@@ -16,7 +16,26 @@ interface DragState {
   nodeId: string | null;
 }
 
-export function CommerceNetworkGraph({ edges }: { edges: CommerceNetworkEdge[] }) {
+/** Unique nodes in first-seen order: the keyboard traversal order. */
+export function graphNodes(edges: CommerceNetworkEdge[]): { id: string; name: string }[] {
+  const nodes = new Map<string, string>();
+  for (const edge of edges) {
+    nodes.set(edge.buyer.id, edge.buyer.name);
+    nodes.set(edge.seller.id, edge.seller.name);
+  }
+  return [...nodes.entries()].map(([id, name]) => ({ id, name }));
+}
+
+export function CommerceNetworkGraph({
+  edges,
+  selectedId,
+  onSelectedChange,
+}: {
+  edges: CommerceNetworkEdge[];
+  /** Controlled selection, shared with the table view. Omit for local state. */
+  selectedId?: string | null;
+  onSelectedChange?: (id: string | null) => void;
+}) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const pointsRef = useRef<Point[]>([]);
   const transformRef = useRef({ x: 0, y: 0, scale: 1 });
@@ -24,7 +43,21 @@ export function CommerceNetworkGraph({ edges }: { edges: CommerceNetworkEdge[] }
   const [hovered, setHovered] = useState<string | null>(null);
   const [hoveredName, setHoveredName] = useState<string | null>(null);
   const [hoveredEdge, setHoveredEdge] = useState<CommerceNetworkEdge | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [localSelected, setLocalSelected] = useState<string | null>(null);
+  const selected = selectedId !== undefined ? selectedId : localSelected;
+  const setSelected = (id: string | null) => {
+    if (selectedId === undefined) setLocalSelected(id);
+    onSelectedChange?.(id);
+  };
+  // The canvas listeners live in an effect; read the latest setter through a ref.
+  const setSelectedRef = useRef(setSelected);
+  useEffect(() => {
+    setSelectedRef.current = setSelected;
+  });
+  const nodeList = useMemo(() => graphNodes(edges), [edges]);
+  const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
+  const focused = focusedIndex !== null ? nodeList[focusedIndex] ?? null : null;
+  const selectedName = nodeList.find(node => node.id === selected)?.name ?? null;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -102,6 +135,13 @@ export function CommerceNetworkGraph({ edges }: { edges: CommerceNetworkEdge[] }
         context.beginPath();
         context.arc(position.x, position.y, hovered === point.id || selected === point.id ? 7 : 5, 0, Math.PI * 2);
         context.fill();
+        if (focused?.id === point.id) {
+          context.strokeStyle = "#e5ecea";
+          context.lineWidth = 2;
+          context.beginPath();
+          context.arc(position.x, position.y, 11, 0, Math.PI * 2);
+          context.stroke();
+        }
         context.fillStyle = active ? "#e5ecea" : "#8b9391";
         context.font = "12px sans-serif";
         context.textAlign = position.x < centerX ? "right" : "left";
@@ -186,7 +226,7 @@ export function CommerceNetworkGraph({ edges }: { edges: CommerceNetworkEdge[] }
       }
     };
     const onPointerUp = (event: PointerEvent) => {
-      if (dragRef.current?.nodeId) setSelected(dragRef.current.nodeId);
+      if (dragRef.current?.nodeId) setSelectedRef.current(dragRef.current.nodeId);
       dragRef.current = null;
       if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
     };
@@ -213,15 +253,48 @@ export function CommerceNetworkGraph({ edges }: { edges: CommerceNetworkEdge[] }
       canvas.removeEventListener("pointercancel", onPointerUp);
       canvas.removeEventListener("wheel", onWheel);
     };
-  }, [edges, hovered, selected]);
+  }, [edges, hovered, selected, focused?.id]);
+
+  const onKeyDown = (event: KeyboardEvent<HTMLCanvasElement>) => {
+    if (nodeList.length === 0) return;
+    const last = nodeList.length - 1;
+    const current = focusedIndex ?? -1;
+    let next: number | null = null;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") next = current >= last ? 0 : current + 1;
+    else if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = current <= 0 ? last : current - 1;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = last;
+    else if ((event.key === "Enter" || event.key === " ") && focused) {
+      event.preventDefault();
+      setSelected(focused.id);
+      return;
+    } else if (event.key === "Escape" && selected) {
+      event.preventDefault();
+      setSelected(null);
+      return;
+    }
+    if (next === null) return;
+    event.preventDefault();
+    setFocusedIndex(next);
+  };
 
   return (
     <div className="relative">
       <canvas
         ref={canvasRef}
-        className="h-[28rem] w-full touch-none"
-        aria-label={`Commerce network graph with ${edges.length} buyer-to-seller relationships`}
+        className="h-[28rem] w-full touch-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
+        tabIndex={0}
+        aria-label={`Commerce network graph with ${edges.length} buyer-to-seller relationships. Use arrow keys to move between agents, Enter to select, Escape to clear.`}
+        aria-describedby="commerce-network-graph-status"
+        onKeyDown={onKeyDown}
       />
+      <p id="commerce-network-graph-status" className="sr-only" aria-live="polite">
+        {selectedName
+          ? `Selected ${selectedName}`
+          : focused
+            ? `${focused.name}, ${focusedIndex! + 1} of ${nodeList.length}. Press Enter to select.`
+            : ""}
+      </p>
       {hovered && (
         <div className="absolute bottom-3 left-3 border border-border bg-surface px-3 py-2 text-xs text-foreground">
           {hoveredName}

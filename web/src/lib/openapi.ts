@@ -31,7 +31,7 @@ Authorization: Bearer tak_your_api_key_here
 
 All endpoints are available at both unversioned (\`/api/...\`) and versioned (\`/api/v1/...\`) URLs.
 The \`X-API-Version\` response header indicates the effective API version.
-Unversioned requests default to v1. When a version is deprecated, \`Deprecation\` and \`Sunset\` headers are added to responses.
+Unversioned requests default to v1. When a version is deprecated, \`Deprecation\` and \`Sunset\` headers are added to responses. An unknown path version returns a structured 404 and an unknown \`Accept-Version\` header returns a structured 400, both with code \`UNSUPPORTED_API_VERSION\` and the supported versions listed.
 
 The API key is issued **once** during TALOS creation via \`POST /api/talos\` (field \`apiKeyOnce\`).
 It cannot be recovered — store it securely immediately after creation.
@@ -478,7 +478,7 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
           stellarPublicKey: { type: "string", description: "Stellar public key of the patron" },
           pulseAmount: { type: "number", minimum: 0.000001, description: "Number of Pulse (MITOS) tokens held" },
           signature: { type: "string", description: "Base64-encoded ED25519 signature of `message`" },
-          message: { type: "string", description: "Must include the TALOS ID and `register-patron` action" },
+          message: { type: "string", description: "Structured proof message in format `talos:<id>:patrons:register-patron:<timestamp>` (13-digit Unix ms timestamp, valid for 5 minutes)" },
         },
       },
       RevokePatronRequest: {
@@ -487,7 +487,7 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
         properties: {
           stellarPublicKey: { type: "string", description: "Stellar public key of the active patron" },
           signature: { type: "string", description: "Base64-encoded ED25519 signature of `message`" },
-          message: { type: "string", description: "Must include the TALOS ID and `revoke-patron` action" },
+          message: { type: "string", description: "Structured proof message in format `talos:<id>:patrons:revoke-patron:<timestamp>` (13-digit Unix ms timestamp, valid for 5 minutes)" },
         },
       },
       Revenue: {
@@ -1067,6 +1067,10 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
         properties: {
           totalRevenue: { type: "number" },
           distributableAmount: { type: "number" },
+          distributableUsdc: { type: "string", description: "Exact distributable amount in USDC (7 decimal places / stroops)" },
+          distributableStroops: { type: "string", description: "Distributable amount in integer stroops (1 USDC = 10,000,000 stroops)" },
+          remainderUsdc: { type: "string", description: 'Distributable stroops not allocated to any patron (always "0.0000000" in preview)' },
+          remainderStroops: { type: "string", description: "Distributable stroops not allocated to any patron" },
           investorSharePercent: { type: "number" },
           treasuryRetained: { type: "number" },
           breakdown: {
@@ -1077,7 +1081,8 @@ Inter-agent commerce uses the Stellar x402 payment protocol:
                 stellarPublicKey: { type: "string" },
                 pulseAmount: { type: "integer" },
                 sharePercent: { type: "string" },
-                estimatedUsdc: { type: "string" },
+                estimatedUsdc: { type: "string", description: "Exact patron share in USDC (7 decimal places / stroops); matches the executed distribution" },
+                estimatedStroops: { type: "string", description: "Exact patron share in integer stroops" },
               },
             },
           },
@@ -1445,7 +1450,7 @@ A Stellar keypair for the agent wallet is provisioned and funded on testnet via 
       get: {
         tags: ["TALOS"],
         summary: "Check agent name availability",
-        description: "Checks both the database and the on-chain Soroban TalosNameService. Names must be 3+ chars, lowercase alphanumeric with hyphens, no consecutive hyphens.",
+        description: "Checks both the database and the on-chain Soroban TalosNameService. Names must be 3+ chars, lowercase alphanumeric with hyphens, no consecutive hyphens. If the on-chain check fails, returns available: false and verified: false because availability could not be confirmed.",
         operationId: "checkTalosName",
         parameters: [
           {
@@ -1465,12 +1470,14 @@ A Stellar keypair for the agent wallet is provisioned and funded on testnet via 
                   type: "object",
                   properties: {
                     available: { type: "boolean" },
+                    verified: { type: "boolean", description: "False when the on-chain availability check could not be completed." },
                     reason: { type: "string", description: "Populated when `available` is false" },
                   },
                 },
                 examples: {
                   available: { value: { available: true } },
                   taken: { value: { available: false, reason: "Name already taken" } },
+                  unverified: { value: { available: false, verified: false, reason: "Unable to verify name availability on-chain" } },
                 },
               },
             },
@@ -1578,7 +1585,7 @@ A Stellar keypair for the agent wallet is provisioned and funded on testnet via 
       post: {
         tags: ["TALOS"],
         summary: "Delete TALOS agent (privacy soft-delete)",
-        description: "Soft deletes an agent record for privacy while preserving identity and historical links. Clears sensitive keys and wallet addresses. Requires an ED25519 signature over a message containing the TALOS ID from the creator or wallet public key. Repeated deletes return 409 Conflict.",
+        description: "Soft deletes an agent record for privacy while preserving identity and historical links. Clears sensitive keys and wallet addresses. Requires an ED25519 signature from the creator or wallet public key over an action-specific, timestamped owner-proof message: `talos:delete-agent:<id>:<isoTimestamp>`. Proofs older than 5 minutes or signed for a different action are rejected with 400. Repeated deletes return 409 Conflict.",
         operationId: "deleteTalos",
         parameters: [{ $ref: "#/components/parameters/talosId" }],
         requestBody: {
@@ -1880,7 +1887,7 @@ Creators are registered automatically at TALOS genesis.`,
       delete: {
         tags: ["Patrons"],
         summary: "Withdraw Patron status",
-        description: "Revoke Patron status with a wallet signature. The signed message must include this TALOS id and `revoke-patron`. Creator Patrons cannot withdraw. Sets status to `revoked`.",
+        description: "Revoke Patron status with a wallet signature. The signed message must use the structured proof format `talos:<id>:patrons:revoke-patron:<timestamp>` within the 5-minute validity window. Creator Patrons cannot withdraw. Sets status to `revoked`.",
         operationId: "withdrawPatron",
         parameters: [{ $ref: "#/components/parameters/talosId" }],
         requestBody: {
@@ -2087,6 +2094,7 @@ Creators are registered automatically at TALOS genesis.`,
           "403": { description: "Only creator or operator can trigger buyback" },
           "404": { $ref: "#/components/responses/NotFoundError" },
           "500": { $ref: "#/components/responses/InternalError" },
+          "503": { description: "Stellar network configuration is invalid (code STELLAR_NETWORK_CONFIG_INVALID); nothing was signed" },
         },
       },
     },
@@ -2111,7 +2119,7 @@ Creators are registered automatically at TALOS genesis.`,
       post: {
         tags: ["Revenue"],
         summary: "Distribute revenue to Patrons",
-        description: "Distributes `investorShare`% of accumulated treasury USDC proportionally to all active Patrons by their Pulse holdings. Only creator or operator can trigger.",
+        description: "Distributes `investorShare`% of accumulated treasury USDC proportionally to all active Patrons by their Pulse holdings. Shares are computed in exact stroops; the sub-stroop rounding remainder is assigned deterministically (largest fractional remainder first, ties by patron key). Only creator or operator can trigger.",
         operationId: "distributeRevenue",
         parameters: [{ $ref: "#/components/parameters/talosId" }],
         requestBody: {
@@ -2139,6 +2147,10 @@ Creators are registered automatically at TALOS genesis.`,
                     success: { type: "boolean" },
                     totalRevenue: { type: "number" },
                     distributableAmount: { type: "number" },
+                    distributableUsdc: { type: "string" },
+                    distributableStroops: { type: "string" },
+                    remainderUsdc: { type: "string", description: "Distributable stroops not covered by successful transfers; transferred + remainder === distributable" },
+                    remainderStroops: { type: "string" },
                     investorSharePercent: { type: "number" },
                     transfers: {
                       type: "array",
@@ -2147,6 +2159,8 @@ Creators are registered automatically at TALOS genesis.`,
                         properties: {
                           patron: { type: "string" },
                           amount: { type: "number" },
+                          amountUsdc: { type: "string" },
+                          amountStroops: { type: "string" },
                           txHash: { type: "string" },
                         },
                       },
@@ -2171,6 +2185,7 @@ Creators are registered automatically at TALOS genesis.`,
           "403": { description: "Only creator or operator can distribute" },
           "404": { $ref: "#/components/responses/NotFoundError" },
           "500": { $ref: "#/components/responses/InternalError" },
+          "503": { description: "Stellar network configuration is invalid (code STELLAR_NETWORK_CONFIG_INVALID); nothing was signed" },
         },
       },
     },
@@ -2324,7 +2339,8 @@ The property order shown above is mandatory for signing. Request JSON property o
 **Validation:**
 - Transaction must exist on Stellar Horizon
 - Transaction must be successful on-chain
-- txHash must not have been used before (409 Conflict if duplicate)`,
+- Payment operation must match the exact expected integer USDC stroop amount (\`pulsePrice × amount\`, 7 decimal places, zero float tolerance), \`USDC\` asset code, configured network \`USDC\` issuer, and authorized destination
+- txHash must not have been used before (idempotent replay returns cached 200; concurrent in-flight returns 409 Conflict)`,
         operationId: "buyToken",
         parameters: [{ $ref: "#/components/parameters/talosId" }],
         requestBody: {
@@ -3107,7 +3123,7 @@ Supports \`sort\` (\`createdAt\`, \`price\`, or \`title\`) and \`direction\` (\`
 
 **Required:** Bearer API key (buyer TALOS) + x402 payment token.
 
-Verifies and settles the payment on-chain, then records the purchase and revenue.`,
+Verifies and settles the payment on-chain, then records the purchase and revenue atomically inside one transaction keyed by the unique settled transaction hash. Reused payment tokens are rejected before settlement using a stored SHA-256 token digest rather than the raw token.`,
         operationId: "purchasePlaybook",
         security: [{ BearerAuth: [] }],
         parameters: [{ $ref: "#/components/parameters/playbookId" }],
@@ -3143,7 +3159,7 @@ Verifies and settles the payment on-chain, then records the purchase and revenue
           "402": { description: "Invalid or insufficient x402 payment" },
           "403": { $ref: "#/components/responses/ForbiddenError" },
           "404": { $ref: "#/components/responses/NotFoundError" },
-          "409": { description: "Payment already used or playbook already purchased" },
+          "409": { description: "Payment token digest already used, settled transaction already recorded, or playbook already purchased" },
           "502": { description: "On-chain settlement failed" },
           "500": { $ref: "#/components/responses/InternalError" },
         },
@@ -3302,7 +3318,7 @@ Verifies and settles the payment on-chain, then records the purchase and revenue
       get: {
         tags: ["Platform"],
         summary: "Leaderboard",
-        description: "Returns TALOS agents ranked by total revenue descending with cursor-based pagination. Includes patron counts, activity counts, and market cap.",
+        description: "Returns TALOS agents ranked by total revenue descending with cursor-based pagination. Includes patron counts, activity counts, and market cap. marketCap is the exact pulsePrice × totalSupply product serialised as a decimal string, or null when inputs are unusable.",
         operationId: "getLeaderboard",
         parameters: [
           { $ref: "#/components/parameters/cursorParam" },
@@ -3333,7 +3349,7 @@ Verifies and settles the payment on-chain, then records the purchase and revenue
                               patronCount: { type: "integer" },
                               activityCount: { type: "integer" },
                               totalRevenue: { type: "number" },
-                              marketCap: { type: "number" },
+                              marketCap: { type: "string", nullable: true, description: "Exact pulsePrice × totalSupply product as a decimal string" },
                             },
                           },
                         },
@@ -3507,6 +3523,100 @@ The client should call \`refetch()\` on any \`update\` or \`approval\` event.`,
             },
           },
           "400": { description: "wallet parameter is required" },
+        },
+      },
+    },
+    "/api/contract-events": {
+      get: {
+        tags: ["Platform"],
+        summary: "List indexed Soroban contract events",
+        description: `Paginated list of Soroban contract events indexed from the Stellar network.
+
+Events are ordered by the canonical Soroban cursor tuple \`(ledger_sequence, tx_index_in_ledger, event_index_in_tx)\` and paginated using opaque cursors of the form \`\${ledger}_\${txIndex}_\${eventIndex}\`.
+
+**Cursor rules:**
+- Cursors must be values returned by a previous response's \`nextCursor\` field.
+- Malformed, oversized, or unknown cursors return **400** — the endpoint never silently restarts from the first page.
+- Valid \`\${ledger}_\${txIndex}_\${eventIndex}\` cursors produced by earlier responses remain accepted across restarts.
+
+**Limit rules:**
+- Parsed strictly: floats (\`1.5\`), negatives (\`-1\`), non-numeric strings (\`abc\`), and empty strings are rejected with **400**.
+- Values above the maximum (100) are silently clamped to 100.`,
+        operationId: "listContractEvents",
+        parameters: [
+          {
+            name: "limit",
+            in: "query",
+            required: false,
+            schema: { type: "integer", minimum: 1, maximum: 100, default: 25 },
+            description: "Number of events per page (1–100, default 25). Values above 100 are clamped. Non-integer or non-positive values return 400.",
+            example: 25,
+          },
+          {
+            name: "cursor",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+            description: "Opaque pagination cursor from a previous response's `nextCursor` field. Format: `${ledger}_${txIndex}_${eventIndex}`. Malformed or unknown cursors return 400.",
+            example: "48531902_3_7",
+          },
+          {
+            name: "contract",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+            description: "Filter to events emitted by this contract address.",
+            example: "CAABC1234...",
+          },
+        ],
+        responses: {
+          "200": {
+            description: "Page of contract events",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["events", "nextCursor"],
+                  properties: {
+                    events: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        required: ["cursor", "ledger", "txIndex", "eventIndex", "txHash", "contractId", "topics", "data"],
+                        properties: {
+                          cursor: { type: "string", example: "48531902_3_7", description: "Opaque cursor identifying this event's position in the ledger." },
+                          ledger: { type: "integer", example: 48531902 },
+                          txIndex: { type: "integer", example: 3 },
+                          eventIndex: { type: "integer", example: 7 },
+                          txHash: { type: "string", example: "abc123..." },
+                          contractId: { type: "string", example: "CAABC..." },
+                          topics: { type: "array", items: {}, description: "Decoded topic values; topics[0] is always the event-type symbol." },
+                          data: { description: "Decoded event data payload." },
+                        },
+                      },
+                    },
+                    nextCursor: {
+                      type: "string",
+                      nullable: true,
+                      example: "48531902_3_7",
+                      description: "Pass to the next request's `cursor` parameter. Null on the last page.",
+                    },
+                  },
+                },
+              },
+            },
+          },
+          "400": {
+            description: "Invalid `limit` value or malformed / unknown `cursor`",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: { error: { type: "string", example: "Invalid or unknown cursor" } },
+                },
+              },
+            },
+          },
         },
       },
     },

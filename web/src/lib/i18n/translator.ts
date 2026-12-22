@@ -62,7 +62,8 @@ export type TranslateFn = (
 ) => string;
 
 /**
- * Replace placeholders like `{count}` or `{name}` with provided values.
+ * Replace placeholders like `{count}` or `{name}` with own-property values from `params`.
+ * Unknown or inherited placeholders are left untouched.
  */
 export function interpolate(
   template: string,
@@ -70,7 +71,7 @@ export function interpolate(
 ): string {
   if (!params) return template;
   return template.replace(/\{(\w+)\}/g, (match, paramKey) => {
-    if (paramKey in params) {
+    if (Object.prototype.hasOwnProperty.call(params, paramKey)) {
       const val = params[paramKey];
       return val !== undefined && val !== null ? String(val) : "";
     }

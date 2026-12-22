@@ -122,6 +122,10 @@ vi.mock("@/db", () => ({
 
 // Stellar SDK — provides a fake server that returns a successful tx with a
 // valid USDC payment op so buy-token verification passes.
+// The fake transactions below carry no real signatures; signature/network
+// binding is covered by tests/network-passphrase.unit.test.ts.
+vi.mock("@/lib/tx-network", () => ({ isSignedForNetwork: () => true }));
+
 vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   const original = await importOriginal<typeof import("@stellar/stellar-sdk")>();
 

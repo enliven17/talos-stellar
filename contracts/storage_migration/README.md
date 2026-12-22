@@ -25,13 +25,15 @@ See [`talos_registry`](../talos_registry/src/lib.rs) (`schema_version`,
   reference pattern is for the contract's `run_migrations` entry point to
   check `schema_version()` before invoking each step, which makes calling
   `run_migrations` repeatedly a safe no-op once everything is up to date.
-- **Concurrency guard.** `begin_migration` takes a lock that `complete_migration`
-  or `abort_migration` must release. A second `begin_migration` call while a
-  step is uncommitted is rejected with `MigrationInProgress` rather than
-  silently racing. The pending `from`/`to` step is retained while locked;
-  `abort_migration` panics if no lock is held, otherwise releases the lock
-  without changing the schema version and emits `sch_abt` with
-  `(from_version, to_version)` as event data.
+- **Concurrency guard.** `begin_migration` takes a lock and records the
+  pending `(from, to)` step that `complete_migration` or `abort_migration`
+  must clear. A second `begin_migration` call while a step is uncommitted is
+  rejected with `MigrationInProgress` rather than silently racing.
+  `complete_migration` rejects completion if `(from_version, to_version)` does
+  not match the pending step; `abort_migration` panics if no lock is held,
+  otherwise releases the lock, clears the pending step without changing the
+  schema version, and emits `sch_abt` with `(from_version, to_version)` as
+  event data.
 - **History log.** Every applied step and rollback is appended to an
   append-only on-chain log (`migration_history_len` / `migration_record_at`)
   with a timestamp, and emits an event (`sch_mig` / `sch_rbk`). This gives
@@ -63,6 +65,11 @@ See [`talos_registry`](../talos_registry/src/lib.rs) (`schema_version`,
   simulates migrating to an explicit target version, predicting step counts and
   rejections. Contracts use `is_step_within_target(step_to, target_version)`
   to safely gate intermediate migration steps.
+- **Read-only status.** `migration_status(e)` returns a `MigrationStatus`
+  with the stored schema `version` (`0` when uninitialized), whether the
+  migration lock is held (`locked`), and the `pending_step` target version
+  recorded by `begin_migration` (`None` when no migration is in progress). It
+  never writes storage, takes the lock, appends history or emits events.
 
 ## Adding a migration step to a contract
 

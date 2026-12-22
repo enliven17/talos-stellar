@@ -84,7 +84,7 @@ describe("POST /api/talos/[id]/delete — cache revalidation", () => {
         reason: "testing",
         stellarPublicKey: "GPUBLIC",
         signature: "sig",
-        message: `delete:${TALOS_ID}`,
+        message: `talos:delete-agent:${TALOS_ID}:${new Date().toISOString()}`,
       },
     });
 
@@ -138,6 +138,23 @@ describe("POST /api/talos/[id]/delete — cache revalidation", () => {
 
   // ── error path: bad message ─────────────────────────────────────────────
 
+  it.each([
+    ["a different action", `talos:retire-agent:${TALOS_ID}:${new Date().toISOString()}`],
+    ["an expired timestamp", `talos:delete-agent:${TALOS_ID}:${new Date(Date.now() - 10 * 60_000).toISOString()}`],
+    ["a legacy message", `delete:${TALOS_ID}`],
+  ])("rejects a proof signed for %s", async (_label, message) => {
+    parseBody.mockResolvedValue({
+      error: null,
+      data: { reason: "testing", stellarPublicKey: "GPUBLIC", signature: "sig", message },
+    });
+
+    const res = await POST(makeRequest(), paramsFor(TALOS_ID));
+
+    expect(res.status).toBe(400);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+
   it("does NOT revalidate when the message does not contain the TALOS ID", async () => {
     parseBody.mockResolvedValue({
       error: null,
@@ -145,7 +162,7 @@ describe("POST /api/talos/[id]/delete — cache revalidation", () => {
         reason: "testing",
         stellarPublicKey: "GPUBLIC",
         signature: "sig",
-        message: "delete:some-other-id", // does NOT include TALOS_ID
+        message: `talos:delete-agent:some-other-id:${new Date().toISOString()}`, // other TALOS
       },
     });
 
@@ -153,7 +170,7 @@ describe("POST /api/talos/[id]/delete — cache revalidation", () => {
 
     expect(res.status).toBe(400);
     const body = await res.json();
-    expect(body.error).toMatch(/TALOS ID/i);
+    expect(body.error).toMatch(/owner-proof/i);
 
     // No tags should have been revalidated
     expect(mocks.revalidateTag).not.toHaveBeenCalled();
@@ -181,7 +198,7 @@ describe("POST /api/talos/[id]/delete — cache revalidation", () => {
         reason: "testing",
         stellarPublicKey: "GPUBLIC",
         signature: "sig",
-        message: `delete:${TALOS_ID}`,
+        message: `talos:delete-agent:${TALOS_ID}:${new Date().toISOString()}`,
       },
     });
 

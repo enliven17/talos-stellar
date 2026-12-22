@@ -14,7 +14,13 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { parsePriceRange, parseUsdcUnits, USDC_DECIMALS } from "@/lib/parse-price";
+import {
+  computeExpectedUsdcStroops,
+  formatUsdcUnits,
+  parsePriceRange,
+  parseUsdcUnits,
+  USDC_DECIMALS,
+} from "@/lib/parse-price";
 
 // ---------------------------------------------------------------------------
 // 1. Both absent
@@ -301,5 +307,45 @@ describe("exact USDC units (7 decimal places) and field-level errors", () => {
   it("accepts equal exact USDC amounts with different trailing zeroes", () => {
     const result = parsePriceRange("1.5", "1.5000000");
     expect(result).toEqual({ ok: true, minPrice: 1.5, maxPrice: 1.5 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 11. formatUsdcUnits & computeExpectedUsdcStroops (exact stroop arithmetic)
+// ---------------------------------------------------------------------------
+
+describe("formatUsdcUnits & computeExpectedUsdcStroops", () => {
+  it("formats stroops as exact decimal strings with optional fixed 7-decimal padding", () => {
+    expect(formatUsdcUnits(BigInt(0))).toBe("0");
+    expect(formatUsdcUnits(BigInt(0), { fixed: true })).toBe("0.0000000");
+    expect(formatUsdcUnits(BigInt(50000000))).toBe("5");
+    expect(formatUsdcUnits(BigInt(50000000), { fixed: true })).toBe("5.0000000");
+    expect(formatUsdcUnits(BigInt(9999999))).toBe("0.9999999");
+    expect(formatUsdcUnits(BigInt(1))).toBe("0.0000001");
+    expect(() => formatUsdcUnits(BigInt(-1))).toThrow(RangeError);
+  });
+
+  it("derives exact integer stroops from pulsePrice and quantity without 6-decimal rounding", () => {
+    // 3 × 0.3333333 USDC = 9_999_999 stroops (0.9999999 USDC, NOT rounded to 1.0)
+    expect(computeExpectedUsdcStroops("0.3333333", 3)).toBe(BigInt(9999999));
+    // 3 × 0.1 USDC = 3_000_000 stroops (avoids IEEE-754 0.30000000000000004 drift)
+    expect(computeExpectedUsdcStroops("0.1", 3)).toBe(BigInt(3000000));
+    // 1 × 1e-7 USDC = 1 stroop
+    expect(computeExpectedUsdcStroops(1e-7, 1)).toBe(BigInt(1));
+    // Fractional quantity that produces an exact integer stroop amount: 2.5 × 0.5 = 1.25 USDC
+    expect(computeExpectedUsdcStroops("0.5", 2.5)).toBe(BigInt(12500000));
+  });
+
+  it("rejects zero, negative, non-finite, >7-decimal, or sub-stroop products", () => {
+    expect(computeExpectedUsdcStroops("0", 10)).toBeNull();
+    expect(computeExpectedUsdcStroops("-0.5", 10)).toBeNull();
+    expect(computeExpectedUsdcStroops("0.12345678", 1)).toBeNull();
+    expect(computeExpectedUsdcStroops("0.5", 0)).toBeNull();
+    expect(computeExpectedUsdcStroops("0.5", -1)).toBeNull();
+    expect(computeExpectedUsdcStroops("0.5", Number.NaN)).toBeNull();
+    expect(computeExpectedUsdcStroops("0.5", Number.POSITIVE_INFINITY)).toBeNull();
+    expect(computeExpectedUsdcStroops("0.5", Number.MAX_SAFE_INTEGER + 1)).toBeNull();
+    // 0.5 × 1 stroop = 0.5 stroops (cannot be represented without rounding)
+    expect(computeExpectedUsdcStroops("0.0000001", 0.5)).toBeNull();
   });
 });

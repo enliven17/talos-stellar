@@ -25,6 +25,8 @@ export function CommerceNetworkClient() {
   const [data, setData] = useState<NetworkResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  // Shared by the graph and table views so both reflect the same selection.
+  const [selectedNode, setSelectedNode] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -106,9 +108,9 @@ export function CommerceNetworkClient() {
               {data.metadata.truncated ? " · showing highest-volume relationships" : ""}
             </p>
             {view === "graph" ? (
-              <CommerceNetworkGraph edges={data.edges} />
+              <CommerceNetworkGraph edges={data.edges} selectedId={selectedNode} onSelectedChange={setSelectedNode} />
             ) : (
-              <CommerceNetworkTable edges={data.edges} />
+              <CommerceNetworkTable edges={data.edges} selectedId={selectedNode} />
             )}
           </>
         ) : null}
