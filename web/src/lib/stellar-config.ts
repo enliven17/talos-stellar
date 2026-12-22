@@ -222,6 +222,143 @@ export function resolveStellarAssetConfig(env: StellarAssetEnv): StellarAssetCon
   return result.config;
 }
 
+// ── Network passphrase + Horizon endpoint (server-side signing) ──────────────
+
+/** Canonical SDF Horizon endpoints for each network. */
+export const CANONICAL_HORIZON_URLS: Readonly<Record<StellarNetworkName, string>> = {
+  testnet: "https://horizon-testnet.stellar.org",
+  mainnet: "https://horizon.stellar.org",
+};
+
+export type StellarNetworkEnv = StellarAssetEnv & {
+  STELLAR_HORIZON_URL?: string;
+};
+
+export type StellarNetworkConfigIssueCode =
+  | StellarAssetConfigIssueCode
+  | "invalid_horizon_url"
+  | "horizon_network_mismatch";
+
+export type StellarNetworkConfigIssue = {
+  code: StellarNetworkConfigIssueCode;
+  /** Env var names involved. Values are never echoed back verbatim. */
+  variables: string[];
+  message: string;
+};
+
+export type StellarNetworkConfig = {
+  network: StellarNetworkName;
+  networkPassphrase: string;
+  horizonUrl: string;
+};
+
+export type StellarNetworkConfigResult =
+  | { ok: true; config: StellarNetworkConfig }
+  | { ok: false; issues: StellarNetworkConfigIssue[] };
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/**
+ * Validate the network, USDC issuer and Horizon endpoint that server-side
+ * signers (revenue distribution, buyback) build transactions against.
+ *
+ * Builds on {@link validateStellarAssetConfig} and additionally checks
+ * `STELLAR_HORIZON_URL`:
+ * - must be an absolute `http(s):` URL without credentials; on mainnet it must
+ *   be `https:` unless the host is loopback (local mock Horizon);
+ * - must not be the canonical SDF Horizon of the *other* network, so a mainnet
+ *   deployment can never submit to testnet Horizon (or vice versa).
+ *
+ * When unset it defaults to the canonical Horizon for the resolved network.
+ */
+export function validateStellarNetworkConfig(env: StellarNetworkEnv): StellarNetworkConfigResult {
+  const asset = validateStellarAssetConfig(env);
+  const issues: StellarNetworkConfigIssue[] = asset.ok ? [] : [...asset.issues];
+
+  // Network-level failures make the Horizon pairing meaningless.
+  if (!asset.ok) return { ok: false, issues };
+
+  const { network, networkPassphrase } = asset.config;
+  const otherNetwork: StellarNetworkName = network === "mainnet" ? "testnet" : "mainnet";
+  const networkVar =
+    readVar(env.NEXT_PUBLIC_STELLAR_NETWORK) !== undefined
+      ? "NEXT_PUBLIC_STELLAR_NETWORK"
+      : "STELLAR_NETWORK";
+
+  const rawHorizon = readVar(env.STELLAR_HORIZON_URL);
+  let horizonUrl = CANONICAL_HORIZON_URLS[network];
+
+  if (rawHorizon !== undefined) {
+    let parsed: URL | null = null;
+    try {
+      parsed = new URL(rawHorizon);
+    } catch {
+      parsed = null;
+    }
+
+    // Plain http is tolerated on testnet (e.g. the docker-compose mock
+    // Horizon) but never for real funds on mainnet, except loopback.
+    const allowedProtocol =
+      parsed !== null &&
+      (parsed.protocol === "https:" ||
+        (parsed.protocol === "http:" &&
+          (network === "testnet" || LOOPBACK_HOSTS.has(parsed.hostname))));
+
+    if (!parsed || !allowedProtocol || parsed.username !== "" || parsed.password !== "") {
+      issues.push({
+        code: "invalid_horizon_url",
+        variables: ["STELLAR_HORIZON_URL"],
+        message:
+          "STELLAR_HORIZON_URL must be an absolute http(s):// URL without credentials " +
+          "(mainnet requires https:// unless the host is localhost).",
+      });
+    } else {
+      const otherHost = new URL(CANONICAL_HORIZON_URLS[otherNetwork]).hostname;
+      if (parsed.hostname.toLowerCase() === otherHost) {
+        issues.push({
+          code: "horizon_network_mismatch",
+          variables: ["STELLAR_HORIZON_URL", networkVar],
+          message: `STELLAR_HORIZON_URL points at the ${otherNetwork} Horizon but the configured network is ${network}.`,
+        });
+      }
+      horizonUrl = parsed.toString().replace(/\/+$/, "");
+    }
+  }
+
+  if (issues.length > 0) return { ok: false, issues };
+  return { ok: true, config: { network, networkPassphrase, horizonUrl } };
+}
+
+/**
+ * Resolve the signing network config from the current server environment.
+ *
+ * Read on every call (not cached at module load) so a route can fail closed
+ * per request instead of crashing the whole module on a Horizon URL problem.
+ */
+export function getStellarNetworkConfig(
+  env: StellarNetworkEnv = {
+    NEXT_PUBLIC_STELLAR_NETWORK: process.env.NEXT_PUBLIC_STELLAR_NETWORK,
+    STELLAR_NETWORK: process.env.STELLAR_NETWORK,
+    NEXT_PUBLIC_STELLAR_USDC_ISSUER: process.env.NEXT_PUBLIC_STELLAR_USDC_ISSUER,
+    STELLAR_USDC_ISSUER: process.env.STELLAR_USDC_ISSUER,
+    NEXT_PUBLIC_STELLAR_ALLOW_CUSTOM_USDC_ISSUER:
+      process.env.NEXT_PUBLIC_STELLAR_ALLOW_CUSTOM_USDC_ISSUER,
+    STELLAR_ALLOW_CUSTOM_USDC_ISSUER: process.env.STELLAR_ALLOW_CUSTOM_USDC_ISSUER,
+    STELLAR_HORIZON_URL: process.env.STELLAR_HORIZON_URL,
+  },
+): StellarNetworkConfigResult {
+  return validateStellarNetworkConfig(env);
+}
+
+/** Public, value-free error body for a route that refuses to sign. */
+export function stellarNetworkConfigErrorBody(issues: StellarNetworkConfigIssue[]) {
+  return {
+    error: "Stellar network configuration is invalid",
+    code: "STELLAR_NETWORK_CONFIG_INVALID",
+    issues: issues.map((issue) => issue.code),
+  };
+}
+
 // Literal `process.env.X` reads so Next.js inlines NEXT_PUBLIC_* on the client.
 const stellarAssetConfig = resolveStellarAssetConfig({
   NEXT_PUBLIC_STELLAR_NETWORK: process.env.NEXT_PUBLIC_STELLAR_NETWORK,

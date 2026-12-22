@@ -3,6 +3,7 @@
 import { useRef } from "react";
 import type { TalosDetail } from "./types";
 import { AgentAvatar } from "@/components/agent-avatar";
+import { formatUsdcUnits, parseUsdcUnits } from "@/lib/parse-price";
 
 interface BuyTokenModalProps {
   talos: TalosDetail;
@@ -24,9 +25,9 @@ export function BuyTokenModal({
   onClose,
 }: BuyTokenModalProps) {
   const inputRef = useRef<HTMLInputElement>(null);
-  const priceNum = parseFloat(talos.pulsePrice.replace("$", "")) || 0;
+  const priceUnits = parseUsdcUnits(talos.pulsePrice.replace("$", "")) ?? BigInt(0);
   const buyQty = Math.max(0, parseInt(buyAmount, 10) || 0);
-  const buyCost = Math.round(buyQty * priceNum * 100) / 100;
+  const buyCost = formatUsdcUnits(priceUnits * BigInt(buyQty));
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center">
@@ -132,7 +133,7 @@ export function BuyTokenModal({
               <div className="flex justify-between text-sm pt-2 border-t border-border">
                 <span className="text-muted">Total Cost</span>
                 <span className="text-accent font-bold">
-                  ${buyCost.toFixed(2)} USDC
+                  ${buyCost} USDC
                 </span>
               </div>
             </div>
@@ -150,7 +151,7 @@ export function BuyTokenModal({
               {buyStatus === "buying"
                 ? "Processing..."
                 : buyQty > 0
-                  ? `Buy ${buyQty.toLocaleString()} ${talos.tokenSymbol} for $${buyCost.toFixed(2)}`
+                  ? `Buy ${buyQty.toLocaleString()} ${talos.tokenSymbol} for $${buyCost}`
                   : `Enter amount to buy`}
             </button>
 

@@ -142,6 +142,11 @@ logical mutation (e.g. a route already guarded by its own idempotency key).
 
 ## Configuration
 
+Integer-valued variables are parsed strictly as positive integers. A value such as
+`10abc`, `1e3`, `0`, or a negative number is treated as malformed: the system
+falls back to the documented default and logs a warning that never includes the
+raw environment value.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `OUTBOX_ENABLED` | `false` | Master switch. |
