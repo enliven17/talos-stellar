@@ -29,10 +29,10 @@ describe('withTimeout utility', () => {
 
   describe('AbortSignal cancellation (new behavior)', () => {
     it('passes the AbortSignal to the operation', async () => {
-      const signal = AbortSignal.timeout(200);
       const fn = vi.fn().mockResolvedValue('success');
       await withTimeout(fn as any, 1000);
-      expect(fn).toHaveBeenCalledWith(signal);
+      expect(fn).toHaveBeenCalledWith(expect.any(AbortSignal));
+      expect((fn.mock.calls[0][0] as AbortSignal).aborted).toBe(false);
     });
 
     it('rejects with TimeoutError when the operation times out', async () => {
