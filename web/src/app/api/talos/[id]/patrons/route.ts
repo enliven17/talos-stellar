@@ -6,6 +6,40 @@ import { and, desc, eq } from "drizzle-orm";
 import { getAccountInfo, verifyStellarSignature } from "@/lib/stellar";
 import { becomePatronSchema, revokePatronSchema, parseBody } from "@/lib/schemas";
 import { parseAnalyticsLimit } from "@/lib/analytics-limits";
+import {
+  type PatronAction,
+  verifyPatronProofMessage,
+} from "@/lib/api-key-owner-message";
+
+async function verifyPatronAuthorization(
+  talosId: string,
+  action: PatronAction,
+  stellarPublicKey: string,
+  message: string,
+  signature: string
+): Promise<Response | null> {
+  const proofValidation = verifyPatronProofMessage(message, talosId, action);
+  if (!proofValidation.ok) {
+    return Response.json(
+      { error: proofValidation.error, code: proofValidation.code },
+      { status: 400 }
+    );
+  }
+
+  const sigOk = await verifyStellarSignature(
+    stellarPublicKey,
+    message,
+    signature
+  );
+  if (!sigOk) {
+    return Response.json(
+      { error: "Invalid signature", code: "INVALID_SIGNATURE" },
+      { status: 403 }
+    );
+  }
+
+  return null;
+}
 
 // GET /api/talos/:id/patrons — List patrons for a TALOS
 async function _GET(
@@ -44,8 +78,8 @@ async function _GET(
 }
 
 // POST /api/talos/:id/patrons — Register as patron (requires min Pulse holding)
-// Caller must sign a message containing both the TALOS id and the literal
-// "register-patron" with their Stellar wallet, proving control of the key.
+// Caller must sign a structured proof message
+// `talos:<id>:patrons:register-patron:<timestamp>` with their Stellar wallet.
 async function _POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -58,26 +92,14 @@ async function _POST(
 
     const { stellarPublicKey, pulseAmount, signature, message } = parsed.data;
 
-    // Bind the signature to this TALOS and this action to prevent replay
-    // across TALOSes and across the register/revoke endpoints.
-    if (!message.includes(id) || !message.includes("register-patron")) {
-      return Response.json(
-        {
-          error:
-            "Signature message must contain the TALOS id and the action 'register-patron'",
-        },
-        { status: 400 }
-      );
-    }
-
-    const sigOk = await verifyStellarSignature(
+    const authError = await verifyPatronAuthorization(
+      id,
+      "register-patron",
       stellarPublicKey,
       message,
       signature
     );
-    if (!sigOk) {
-      return Response.json({ error: "Invalid signature" }, { status: 403 });
-    }
+    if (authError) return authError;
 
     const talos = await db
       .select({
@@ -177,8 +199,8 @@ async function _POST(
 }
 
 // DELETE /api/talos/:id/patrons — Withdraw patron status
-// Caller must sign a message containing both the TALOS id and the literal
-// "revoke-patron" with their Stellar wallet, proving control of the key.
+// Caller must sign a structured proof message
+// `talos:<id>:patrons:revoke-patron:<timestamp>` with their Stellar wallet.
 async function _DELETE(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -191,24 +213,14 @@ async function _DELETE(
 
     const { stellarPublicKey, signature, message } = parsed.data;
 
-    if (!message.includes(id) || !message.includes("revoke-patron")) {
-      return Response.json(
-        {
-          error:
-            "Signature message must contain the TALOS id and the action 'revoke-patron'",
-        },
-        { status: 400 }
-      );
-    }
-
-    const sigOk = await verifyStellarSignature(
+    const authError = await verifyPatronAuthorization(
+      id,
+      "revoke-patron",
       stellarPublicKey,
       message,
       signature
     );
-    if (!sigOk) {
-      return Response.json({ error: "Invalid signature" }, { status: 403 });
-    }
+    if (authError) return authError;
 
     const patron = await db
       .select()
