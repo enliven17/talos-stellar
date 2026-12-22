@@ -321,9 +321,7 @@ class BrowserSession:
             if parsed.scheme not in ("ws", "wss") or not parsed.netloc:
                 return ""
             scheme = "https" if parsed.scheme == "wss" else "http"
-            response = httpx.get(
-                f"{scheme}://{parsed.netloc}/json/list", timeout=3.0
-            )
+            response = httpx.get(f"{scheme}://{parsed.netloc}/json/list", timeout=3.0)
             if response.status_code != 200:
                 return ""
             targets = response.json()
