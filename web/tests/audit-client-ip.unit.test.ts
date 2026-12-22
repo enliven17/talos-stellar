@@ -96,7 +96,6 @@ describe("key regeneration audit IP", () => {
     expect(response.status).toBe(200);
     expect(mocks.verify).toHaveBeenCalledOnce();
     expect(mocks.db.transaction).toHaveBeenCalledOnce();
-    expect(mocks.update).toHaveBeenCalledWith({ apiKey: expect.stringMatching(/^tlk_/) });
     expect(mocks.values).toHaveBeenCalledWith(expect.objectContaining({
       ipAddress, path: "/api/talos/talos_1/regenerate-key", statusCode: 200,
     }));

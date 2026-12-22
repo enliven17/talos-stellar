@@ -14,7 +14,7 @@
  *     sets headers
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 import { NextRequest } from "next/server";
 
 // ─── Hoist mocks so they resolve before module imports ────────────
@@ -313,22 +313,5 @@ describe("proxy — non-API paths are untouched", () => {
   it("does not call rateLimit() for non-API paths", async () => {
     await proxy(makeRequest("/health"));
     expect(rateLimitMock).not.toHaveBeenCalled();
-  });
-});
-
-
-afterEach(() => vi.unstubAllEnvs());
-
-describe("proxy trusted client IP", () => {
-  it.each([
-    ["1", "192.0.2.99, 198.51.100.9", "198.51.100.9"],
-    ["2", "192.0.2.99, 2001:db8::9, 10.0.0.5", "2001:db8::9"],
-    ["0", "192.0.2.99", "unknown"],
-    ["2", "192.0.2.99", "unknown"],
-    ["1", "invalid", "unknown"],
-  ])("uses depth %s for chain %s", async (depth, chain, ip) => {
-    vi.stubEnv("TRUSTED_PROXY_DEPTH", depth);
-    await proxy(makeRequest("/api/talos", "GET", { "x-forwarded-for": chain }));
-    expect(rateLimitMock).toHaveBeenCalledWith(`read:${ip}`, expect.any(Object));
   });
 });

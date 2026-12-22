@@ -1,7 +1,7 @@
 # Trusted proxy client IPs
 
-API audit writes (including queued/chained writes and key regeneration), the
-API proxy rate limiter, and ops backup/restore rate limits use the shared
+API audit writes (including queued/chained writes and key regeneration) and
+ops backup/restore rate limits use the shared
 `web/src/lib/client-ip.ts` helper. It validates IPv4 and IPv6 literals before
 using forwarding headers. No forwarded value is trusted by default.
 
@@ -47,9 +47,9 @@ entries to the left of the selected client address are ignored.
 Previously, audit writes used the leftmost XFF value verbatim, and the API
 proxy implicitly trusted one hop with a different index/fallback calculation.
 Trust now defaults to disabled (`TRUSTED_PROXY_DEPTH=0` in `.env.example`).
-With no trusted IP, audit `ipAddress` stays nullable; proxy rate limits use the
-existing `unknown` bucket and ops rate limits use `anon`. These shared buckets
-can limit multiple callers together. Configure verified ingress before relying
+With no trusted IP, audit `ipAddress` stays nullable and ops rate limits use the
+`anon` bucket, which can limit multiple callers together. The API proxy rate
+limiter (`web/src/proxy.ts`) keeps its own parsing and is not changed here. Configure verified ingress before relying
 on per-client limits. The setting does not change authorization, request/response
 schemas, signing rules, or audit queue/transaction behavior.
 
@@ -59,5 +59,5 @@ now selects the rightmost appended address, not the preceding header entry.
 Focused offline verification:
 
 ```sh
-pnpm --dir web exec vitest run tests/client-ip.unit.test.ts tests/audit-client-ip.unit.test.ts tests/ops-rate-limit.test.ts tests/proxy-rate-limit-headers.test.ts
+pnpm --dir web exec vitest run tests/client-ip.unit.test.ts tests/audit-client-ip.unit.test.ts tests/ops-rate-limit.test.ts
 ```
