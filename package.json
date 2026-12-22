@@ -56,10 +56,12 @@
     "docs:scripts:check": "node scripts/check-documented-scripts.mjs",
     "test:docs-scripts": "node --test scripts/check-documented-scripts.test.mjs",
     "paths:check": "node scripts/check-tracked-path-collisions.mjs",
-    "test:path-collisions": "node --test scripts/check-tracked-path-collisions.test.mjs"
+    "test:path-collisions": "node --test scripts/check-tracked-path-collisions.test.mjs",
+    "syntax:check": "node scripts/check-tracked-syntax.mjs",
+    "syntax:test": "node --test scripts/check-tracked-syntax.test.mjs"
   },
   "dependencies": {
-    "next": "16.4.5"
+    "next": "16.5.3"
   },
   "engines": {
     "node": ">=20"

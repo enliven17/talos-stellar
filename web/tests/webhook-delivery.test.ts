@@ -299,6 +299,56 @@ describe("Webhook Delivery Engine", () => {
       expect(result).toBeNull();
     });
 
+    it("redacts every sensitive token from persisted transport errors", async () => {
+      const { attemptDelivery } = await import("@/lib/webhooks/delivery");
+      const { safeFetch } = await import("@/lib/security/ssrf");
+      const claimedDelivery = {
+        id: "del_redaction",
+        subscriptionId: "sub_1",
+        status: "pending",
+        attempts: 0,
+        maxAttempts: 3,
+        fencingToken: 1,
+        payloadHash: "hash123:test.event@record_1",
+      };
+      const mockSub = {
+        id: "sub_1",
+        talosId: "agent_1",
+        url: "https://example.com/webhook",
+        secretCiphertext: (await import("@/lib/webhooks/signing")).encryptSecret("whsec_test_secret_key_1234"),
+        eventTypes: ["test.event"],
+        active: true,
+        signatureVersion: 1,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+
+      mockDb.update.mockReturnValueOnce(updateChain([claimedDelivery]));
+      mockDb.select.mockReturnValueOnce(selectChain([mockSub]));
+      vi.mocked(safeFetch).mockRejectedValueOnce(
+        new Error(
+          "transport failed: https://example.com/webhook?token=secret-alpha&api_key=secret-beta&password=secret-gamma&retry=1",
+        ),
+      );
+
+      let updatedFields: any = null;
+      mockDb.update.mockReturnValueOnce({
+        set: vi.fn((fields: any) => {
+          updatedFields = fields;
+          return {
+            where: vi.fn().mockResolvedValue([]),
+          };
+        }),
+      });
+
+      await attemptDelivery("del_redaction", "worker_1");
+
+      expect(updatedFields.lastError).not.toContain("secret-alpha");
+      expect(updatedFields.lastError).not.toContain("secret-beta");
+      expect(updatedFields.lastError).not.toContain("secret-gamma");
+      expect(updatedFields.lastError).toContain("retry=1");
+    });
+
     it("bounds response-body capture to MAX_RESPONSE_BYTES and preserves status and timing when truncated", async () => {
       process.env.WEBHOOK_DELIVERY_ENABLED = "true";
       process.env.WEBHOOK_SECRET_ENCRYPTION_KEY = WEBHOOK_SECRET_ENCRYPTION_KEY;
