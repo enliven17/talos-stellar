@@ -404,6 +404,11 @@ export class StellarKeypairSigner implements RequestSigner {
   }
 }
 
+/**
+ * Encode raw signature bytes for the `X-Talos-Signature` header. The wire
+ * encoding is base64url (RFC 4648 section 5), the only alphabet the server
+ * verifier accepts. Pinned by `tests/signing.test.ts`.
+ */
 export function encodeSignature(bytes: Uint8Array): string {
   return base64Url(bytes);
 }

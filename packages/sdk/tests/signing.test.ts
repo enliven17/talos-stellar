@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import signingVectors from "./fixtures/request-signing-vectors.json" with { type: "json" };
 import {
   REQUEST_SIGNATURE_VERSION,
+  encodeSignature,
   SigningController,
   canonicalizeRequest,
   detectSignerCapability,
@@ -36,6 +37,18 @@ describe("request canonicalization", () => {
   it("publishes vectors for the supported signature version", () => {
     expect(signingVectors.format).toBe("talos-request-signing-vectors");
     expect(signingVectors.version).toBe(REQUEST_SIGNATURE_VERSION);
+  });
+
+  it("encodes X-Talos-Signature as base64url, the alphabet the server verifier accepts", () => {
+    // [0xfb, 0xfc, 0xfd] -> standard base64 "+/z9", base64url "-_z9".
+    expect(encodeSignature(new Uint8Array([0xfb, 0xfc, 0xfd]))).toBe("-_z9");
+  });
+
+  it("encodes a full 64-byte Ed25519 signature without padding or +/ characters", () => {
+    const signature = new Uint8Array(64).map((_, i) => 0xc0 + (i % 64));
+    const encoded = encodeSignature(signature);
+    expect(encoded).toMatch(/^[A-Za-z0-9_-]+$/);
+    expect(Buffer.from(encoded, "base64url")).toEqual(Buffer.from(signature));
   });
   for (const vector of signingVectors.vectors) {
     it(`matches the published ${vector.name} byte vector`, async () => {

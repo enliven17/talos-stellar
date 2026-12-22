@@ -24,6 +24,11 @@ compatibility tests verify these bytes. Query and header ordering uses ordinal
 comparison so signatures do not vary by runtime locale. Servers should reject
 timestamps outside their clock-skew window and nonce reuse for the same key ID.
 
+The raw signature bytes travel in `X-Talos-Signature` as **base64url** (RFC
+4648 section 5: `-` and `_` instead of `+` and `/`), produced by the SDK's
+single `encodeSignature()` helper. The web verifier accepts only that alphabet,
+so custom clients must not send standard base64.
+
 ## Configuration
 
 ```ts
