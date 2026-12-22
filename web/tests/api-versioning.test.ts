@@ -2,7 +2,9 @@ import { describe, it, expect } from "vitest";
 import {
   API_CURRENT_VERSION,
   API_DEFAULT_VERSION,
+  UNSUPPORTED_API_VERSION_CODE,
   addVersionHeaders,
+  getSupportedVersions,
   getVersionConfig,
   isVersionedPath,
   negotiateApiVersion,
@@ -72,6 +74,7 @@ describe("negotiateApiVersion", () => {
   it("prefers path version over default", () => {
     const result = negotiateApiVersion("/api/v1/talos");
     expect(result.version).toBe("1");
+    expect(result.error).toBeUndefined();
   });
 
   it("falls back to default for unversioned paths", () => {
@@ -89,15 +92,67 @@ describe("negotiateApiVersion", () => {
     expect(result.version).toBe("1");
   });
 
-  it("returns default for unknown Accept-Version", () => {
+  it("rejects unknown Accept-Version with a structured 400 error", () => {
     const result = negotiateApiVersion("/api/talos", "99");
-    expect(result.version).toBe(API_DEFAULT_VERSION);
+    expect(result.version).toBeUndefined();
+    expect(result.error).toMatchObject({
+      status: 400,
+      code: UNSUPPORTED_API_VERSION_CODE,
+      requestedVersion: "99",
+      source: "header",
+      supportedVersions: [API_DEFAULT_VERSION],
+    });
+    expect(result.error!.message).toContain("99");
+    expect(result.error!.message).toContain(API_DEFAULT_VERSION);
   });
 
-  it("returns default for an Accept-Version matching an inherited object key", () => {
-    const result = negotiateApiVersion("/api/talos", "constructor");
+  it("rejects unknown path versions with a structured 404 error", () => {
+    const result = negotiateApiVersion("/api/v99/talos");
+    expect(result.version).toBeUndefined();
+    expect(result.error).toMatchObject({
+      status: 404,
+      code: UNSUPPORTED_API_VERSION_CODE,
+      requestedVersion: "99",
+      source: "path",
+      supportedVersions: [API_DEFAULT_VERSION],
+    });
+    expect(result.error!.message).toContain("Supported versions: 1");
+  });
+
+  it("rejects unknown path version even with a supported Accept-Version", () => {
+    const result = negotiateApiVersion("/api/v2/talos", "1");
+    expect(result.error?.status).toBe(404);
+    expect(result.error?.requestedVersion).toBe("2");
+  });
+
+  it("ignores unknown Accept-Version when the path version is supported", () => {
+    const result = negotiateApiVersion("/api/v1/talos", "99");
+    expect(result.version).toBe("1");
+    expect(result.error).toBeUndefined();
+  });
+
+  it("trims whitespace around Accept-Version", () => {
+    const result = negotiateApiVersion("/api/talos", " 1 ");
+    expect(result.version).toBe("1");
+  });
+
+  it("returns default for blank Accept-Version", () => {
+    const result = negotiateApiVersion("/api/talos", "   ");
     expect(result.version).toBe(API_DEFAULT_VERSION);
-    expect(result.config).toBe(SUPPORTED_VERSIONS[API_DEFAULT_VERSION]);
+    expect(result.error).toBeUndefined();
+  });
+
+  it("rejects an Accept-Version matching an inherited object key without leaking it", () => {
+    const result = negotiateApiVersion("/api/talos", "constructor");
+    expect(result.version).toBeUndefined();
+    expect(result.config).toBeUndefined();
+    expect(result.error).toMatchObject({
+      status: 400,
+      code: UNSUPPORTED_API_VERSION_CODE,
+      requestedVersion: "constructor",
+      source: "header",
+      supportedVersions: [API_DEFAULT_VERSION],
+    });
   });
 
   it("returns default for an empty-string Accept-Version", () => {
@@ -113,6 +168,13 @@ describe("negotiateApiVersion", () => {
   it("returns default for non-API paths", () => {
     const result = negotiateApiVersion("/health");
     expect(result.version).toBe(API_DEFAULT_VERSION);
+  });
+});
+
+describe("getSupportedVersions", () => {
+  it("lists every configured version", () => {
+    expect(getSupportedVersions()).toEqual(Object.keys(SUPPORTED_VERSIONS));
+    expect(getSupportedVersions()).toContain(API_CURRENT_VERSION);
   });
 });
 
