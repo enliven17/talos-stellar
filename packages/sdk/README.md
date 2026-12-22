@@ -1150,6 +1150,15 @@ disables the deadline for that call.
      the compatibility `error` and `delayMs` fields are redacted, and no Authorization
      headers, request/response bodies, payment payloads, or cause values are exposed.
 
+3. **Client-wide Retry Budget (`retryBudget`)** — opt-in token bucket shared by
+   all requests made through one `TalosClient`. It starts empty, adds
+   `retryRatio` tokens for each first attempt, and refills at
+   `minRetriesPerSecond`, up to `capacity`. The defaults are `0.1`, `0.1`, and
+   `10`, respectively. A request that has an eligible retry but cannot acquire
+   a token returns its original error without retrying; the retry observer
+   receives `reason: "budget-exhausted"` and `metadata.budgetExhausted: true`.
+   Omit `retryBudget` to retain the existing per-request retry behavior.
+
 ```typescript
 import {
   TalosClient,
@@ -1203,6 +1212,13 @@ const client = new TalosClient({
         `[Retry ${attempt}] ${reason} in ${nextDelayMs}ms due to ${metadata.code} (${metadata.status})`,
       );
     },
+  },
+
+  // Optional shared outage protection (tokens start empty):
+  retryBudget: {
+    retryRatio: 0.1,          // tokens granted per first attempt
+    minRetriesPerSecond: 0.1, // background refill rate
+    capacity: 10,             // maximum accumulated tokens
   },
 
   onError: ({ error, path, method, attempt, durationMs }) => {
