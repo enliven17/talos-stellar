@@ -1093,6 +1093,23 @@ switch (error.code) {
 }
 ```
 
+### Feature detection
+
+`detectFeature(flag)` is synchronous and offline: it reports whether this SDK
+build knows the flag. `detectFeatureFromServer(flag, { baseUrl, fetch? })`
+sends one `GET` to `baseUrl` and reads the same bounded `x-talos-features`
+header described below. If the request fails, returns a non-2xx status, or no
+`fetch` is available, it falls back to the static `detectFeature` result.
+
+```typescript
+import { detectFeature, detectFeatureFromServer, FeatureFlags } from "@talos-protocol/sdk";
+
+detectFeature(FeatureFlags.SIGNING).available; // offline
+const live = await detectFeatureFromServer(FeatureFlags.SIGNING, {
+  baseUrl: "https://api.example.com/api/health",
+});
+```
+
 ### Per-request endpoint capability negotiation
 
 Every read/write/list call accepts an optional `requireCapabilities` field on

@@ -1,3 +1,4 @@
+
 // ── Client ────────────────────────────────────────────────────────
 
 export {
@@ -28,6 +29,21 @@ export type {
   ETagCacheOptions,
   DedupeInFlightGetsOptions,
 } from "./client.js";
+
+// ── Feature Detection ─────────────────────────────────────────────
+
+export {
+  detectFeature,
+  detectFeatureFromServer,
+  FeatureFlags,
+  FeatureStatus,
+} from "./features.js";
+
+export type {
+  FeatureFlag,
+  FeatureDetectionResult,
+  ServerFeatureDetectionOptions,
+} from "./features.js";
 
 // ── HTTP Transcript (support cases & deterministic replay) ─────────
 
