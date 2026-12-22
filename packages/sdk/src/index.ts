@@ -13,6 +13,7 @@ export type {
   TalosClientOptions,
   RetryPolicyOptions,
   RetryOptions,
+  RetryBudgetOptions,
   ResolvedRetryPolicy,
   ResolvedRetryOptions,
   RetryDecisionReason,
@@ -102,6 +103,7 @@ export {
   TalosServerRetryableError,
   TalosTransportError,
   TalosTimeoutError,
+  TalosDeadlineExceededError,
   TalosCapabilityError,
   errorFromResponse,
   classifyTransportError,
@@ -171,6 +173,7 @@ export {
   TalosEventStream,
   TalosStreamError,
   InMemorySeenStore,
+  InMemoryCheckpointStore,
   TALOS_EVENT_SCHEMA_VERSION,
   SCHEMA_VERSION_REQUEST_HEADER,
   SCHEMA_VERSION_RESPONSE_HEADER,
@@ -196,6 +199,9 @@ export type {
   TalosCursorValidationReason,
   SeenStore,
   SchemaVersionNegotiationResult,
+  CheckpointStore,
+  EventStreamCheckpoint,
+  HistoryGapInfo,
 } from "./events.js";
 
 // ── Job Tracker ───────────────────────────────────────────────────
@@ -377,6 +383,8 @@ export {
   canonicalizeRequest,
   detectSignerCapability,
   encodeSignature,
+  WalletMessageSigner,
+  signRequestWithWallet,
 } from "./signing.js";
 export type {
   CanonicalRequest,
@@ -390,6 +398,9 @@ export type {
   SigningPayload,
   SignerCapabilities,
   StellarKeypairSignerOptions,
+  WalletMessageSignerOptions,
+  WalletSignMessageFn,
+  WalletSignMessageResult,
 } from "./signing.js";
 
 // ── Generated types provenance ────────────────────────────────────────────────

@@ -25,7 +25,19 @@ missing or outdated required tools make the command exit with a non-zero code.
 Use `pnpm doctor:json` for machine-readable findings, including each tool's
 expected range and observed version. The JSON report preserves the doctor's
 stable exit codes. Run its mocked platform-independent checks with
-`pnpm doctor:test`.
+`pnpm doctor:test`. The doctor also reports a `codeowners` finding: every
+pattern in [`.github/CODEOWNERS`](.github/CODEOWNERS) must still match at least
+one tracked file so moved paths do not silently lose their reviewers.
+
+To run that check on its own, use `pnpm codeowners:check` (or
+`pnpm codeowners:check:json` for CI). It reads the local tracked tree with
+`git ls-files`; it never contacts GitHub. Stale patterns are reported with
+their CODEOWNERS line number. Focused fixtures live in
+`scripts/check-codeowners-patterns.test.mjs` and run with
+`pnpm test:codeowners`.
+
+Run the tracked-source parser gate and its focused tests with
+`pnpm syntax:check` and `pnpm syntax:test`; CI runs this gate before package jobs.
 
 For an offline-reviewable release evidence bundle, run
 `pnpm release:evidence -- --baseline <full-commit-sha>` with required check
@@ -44,7 +56,7 @@ when adding support for a new toolchain or schema version.
 For the Rust contracts, also add the Wasm target:
 
 ```bash
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 ```
 
 ## Cross-Package Task Runner
@@ -132,7 +144,7 @@ From `contracts/`:
 
 ```bash
 cargo test
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 ```
 
 To deploy the contracts to testnet, use the provided script from a Bash-compatible shell:
@@ -327,13 +339,13 @@ uv run talos-agent start
 ```bash
 cd contracts
 cargo test
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 ```
 
 If you are iterating on contract behavior, also run the Wasm-target test path used by CI:
 
 ```bash
-cargo test --target wasm32-unknown-unknown
+cargo test --target wasm32v1-none
 ```
 
 ## Focused Test Selection and CI Triage
@@ -478,14 +490,14 @@ Some integration tests need external credentials or services such as Stellar, br
 
 ### Contract changes
 
-The Soroban contracts live in `contracts/`. The expected build artifacts are Wasm files under `contracts/target/wasm32-unknown-unknown/release/`.
+The Soroban contracts live in `contracts/`. The expected build artifacts are Wasm files under `contracts/target/wasm32v1-none/release/`.
 
 ```bash
 # POSIX shells
 cd contracts
 cargo test -p talos-registry
 cargo test
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 pnpm --dir contracts exec tsc --noEmit
 pnpm --dir contracts exec vitest run fixtures
 ```
@@ -495,7 +507,7 @@ pnpm --dir contracts exec vitest run fixtures
 Set-Location contracts
 cargo test -p talos-registry
 cargo test
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 pnpm --dir contracts exec tsc --noEmit
 pnpm --dir contracts exec vitest run fixtures
 Set-Location ..
@@ -511,7 +523,7 @@ Choose the focused command by area:
 | `contracts/ttl_manager/**` | `cargo test -p ttl-manager` | `Contracts CI` |
 | `contracts/storage_migration/**` | `cargo test -p storage-migration` | `Contracts CI` |
 | `contracts/fixtures/**` | `pnpm --dir contracts exec tsc --noEmit; pnpm --dir contracts exec vitest run fixtures` | `Contracts CI` |
-| Contract release output or Wasm compatibility | `cargo build --target wasm32-unknown-unknown --release` | `Contracts CI` |
+| Contract release output or Wasm compatibility | `cargo build --target wasm32v1-none --release` | `Contracts CI` |
 
 Deploy commands such as `pnpm --dir contracts run deploy:testnet` and `./deploy.sh testnet` require configured Stellar credentials and network access. Treat failures from missing signers, RPC timeouts, Horizon rate limits, or Soroban testnet availability as deployment-environment issues unless local `cargo test` or Wasm build also fails.
 
@@ -547,7 +559,7 @@ errors, and finding zero runbooks at all is treated as an error rather than sile
 | `Generated types differ from committed version` | OpenAPI snapshot and SDK generated types drifted | Run the repository's generated-type workflow and review `packages/sdk/src/generated-types.ts`. |
 | `Browser bundle not built` or missing `packages/sdk/dist/browser/sdk.bundle.js` | SDK build did not produce the expected browser artifact | Run `pnpm --filter @talos-protocol/sdk run build:browser` or the full SDK build. |
 | `ruff` violations | Python formatting or lint rule failures | Run `uv run ruff check src tests` in `packages/prime-agent/` and fix the reported files. |
-| `wasm32-unknown-unknown` target not installed | Rust cannot build Soroban Wasm artifacts | Run `rustup target add wasm32-unknown-unknown`. |
+| `wasm32v1-none` target not installed | Rust cannot build Soroban Wasm artifacts | Run `rustup target add wasm32v1-none`. |
 | `gitleaks is not installed` | The secret scanner is missing from PATH | Install gitleaks (see Prerequisites) and re-run `pnpm run secrets:check`. |
 | `secret-scan: FAILED` with `file:line:rule` | A staged change contains a detected secret | Remove the secret and load it from the environment/secrets manager. Sanctioned false positives get a trailing `# gitleaks:allow` comment. |
 | `unable to load gitleaks config` | `.gitleaks.toml` is missing or malformed | Restore/fix `.gitleaks.toml`; `pnpm run secrets:check` fails closed until the config is valid. |
@@ -719,8 +731,7 @@ class RedisSeenStore implements SeenStore {
 
 ### Compatibility notes
 
-- Requires `fetch` and `ReadableStream` (native in browsers and Node ≥ 18).
-- In Node 18 you may need `--experimental-fetch` if not enabled by default; Node 20+ needs nothing.
+- Requires `fetch` and `ReadableStream` (native in browsers and Node ≥ 20, the minimum supported Node version).
 - The `fetch` option in `TalosEventStreamOptions` lets you inject a polyfill or mock for older runtimes and tests.
 
 ### Local verification
@@ -844,7 +855,7 @@ The unified `ci.yml` workflow is an **additional** PR gate, not a replacement.
 
 The workflows that build Soroban wasm artifacts (`contracts-ci.yml`, the contracts job in
 `ci.yml`, `release-publish.yml`, and `sbom-provenance.yml`) cache
-`contracts/target/wasm32-unknown-unknown/release` so dependency compilation is not repeated
+`contracts/target/wasm32v1-none/release` so dependency compilation is not repeated
 on every run. The cache key combines the runner OS, a rustc fingerprint, and a strong
 content hash of the contract build inputs (sources, manifests, `Cargo.lock`, cargo/soroban
 config) computed by `scripts/ci-contract-cache.sh key-hash`. Restored entries are validated

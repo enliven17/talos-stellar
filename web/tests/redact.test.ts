@@ -3,9 +3,23 @@ import pino from "pino";
 import {
   redactPayload,
   redactSensitiveQueryFields,
+  redactSensitiveText,
   isSensitiveKey,
   REDACTED,
 } from "../src/lib/redact";
+
+describe("redactSensitiveText", () => {
+  it("redacts every sensitive term and preserves unrelated text", () => {
+    expect(
+      redactSensitiveText("transport secret token key auth password failed"),
+    ).toBe(
+      `transport ${REDACTED} ${REDACTED} ${REDACTED} ${REDACTED} ${REDACTED} failed`,
+    );
+    expect(redactSensitiveText("ordinary transport failure")).toBe(
+      "ordinary transport failure",
+    );
+  });
+});
 
 describe("redactPayload", () => {
   it("redacts top-level sensitive keys", () => {

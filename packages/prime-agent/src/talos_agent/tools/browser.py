@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 from typing import TYPE_CHECKING, Any, Callable
 
 from rich.console import Console
@@ -202,15 +203,49 @@ async def search_web(query: str) -> dict:
     return {"query": query, "results": results}
 
 
-@tool("browse_page", "Visit a URL and extract information based on instructions")
+async def _current_browser_url(browser: Any) -> str:
+    """Return the browser's current page URL, or "" if it is unavailable."""
+    get_url = getattr(browser, "url", None)
+    if get_url is None:
+        return ""
+    try:
+        final_url = get_url()
+        if inspect.isawaitable(final_url):
+            final_url = await final_url
+    except Exception:
+        return ""
+    if isinstance(final_url, str) and final_url.strip():
+        return final_url
+    return ""
+
+
+@tool(
+    "browse_page",
+    "Visit a public URL and extract information based on instructions; "
+    "rejects private/internal addresses before and after redirects",
+)
 @_browser_safe
 async def browse_page(url: str, instruction: str) -> dict:
     try:
         await assert_public_url(url)
     except BlockedURLError as exc:
         return {"error": "blocked_url", "reason": str(exc), "url": url}
-    await _deps().browser.goto(url)
-    data = await _deps().browser.extract(instruction)
+
+    browser = _deps().browser
+    await browser.goto(url)
+    final_url = await _current_browser_url(browser)
+    if not final_url:
+        return {
+            "error": "blocked_url",
+            "reason": "Final browser URL could not be determined; refusing to extract",
+            "url": url,
+        }
+    try:
+        await assert_public_url(final_url)
+    except BlockedURLError as exc:
+        return {"error": "blocked_url", "reason": str(exc), "url": final_url}
+
+    data = await browser.extract(instruction)
     return {"url": url, "data": data}
 
 

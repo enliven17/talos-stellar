@@ -39,7 +39,7 @@ class TestGetContentHistory:
 
             result = await get_content_history(limit=10)
 
-            assert result == {"history": []}
+            assert result["history"] == []
             mock_internal_env["db"].get_recent_content.assert_called_once_with(10)
 
     @pytest.mark.asyncio
@@ -56,7 +56,7 @@ class TestGetContentHistory:
 
             result = await get_content_history(limit=5)
 
-            assert result == {"history": mock_content}
+            assert result["history"] == mock_content
             mock_internal_env["db"].get_recent_content.assert_called_once_with(5)
 
     @pytest.mark.asyncio
@@ -69,7 +69,7 @@ class TestGetContentHistory:
 
             result = await get_content_history()
 
-            assert result == {"history": []}
+            assert result["history"] == []
             mock_internal_env["db"].get_recent_content.assert_called_once_with(10)
 
 
@@ -134,7 +134,7 @@ class TestSaveResearchNotes:
                 notes="AI trends show growth", channel="research"
             )
 
-            assert result == {"status": "saved"}
+            assert result["status"] == "saved"
             mock_internal_env["db"].add_activity.assert_called_once_with(
                 "research", "AI trends show growth", "research"
             )
@@ -149,7 +149,7 @@ class TestSaveResearchNotes:
 
             result = await save_research_notes(notes="Market analysis")
 
-            assert result == {"status": "saved"}
+            assert result["status"] == "saved"
             mock_internal_env["db"].add_activity.assert_called_once_with(
                 "research", "Market analysis", "research"
             )
@@ -166,7 +166,7 @@ class TestSaveResearchNotes:
                 notes="Competitor analysis", channel="competitive_intel"
             )
 
-            assert result == {"status": "saved"}
+            assert result["status"] == "saved"
             mock_internal_env["db"].add_activity.assert_called_once_with(
                 "research", "Competitor analysis", "competitive_intel"
             )

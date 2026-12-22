@@ -131,6 +131,8 @@ describe("JobTracker backpressure", () => {
 
     tracker.resume();
     expect(tracker.isPaused).toBe(false);
+    // Stop the real-timer polling loop so it cannot schedule into later fake clocks.
+    tracker.abort();
   });
 });
 
@@ -487,6 +489,27 @@ describe("TalosClient.trackJob (#1017)", () => {
       );
     });
 
+    it("rejects a failed final read instead of returning a fabricated job", async () => {
+      const streamResponse = sseResponse(
+        sseStream('event: done\ndata: {"id":"job-1017","status":"completed","result":{"answer":42}}\n\n'),
+      );
+      const finalReadError = new Error("final job read failed");
+      const client = new TalosClient({
+        baseUrl: "https://api.example.com",
+        fetch: vi.fn().mockImplementation((url: string) =>
+          url.includes("/progress")
+            ? Promise.resolve(streamResponse)
+            : Promise.reject(finalReadError),
+        ),
+      });
+      const tracker = client.trackJob("job-1017", { staleAfterMs: 0 });
+
+      await vi.runAllTimersAsync();
+
+      await expect(tracker.result).rejects.toThrow("final job read failed");
+      expect(tracker.state).toBe("terminal");
+    });
+
     it("passes the tracker abort signal to the final result read", async () => {
       const streamResponse = sseResponse(
         sseStream('event: done\ndata: {"status":"completed"}\n\n'),
@@ -517,50 +540,7 @@ describe("TalosClient.trackJob (#1017)", () => {
       expect(abortedAtCall).toBe(false);
     });
 
-    it("falls back to streamed terminal details when the final result read fails", async () => {
-      const streamResponse = sseResponse(
-        sseStream('event: done\ndata: {"id":"job-1017","status":"completed","result":{"answer":42}}\n\n'),
-      );
-      const finalReadError = new Error("final job read failed");
-      const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
-      const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
-        if (url.includes("/progress")) return Promise.resolve(streamResponse);
-        if (url.includes("/result")) {
-          expect(init?.signal?.aborted).toBe(false);
-          return Promise.reject(finalReadError);
-        }
-        return Promise.reject(new Error(`Unexpected url: ${url}`));
-      });
-      const client = new TalosClient({
-        baseUrl: "https://api.example.com",
-        fetch: fetchMock as any,
-      });
-
-      const tracker = client.trackJob("job-1017", { logger });
-      const events: TrackJobEvent[] = [];
-      const iteration = (async () => {
-        for await (const event of tracker) events.push(event);
-      })();
-
-      await vi.runAllTimersAsync();
-      await iteration;
-
-      const terminalEvent = events.at(-1);
-      expect(terminalEvent?.type).toBe("result");
-      expect(terminalEvent?.status).toBe("completed");
-      expect(terminalEvent?.result).toEqual({ answer: 42 });
-
-      const finalJob = await tracker.result;
-      expect(finalJob.id).toBe("job-1017");
-      expect(finalJob.status).toBe("completed");
-      expect(finalJob.result).toEqual({ answer: 42 });
-      expect(logger.warn).toHaveBeenCalledWith(
-        "track_job:final_result_fetch_failed",
-        expect.objectContaining({ jobId: "job-1017" }),
-      );
-    });
-
-    it("surfaces an abort during the final result read instead of falling back", async () => {
+    it("surfaces an abort during the final result read instead of hanging", async () => {
       const streamResponse = sseResponse(
         sseStream('event: done\ndata: {"id":"job-1017","status":"completed","result":{"answer":42}}\n\n'),
       );
@@ -1004,40 +984,32 @@ describe("TalosClient.trackJob (#1017)", () => {
 
   describe("Progress revisions across a reconnect (#1412)", () => {
     it("ignores replayed and out-of-order revisions, keeping the highest accepted revision", async () => {
-      // First connection: revisions 1 and 3.
+      // The stream delivers revisions 1 and 3, then drops. The tracker closes it
+      // and falls back to polling (#1666), which replays revisions 1, 2 and 3
+      // before delivering 4 and 5 and the completed job.
       const firstConnection = sseStream(
         'event: snapshot\ndata: {"id":"job-1017","status":"pending","progress":{"percent":10,"stage":"start","updatedAt":"2026-01-01T00:00:01Z","revision":1}}\n\n',
         'event: progress\ndata: {"id":"job-1017","status":"pending","progress":{"percent":30,"stage":"working","updatedAt":"2026-01-01T00:00:03Z","revision":3}}\n\n',
       );
-      // Reconnect: the server replays revisions 2 and 3 before delivering 4 and 5.
-      const secondConnection = sseStream(
-        'event: snapshot\ndata: {"id":"job-1017","status":"pending","progress":{"percent":20,"stage":"replayed","updatedAt":"2026-01-01T00:00:02Z","revision":2}}\n\n',
-        'id: replay-3\nevent: progress\ndata: {"id":"job-1017","status":"pending","progress":{"percent":30,"stage":"working","updatedAt":"2026-01-01T00:00:03Z","revision":3}}\n\n',
-        'event: progress\ndata: {"id":"job-1017","status":"pending","progress":{"percent":40,"stage":"step4","updatedAt":"2026-01-01T00:00:04Z","revision":4}}\n\n',
-        'event: progress\ndata: {"id":"job-1017","status":"pending","progress":{"percent":50,"stage":"step5","updatedAt":"2026-01-01T00:00:05Z","revision":5}}\n\n',
-        'event: done\ndata: {"id":"job-1017","status":"completed","result":{"ok":true}}\n\n',
-      );
+      const polled: CommerceJob[] = [
+        makeJob("pending", { percent: 10, stage: "start", updatedAt: "2026-01-01T00:00:01Z", revision: 1 }),
+        makeJob("pending", { percent: 20, stage: "replayed", updatedAt: "2026-01-01T00:00:02Z", revision: 2 }),
+        makeJob("pending", { percent: 30, stage: "working", updatedAt: "2026-01-01T00:00:03Z", revision: 3 }),
+        makeJob("pending", { percent: 40, stage: "step4", updatedAt: "2026-01-01T00:00:04Z", revision: 4 }),
+        makeJob("pending", { percent: 50, stage: "step5", updatedAt: "2026-01-01T00:00:05Z", revision: 5 }),
+        makeJob("completed", null, { ok: true }),
+      ];
 
       let progressCalls = 0;
+      let pollCalls = 0;
       const mockFetch = vi.fn().mockImplementation((url: string) => {
         if (url.includes("/progress")) {
           progressCalls += 1;
-          return Promise.resolve(
-            sseResponse(progressCalls === 1 ? firstConnection : secondConnection),
-          );
+          return Promise.resolve(sseResponse(firstConnection));
         }
-        // Polling fallback engages while the stream reconnects; it only ever
-        // returns an already-accepted revision.
-        return Promise.resolve(
-          jsonResponse(
-            makeJob("pending", {
-              percent: 10,
-              stage: "start",
-              updatedAt: "2026-01-01T00:00:01Z",
-              revision: 1,
-            }),
-          ),
-        );
+        const job = polled[Math.min(pollCalls, polled.length - 1)];
+        pollCalls += 1;
+        return Promise.resolve(jsonResponse(job));
       });
 
       const client = new TalosClient({
@@ -1061,8 +1033,8 @@ describe("TalosClient.trackJob (#1017)", () => {
       await vi.runAllTimersAsync();
       await iteratePromise;
 
-      expect(progressCalls).toBeGreaterThanOrEqual(2);
-      // Revisions 2 and 3 are replayed and must not repeat a user callback.
+      expect(progressCalls).toBe(1);
+      // Revisions 1, 2 and 3 are replayed by polling and must not repeat a user callback.
       expect(events.map((e) => e.percent)).toEqual([10, 30, 40, 50, 100]);
       expect(events.map((e) => e.revision)).toEqual([1, 3, 4, 5, 5]);
       expect(tracker.highestAcceptedRevision).toBe(5);

@@ -275,6 +275,22 @@ pub fn bounded_range(
     Ok(start_id..end_exclusive.min(start_id.saturating_add(capped)))
 }
 
+/// Like [`bounded_range`], but also returns a resume cursor.
+///
+/// The cursor is `Some(next_start)` when ids remain before `end_exclusive`,
+/// so the next sweep can start there, or `None` once the domain is finished.
+/// Returns [`BoundsError`] for malformed bounds.
+pub fn bounded_range_with_cursor(
+    start_id: u32,
+    limit: u32,
+    bounds: &TtlBounds,
+    end_exclusive: u32,
+) -> Result<(Range<u32>, Option<u32>), BoundsError> {
+    let range = bounded_range(start_id, limit, bounds, end_exclusive)?;
+    let next_start = (range.end < end_exclusive).then_some(range.end);
+    Ok((range, next_start))
+}
+
 /// What happened to a single id during a sweep.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntryOutcome {
@@ -282,19 +298,22 @@ pub enum EntryOutcome {
     Touched,
     /// Entry existed but fell outside the bounds window.
     Skipped,
-    /// No entry for this id — ignored, matching historical sweeps.
+    /// No entry for this id — tracked in [`BatchSweep::absent`], excluded from `total` and `ttl_batch`.
     Absent,
 }
 
 /// Accumulator for a bounded batch sweep.
 ///
 /// Feeds the `ttl_batch` event: `total` counts only ids that existed
-/// (`Touched` + `Skipped`), `Absent` ids are not counted.
+/// (`Touched` + `Skipped`), while `absent` tracks ids with no entry so
+/// callers can distinguish a sweep over sparse ids from a short sweep
+/// without changing the `ttl_batch` event payload.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BatchSweep {
     pub total: u32,
     pub touched: u32,
     pub skipped: u32,
+    pub absent: u32,
 }
 
 impl BatchSweep {
@@ -303,6 +322,7 @@ impl BatchSweep {
             total: 0,
             touched: 0,
             skipped: 0,
+            absent: 0,
         }
     }
 
@@ -317,8 +337,16 @@ impl BatchSweep {
                 self.total += 1;
                 self.skipped += 1;
             }
-            EntryOutcome::Absent => {}
+            EntryOutcome::Absent => {
+                self.absent += 1;
+            }
         }
+    }
+
+    /// Total number of ids visited during this sweep (`total + absent`),
+    /// saturating at `u32::MAX`.
+    pub const fn visited(&self) -> u32 {
+        self.total.saturating_add(self.absent)
     }
 
     /// Emit the `ttl_batch` event for this sweep.
@@ -646,6 +674,84 @@ mod tests {
     }
 
     #[test]
+    fn bounded_range_with_cursor_applies_limit_and_key_cap() {
+        let bounds = TtlBounds::new(0, u32::MAX, 3);
+
+        let (range, cursor) = bounded_range_with_cursor(1, 50, &bounds, 100).unwrap();
+        assert_eq!(range, 1..4);
+        assert_eq!(cursor, Some(4));
+
+        let (range, cursor) = bounded_range_with_cursor(1, 50, &bounds, 2).unwrap();
+        assert_eq!(range, 1..2);
+        assert_eq!(cursor, None);
+    }
+
+    #[test]
+    fn bounded_range_with_cursor_matches_bounded_range() {
+        let bounds = TtlBounds::new(0, u32::MAX, 3);
+        for (start, limit, end) in [(1, 50, 100), (1, 2, 100), (1, 50, 2), (100, 10, 50)] {
+            let (range, _) = bounded_range_with_cursor(start, limit, &bounds, end).unwrap();
+            assert_eq!(Ok(range), super::bounded_range(start, limit, &bounds, end));
+        }
+        assert_eq!(
+            bounded_range_with_cursor(1, 10, &TtlBounds::new(9_000, 100, 0), 100),
+            Err(BoundsError::InvertedAgeWindow)
+        );
+    }
+
+    #[test]
+    fn bounded_range_with_cursor_returns_resume_cursor_for_continuation() {
+        let bounds = TtlBounds::new(0, u32::MAX, 3);
+
+        let (first_range, first_cursor) =
+            bounded_range_with_cursor(1, 50, &bounds, 100).unwrap();
+        assert_eq!(first_range, 1..4);
+        assert_eq!(first_cursor, Some(4));
+
+        let (second_range, second_cursor) =
+            bounded_range_with_cursor(first_cursor.unwrap(), 50, &bounds, 100).unwrap();
+        assert_eq!(second_range, 4..7);
+        assert_eq!(second_cursor, Some(7));
+    }
+
+    #[test]
+    fn bounded_range_with_cursor_returns_none_when_sweep_is_complete() {
+        let bounds = TtlBounds::new(0, u32::MAX, 10);
+
+        let (range, cursor) = bounded_range_with_cursor(1, 10, &bounds, 5).unwrap();
+        assert_eq!(range, 1..5);
+        assert_eq!(cursor, None);
+
+        let (range, cursor) = bounded_range_with_cursor(5, 10, &bounds, 5).unwrap();
+        assert_eq!(range, 5..5);
+        assert_eq!(cursor, None);
+    }
+
+    #[test]
+    fn bounded_range_with_cursor_boundary_values() {
+        let bounds = TtlBounds::renewal();
+
+        let (range, cursor) = bounded_range_with_cursor(1, 0, &bounds, 100).unwrap();
+        assert_eq!(range, 1..1);
+        assert_eq!(cursor, Some(1));
+
+        let (range, cursor) = bounded_range_with_cursor(100, 10, &bounds, 50).unwrap();
+        assert_eq!(range, 100..50);
+        assert_eq!(range.count(), 0);
+        assert_eq!(cursor, None);
+
+        let (range, cursor) =
+            bounded_range_with_cursor(u32::MAX - 1, 10, &bounds, u32::MAX).unwrap();
+        assert_eq!(range, (u32::MAX - 1)..u32::MAX);
+        assert_eq!(cursor, None);
+
+        let (range, cursor) =
+            bounded_range_with_cursor(u32::MAX, 10, &bounds, u32::MAX).unwrap();
+        assert_eq!(range, u32::MAX..u32::MAX);
+        assert_eq!(cursor, None);
+    }
+
+    #[test]
     fn bounded_range_rejects_malformed_bounds() {
         let bounds = TtlBounds::new(9_000, 100, 0);
         assert_eq!(
@@ -658,25 +764,79 @@ mod tests {
     fn batch_sweep_records_outcomes() {
         let mut sweep = BatchSweep::empty();
         assert_eq!(sweep, BatchSweep::default());
-        assert_eq!((sweep.total, sweep.touched, sweep.skipped), (0, 0, 0));
+        assert_eq!(
+            (sweep.total, sweep.touched, sweep.skipped, sweep.absent),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(sweep.visited(), 0);
 
         sweep.record(EntryOutcome::Touched);
         sweep.record(EntryOutcome::Touched);
         sweep.record(EntryOutcome::Skipped);
         sweep.record(EntryOutcome::Absent);
 
-        // Absent ids are not counted in `total`, matching legacy sweeps.
-        assert_eq!((sweep.total, sweep.touched, sweep.skipped), (3, 2, 1));
+        // Absent ids are tracked in `absent` and excluded from `total`, matching legacy sweeps.
+        assert_eq!(
+            (sweep.total, sweep.touched, sweep.skipped, sweep.absent),
+            (3, 2, 1, 1)
+        );
+        assert_eq!(sweep.visited(), 4);
     }
 
     #[test]
-    fn batch_sweep_all_absent_stays_empty() {
-        let mut sweep = BatchSweep::empty();
+    fn batch_sweep_all_absent_distinguished_from_empty() {
+        let empty = BatchSweep::empty();
+        let mut sparse = BatchSweep::empty();
         for _ in 0..5 {
-            sweep.record(EntryOutcome::Absent);
+            sparse.record(EntryOutcome::Absent);
         }
-        assert_eq!((sweep.total, sweep.touched, sweep.skipped), (0, 0, 0));
+        assert_eq!((sparse.total, sparse.touched, sparse.skipped), (0, 0, 0));
+        assert_eq!(sparse.absent, 5);
+        assert_eq!(sparse.visited(), 5);
+        assert_ne!(sparse, empty);
     }
+
+    #[test]
+    fn batch_sweep_emit_keeps_ttl_batch_payload_unchanged() {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::xdr::ContractEventBody;
+        use soroban_sdk::{TryFromVal, Val};
+
+        let env = Env::default();
+        let contract_id = env.register(DummyContract, ());
+        let mut sweep = BatchSweep::empty();
+        sweep.record(EntryOutcome::Touched);
+        sweep.record(EntryOutcome::Skipped);
+        sweep.record(EntryOutcome::Absent);
+        sweep.record(EntryOutcome::Absent);
+
+        env.as_contract(&contract_id, || {
+            sweep.emit(&env);
+        });
+
+        let events = env.events().all();
+        let raw_events = events.events();
+        assert_eq!(raw_events.len(), 1);
+        let ContractEventBody::V0(body) = &raw_events[0].body;
+        let data = Val::try_from_val(&env, &body.data).unwrap();
+        let payload: (u32, u32, u32) = <(u32, u32, u32)>::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload, (2, 1, 1));
+        assert_eq!(sweep.absent, 2);
+    }
+
+    #[test]
+    fn batch_sweep_visited_saturates_on_overflow() {
+        let sweep = BatchSweep {
+            total: u32::MAX,
+            touched: u32::MAX,
+            skipped: 0,
+            absent: 1,
+        };
+        assert_eq!(sweep.visited(), u32::MAX);
+    }
+
+    #[soroban_sdk::contract]
+    struct DummyContract;
 }
 
 // ── TTL near-expiration tests ────────────────────────────────────────────────
@@ -992,12 +1152,14 @@ mod ttl_near_expiration_tests {
         for _ in 0..2 {
             sweep.record(EntryOutcome::Skipped);
         }
-        // 1 absent → not counted
+        // 1 absent → tracked in absent, not counted in total
         sweep.record(EntryOutcome::Absent);
 
         assert_eq!(sweep.total, 5, "total counts only existing entries");
         assert_eq!(sweep.touched, 3);
         assert_eq!(sweep.skipped, 2);
+        assert_eq!(sweep.absent, 1);
+        assert_eq!(sweep.visited(), 6);
     }
 
     #[test]

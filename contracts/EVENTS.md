@@ -1,7 +1,7 @@
 # Talos Contract Event Indexing Specification
 
 **Spec version:** 1.4.0
-**Applies to:** talos_registry, talos_governance, talos_name_service, talos_dividends
+**Applies to:** talos_registry, talos_governance, talos_name_service, talos_dividends, the `pause_control` and `admin_controls` primitives, and the shared `storage_migration` primitive
 
 ## 1. Event envelope
 
@@ -109,6 +109,10 @@ Execution timelock and delayed cancellation (#1373). These reuse the shared `adm
 | (`name_cnl`, source_talos_id: u32) | (name: String,) |
 | (`reg_upd`,) | (old_registry: Address, new_registry: Address) |
 | (`tl_sch`/`tl_exec`/`tl_cnl`/`tl_cfg`) | same shape as registry timelock events |
+| (`nm_prp`, proposal_id: u64) | (action_kind: Symbol, subject: Address, actor: Address, recorded_at: u64) |
+| (`nm_acc`, proposal_id: u64) | (action_kind: Symbol, subject: Address, actor: Address, recorded_at: u64) |
+| (`nm_cnl`, proposal_id: u64) | (action_kind: Symbol, subject: Address, actor: Address, recorded_at: u64) |
+| (`nm_exp`, proposal_id: u64) | (action_kind: Symbol, subject: Address, actor: Address, recorded_at: u64) |
 | (`pause_on`, domain: PauseDomain) | (actor: Address, expires_at: u64) |
 | (`pause_off`, domain: PauseDomain) | (actor: Address,) |
 | (`guard_add`,) | (guardian: Address,) |
@@ -120,6 +124,13 @@ Name transfer proposals expire at `expires_at` (Unix timestamp), seven days
 after proposal. `name_trf` is emitted when a proposal is recorded, `name_acc`
 when the recipient accepts and the name mappings move, and `name_cnl` when
 the source creator cancels.
+
+The `nm_*` events are the bounded name-transfer history: `action_kind` is
+`set_admin` or `set_registry`, `subject` is the transfer target, and
+`actor` is the proposer/canceller. They mirror a bounded on-chain log
+(`transfer_history_len` / `transfer_record_at`), FIFO-capped at
+`MAX_TRANSFER_HISTORY`. Historical agent identifiers (`talos_id`) are never
+mutated by these transfers, so name ownership stays stable across them.
 
 **`pause_on` semantics:**
 - `domain` identifies the paused write path (`NameRegistration`).
@@ -135,6 +146,24 @@ the source creator cancels.
   without removing it from storage; explicit `unpause` removes the record and emits `pause_off`.
 - `pause_off` is only emitted on an explicit admin `unpause` call, not on lazy expiry.
 
+### Shared `pause_control` and `admin_controls`
+
+These helper crates publish events through the calling contract's event stream.
+The domain pause events are distinct from the `pause_on` / `pause_off` events
+used by `talos_name_service`.
+
+| topics | data | meaning |
+|---|---|---|
+| (`dom_paus`, actor: Address) | (domain_id: u32, duration: u64) | domain paused; `duration = 0` is indefinite |
+| (`dom_resm`, actor: Address) | (domain_id: u32,) | domain explicitly unpaused |
+| (`dom_expd`,) | (domain_id: u32,) | domain pause expired at or after its expiry timestamp |
+| (`guard_add`,) | (guardian: Address,) | guardian registered |
+| (`guard_rem`,) | (guardian: Address,) | guardian deregistered |
+
+`dom_expd` is emitted only when `expire_if_elapsed` observes an active pause
+at or beyond its expiry timestamp. These event shapes have typed fixtures and
+round-trip checks in `contracts/indexer_fixtures`.
+
 ### talos_dividends
 | topics | data |
 |---|---|
@@ -145,6 +174,17 @@ the source creator cancels.
 | (`adm_prp`,) | (current: Address, proposed: Address) |
 | (`adm_acc`,) | (new_admin: Address,) |
 | (`adm_cnl`,) | (cancelled: Address,) |
+
+### Shared `storage_migration` primitive
+
+These events are emitted by the shared migration helpers through the calling
+contract's event stream.
+
+| topics | data | meaning |
+|---|---|---|
+| (`sch_mig`,) | (from_version: u32, to_version: u32) | migration completed |
+| (`sch_rbk`,) | (from_version: u32, to_version: u32) | schema version rolled back |
+| (`sch_abt`,) | (from_version: u32, to_version: u32) | pending migration step aborted; schema version remains unchanged |
 
 `VoteChoice` is `{ Approve | Reject }`; `ProposalStatus` is
 `{ Active | Approved | Rejected | Executed | Cancelled | Queued }`; `PatronRole` is

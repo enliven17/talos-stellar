@@ -13,18 +13,20 @@ if (existsSync(distCli)) {
 } else {
   try {
     const { build } = await import("esbuild");
-    const result = await build({
+    // Written inside the package (not a data: URI) so the external
+    // `@stellar/stellar-sdk` import resolves from node_modules.
+    const outfile = resolve(__dirname, "..", "node_modules", ".cache", "talos-cli", "cli.mjs");
+    await build({
       entryPoints: [resolve(__dirname, "..", "src", "cli.ts")],
       bundle: true,
       format: "esm",
       platform: "node",
       target: "node20",
-      write: false,
+      outfile,
+      logLevel: "silent",
       external: ["@stellar/stellar-sdk", "node:*"],
     });
-    const code = result.outputFiles[0].text;
-    const dataUri = `data:text/javascript;base64,${Buffer.from(code).toString("base64")}`;
-    const mod = await import(dataUri);
+    const mod = await import(pathToFileURL(outfile).href);
     runCli = mod.runCli;
   } catch (err) {
     console.error(

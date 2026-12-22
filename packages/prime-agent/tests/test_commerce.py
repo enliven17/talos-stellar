@@ -238,6 +238,7 @@ class TestPurchaseServiceSignPayment:
         mock_db.get_spending_period.return_value = 0.0
         mock_db.add_commerce_job.return_value = None
         mock_db.record_spending.return_value = None
+        mock_db.find_unknown_commerce_job.return_value = None
 
         mock_settings = MagicMock()
         mock_settings.approval_threshold = "50"
@@ -277,6 +278,7 @@ class TestPurchaseServiceSignPayment:
         mock_db.get_spending_period.return_value = 0.0
         mock_db.add_commerce_job.return_value = None
         mock_db.record_spending.return_value = None
+        mock_db.find_unknown_commerce_job.return_value = None
 
         mock_settings = MagicMock()
         mock_settings.approval_threshold = "50"
@@ -324,6 +326,79 @@ class TestPurchaseServiceRejectsMalformedPrice:
             result = await purchase_service("other-talos", "research", "{}")
 
         assert result["code"] == "INVALID_QUOTE"
+        mock_signer.sign_payment.assert_not_called()
+        mock_api.submit_commerce.assert_not_called()
+        mock_db.record_spending.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_malformed_nested_quote_amount_is_rejected_before_signing(self):
+        mock_signer = MagicMock()
+        mock_signer.initialize = AsyncMock()
+        mock_signer.sign_payment = AsyncMock(return_value={"status": "signed"})
+
+        mock_api = MagicMock()
+        mock_api.get_service = AsyncMock(return_value=MagicMock(
+            status_code=402,
+            json=lambda: {
+                "price": "1.00",
+                "quote": {"amount": "not-a-price", "expiresAt": None},
+                "payee": "GPAY...",
+            },
+        ))
+        mock_api.submit_commerce = AsyncMock()
+
+        mock_db = MagicMock()
+        mock_db.get_talos_config.return_value = {"gtmBudget": 200}
+        mock_db.get_spending_period.return_value = 0.0
+
+        mock_settings = MagicMock()
+        mock_settings.approval_threshold = "50"
+        mock_settings.talos_id = "talos-test"
+
+        with patch("talos_agent.tools.commerce._api", mock_api), \
+             patch("talos_agent.tools.commerce._db", mock_db), \
+             patch("talos_agent.tools.commerce._settings", mock_settings), \
+             patch("talos_agent.tools.commerce._get_signer", return_value=mock_signer):
+            result = await purchase_service("other-talos", "research", "{}")
+
+        assert result["code"] == "INVALID_QUOTE"
+        mock_signer.sign_payment.assert_not_called()
+        mock_api.submit_commerce.assert_not_called()
+        mock_db.record_spending.assert_not_called()
+
+
+class TestPurchaseServiceUnitBudget:
+    @pytest.mark.asyncio
+    async def test_quote_over_budget_is_rejected_before_signing(self):
+        mock_signer = MagicMock()
+        mock_signer.initialize = AsyncMock()
+        mock_signer.sign_payment = AsyncMock(return_value={"status": "signed"})
+
+        mock_api = MagicMock()
+        mock_api.get_service = AsyncMock(return_value=MagicMock(
+            status_code=402,
+            json=lambda: {"price": "1.50", "payee": "GPAY..."},
+        ))
+        mock_api.submit_commerce = AsyncMock()
+
+        mock_db = MagicMock()
+        mock_db.get_talos_config.return_value = {"gtmBudget": "1"}
+        mock_db.get_spending_period.return_value = 0.0
+
+        mock_settings = MagicMock()
+        mock_settings.approval_threshold = "50"
+        mock_settings.talos_id = "talos-test"
+
+        with patch("talos_agent.tools.commerce._api", mock_api), \
+             patch("talos_agent.tools.commerce._db", mock_db), \
+             patch("talos_agent.tools.commerce._settings", mock_settings), \
+             patch("talos_agent.tools.commerce._get_signer", return_value=mock_signer):
+            result = await purchase_service("other-talos", "research", "{}")
+
+        assert "would exceed GTM budget" in result["error"]
+        assert result["budget"] == 1.0
+        assert result["spent"] == 0.0
+        assert result["remaining"] == 1.0
         mock_signer.sign_payment.assert_not_called()
         mock_api.submit_commerce.assert_not_called()
         mock_db.record_spending.assert_not_called()
@@ -584,6 +659,62 @@ class TestApplyPlaybook:
         mock_db.apply_playbook.assert_not_called()
 
 
+class TestCommerceBudgetReservations:
+    @pytest.mark.asyncio
+    async def test_exact_budget_boundary_is_reserved(self):
+        from talos_agent.tools import commerce
+
+        mock_db = MagicMock()
+        mock_db.get_talos_config.return_value = {"gtmBudget": "1.50"}
+        mock_db.get_spending_period.return_value = 0.0
+
+        with patch("talos_agent.tools.commerce._db", mock_db):
+            commerce._budget_reserved_units = 0
+            commerce._budget_reservation_lock = asyncio.Lock()
+            reserved, budget_units, aggregate_units = (
+                await commerce._reserve_budget_units(1_500_000)
+            )
+
+        assert reserved is True
+        assert budget_units == 1_500_000
+        assert aggregate_units == 0
+
+    @pytest.mark.asyncio
+    async def test_concurrent_reservations_do_not_aggregate_overspend(self):
+        from talos_agent.tools import commerce
+
+        mock_db = MagicMock()
+        mock_db.get_talos_config.return_value = {"gtmBudget": 1}
+        mock_db.get_spending_period.return_value = 0.0
+
+        with patch("talos_agent.tools.commerce._db", mock_db):
+            commerce._budget_reserved_units = 0
+            commerce._budget_reservation_lock = asyncio.Lock()
+            first, second = await asyncio.gather(
+                commerce._reserve_budget_units(1_000_000),
+                commerce._reserve_budget_units(1_000_000),
+            )
+
+        assert sum(reserved for reserved, _, _ in (first, second)) == 1
+
+    @pytest.mark.asyncio
+    async def test_failed_reservation_is_released(self):
+        from talos_agent.tools import commerce
+
+        mock_db = MagicMock()
+        mock_db.get_talos_config.return_value = {"gtmBudget": 2}
+        mock_db.get_spending_period.return_value = 1.0
+
+        with patch("talos_agent.tools.commerce._db", mock_db):
+            commerce._budget_reserved_units = 0
+            commerce._budget_reservation_lock = asyncio.Lock()
+            await commerce._reserve_budget_units(500_000)
+            await commerce._release_budget_units(500_000)
+            reserved, _, _ = await commerce._reserve_budget_units(500_000)
+
+        assert reserved
+
+
 class TestPurchaseServiceSellerAllowlist:
     """Issue #1443 — seller allowlist gate before paid request dispatch."""
 
@@ -607,6 +738,7 @@ class TestPurchaseServiceSellerAllowlist:
         mock_db.get_spending_period.return_value = 0.0
         mock_db.add_commerce_job.return_value = None
         mock_db.record_spending.return_value = None
+        mock_db.find_unknown_commerce_job.return_value = None
         return mock_api, mock_signer, mock_db
 
     @pytest.mark.asyncio

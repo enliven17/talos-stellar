@@ -12,10 +12,15 @@ const dbMock = vi.hoisted(() => {
     if (t === tableRefs.tlsCommerceJobs) return state.jobs;
     return [];
   };
+  // Column access (e.g. `tlsTalos.id`) yields the column name so the drizzle-orm mock can match rows by key.
+  const table = (name: string) =>
+    new Proxy({ __table: name } as Record<string, unknown>, {
+      get: (target, prop) => (prop in target ? target[prop as string] : prop),
+    });
   const tableRefs = {
-    tlsTalos: { __table: "talos" },
-    tlsCommerceServices: { __table: "services" },
-    tlsCommerceJobs: { __table: "jobs" },
+    tlsTalos: table("talos"),
+    tlsCommerceServices: table("services"),
+    tlsCommerceJobs: table("jobs"),
   };
 
   const matches = (row: Record<string, unknown>, cond: unknown): boolean => {
@@ -36,7 +41,8 @@ const dbMock = vi.hoisted(() => {
           },
           limit: () => builder,
           then: (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
-            Promise.resolve(rows().filter((r) => matches(r, cond))).then(resolve, reject),
+            // Copies, like a real query result: later updates must not leak into earlier reads.
+            Promise.resolve(rows().filter((r) => matches(r, cond)).map((r) => ({ ...r }))).then(resolve, reject),
         };
         return builder;
       },

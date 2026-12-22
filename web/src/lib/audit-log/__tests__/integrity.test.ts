@@ -15,24 +15,24 @@ const STALE_CHECKPOINT = new Date(NOW.getTime() - 2 * 60 * 60 * 1_000).toISOStri
 function validChain(entries = 5): ChainVerificationResult {
   return {
     valid: true,
-    status: "valid",
-    missingFromSequence: null,
     totalEntries: entries,
     verifiedEntries: entries,
     brokenAtSequence: null,
     chainVersion: "1",
+    status: "valid",
+    missingFromSequence: null,
   };
 }
 
 function brokenChain(breakAt = 3): ChainVerificationResult {
   return {
     valid: false,
-    status: "mismatch",
-    missingFromSequence: null,
     totalEntries: 5,
     verifiedEntries: breakAt,
     brokenAtSequence: breakAt,
     chainVersion: "1",
+    status: "mismatch",
+    missingFromSequence: null,
   };
 }
 

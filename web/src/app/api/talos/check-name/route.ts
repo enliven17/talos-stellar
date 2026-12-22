@@ -5,6 +5,7 @@ import { tlsTalos } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { isNameAvailableOnChain } from "@/lib/soroban";
 import { TALOS_NAME_MIN_LENGTH, TALOS_NAME_MAX_LENGTH } from "@/lib/limits";
+import { validateName } from "@/lib/name-validation";
 
 // GET /api/talos/check-name?name=foo
 async function _GET(request: NextRequest) {
@@ -18,7 +19,7 @@ async function _GET(request: NextRequest) {
     return Response.json({ available: false, reason: `Name must be at most ${TALOS_NAME_MAX_LENGTH} characters` });
   }
 
-  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(name) || /--/.test(name)) {
+  if (!validateName(name)) {
     return Response.json({ available: false, reason: "Invalid format" });
   }
 
@@ -40,7 +41,11 @@ async function _GET(request: NextRequest) {
       return Response.json({ available: false, reason: "Name already registered on-chain" });
     }
   } catch {
-    // On-chain check failed — fall back to DB result
+    return Response.json({
+      available: false,
+      verified: false,
+      reason: "Unable to verify name availability on-chain",
+    });
   }
 
   return Response.json({ available: true });

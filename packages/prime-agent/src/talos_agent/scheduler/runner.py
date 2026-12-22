@@ -531,12 +531,15 @@ def _build_task_list(
                 **_shared,
                 stellar=stellar,
                 effective_clock=effective_clock,
+                task_slots=task_slots,
             ),
             name="dividend_distribution",
         ),
         asyncio.create_task(
             loan_repayment_task(
-                **_shared, agent_lock=agent_lock, task_slots=task_slots,
+                **_shared,
+                agent_lock=agent_lock,
+                task_slots=task_slots,
             ),
             name="loan_repayment",
         ),
@@ -558,6 +561,7 @@ def _build_task_list(
                     settings=settings,
                     db=db,
                     job_effect_dispatcher=job_effect_dispatcher,
+                    task_slots=task_slots,
                 ),
                 name="job_effect_dispatch",
             )
@@ -582,7 +586,9 @@ def scheduler_consistency_report(db, tasks):
         active_ids = {task.get_name() for task in tasks if not task.done()}
         return build_consistency_report(durable_ids, active_ids)
     except Exception as exc:
-        logger.warning("scheduler_consistency_observation_failed: %s", type(exc).__name__)
+        logger.warning(
+            "scheduler_consistency_observation_failed: %s", type(exc).__name__
+        )
         return build_consistency_report(
             (), (), durable_source_available=False, active_source_available=False
         )

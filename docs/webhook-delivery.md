@@ -160,6 +160,34 @@ The recipient should:
 
 ---
 
+## Delivery Headers
+
+Every delivery is an HTTP `POST` with a JSON body and these headers:
+
+| Header | Value |
+| --- | --- |
+| `Content-Type` | `application/json` |
+| `User-Agent` | `Talos-Webhook/1.0` |
+| `X-Webhook-Event` | The event type, e.g. `revenue.recorded`. Matches the `event` field of the body. |
+| `X-Webhook-Payload-Hash` | Opaque identifier: 16 lowercase hex characters (the start of the SHA-256 of the emitted payload). Identical on every retry of the same delivery, so receivers can use it to recognise redeliveries. It is **not** a hash of the request body, because retried deliveries send a reconstructed body. Omitted for legacy rows that have no stored digest. |
+| `X-Webhook-Signature` | See [Signature Format](#signature-format). |
+| `X-Webhook-Key-Id` | See [Signature Format](#signature-format). |
+
+`X-Webhook-Event` is not covered by the signature. Route on it if you like, but
+verify the signature over the body and treat the body's `event` field as the
+authoritative value.
+
+The destination handshake (see [Destination Verification Handshake](#destination-verification-handshake))
+uses the same header with the event type `endpoint.verification`.
+
+**Compatibility note.** Before this change `X-Webhook-Event` carried the first
+16 characters of the payload hash instead of the event type. That value now
+lives in `X-Webhook-Payload-Hash`. Receivers that read `X-Webhook-Event`
+expecting a hash prefix should switch to the new header; receivers that expected
+the event type now get it.
+
+---
+
 ## Rollout Strategy
 
 1. **Generate encryption key**: `openssl rand -hex 32`
@@ -293,6 +321,7 @@ consumers that still verify with the previous secret.
 - Existing single-signature consumers continue to work (`X-Webhook-Signature` format is unchanged and first `v1=` matches)
 - Consumers that already accept `secret: string[]` (SDK) or a key-ID map (`Record<string, string>`) can verify in-flight deliveries across rotation
 - `PATCH /subscriptions/:id` with `{ "secret": "..." }` uses the same rotation path
+- Rotating to a secret that reuses the active key identifier is rejected with `409 Conflict` (`code: "WEBHOOK_SECRET_KEY_REUSE"`) before replacement, preserving the current signing key, any active grace window, and pending deliveries
 - `POST /subscriptions` returns `activeKeyId` and `rotationActive: false`; `GET /subscriptions` includes `secretRotatedAt`, `previousSecretExpiresAt`, and `rotationActive`
 - Secrets are never logged; API responses never include ciphertext or raw secrets (except one-time `generate: true` rotate)
 

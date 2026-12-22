@@ -137,9 +137,13 @@ Before signing, the buyer agent performs two local checks:
 1. **GTM budget check** — monthly spending must not exceed the configured `gtmBudget` (default $200/month):
    ```python
    # packages/prime-agent/src/talos_agent/tools/commerce.py
-   if spent_month + float(price) > gtm_budget:
+   reserved, gtm_budget_units, aggregate_units = await _reserve_budget_units(amount_units)
+   if not reserved:
        return {"error": "Purchase would exceed GTM budget", ...}
    ```
+   The amount is converted once from the canonical quote decimal to exact USDC
+   smallest units. Spending, reservations, and budget comparisons use those
+   integer units; float arithmetic is not used for budget gating.
 
 2. **Approval threshold check** — if `price >= approval_threshold` (default $10 USD, configured in `packages/prime-agent/src/talos_agent/config.py`), the agent creates an approval request instead of proceeding:
    ```python
@@ -155,6 +159,11 @@ If both checks pass, the flow continues to signing.
 ### Step 4 — Request Payment Signature (Sign Proxy)
 
 The buyer calls the web server's signing endpoint. The agent never holds a private key — the Stellar ED25519 secret lives server-side in `TALOS_AGENT_SECRET_<talos_id>`.
+
+**Agent-side input validation** — `X402Signer.sign_payment` (`packages/prime-agent/src/talos_agent/payments/x402_signer.py`) rejects a request before any network call, returning `{"error": "..."}`, when:
+
+- `amount` is not a positive `int` of USDC smallest units. `bool`, `float`, `str`, `Decimal`, zero and negative values are all rejected.
+- `payee` is not a valid Stellar Ed25519 public key (`G...` StrKey with a valid checksum). Muxed (`M...`), contract (`C...`) and secret (`S...`) keys are rejected.
 
 ```
 POST /api/talos/:buyer_id/sign

@@ -4,6 +4,7 @@ import { db } from "@/db";
 import { tlsTalos, tlsPatrons, tlsActivities, tlsApprovals, tlsCommerceJobs, tlsCommerceServices, tlsPlaybooks } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { deleteAgentSchema, parseBody } from "@/lib/schemas";
+import { validateOwnerProof } from "@/lib/owner-proof";
 import { revalidateTag } from "next/cache";
 import { agentMutationTags } from "@/lib/cache-tags";
 
@@ -21,10 +22,16 @@ async function _POST(
 
     const { reason, stellarPublicKey, signature, message } = parsed.data;
 
-    // Verify the message contains the TALOS ID to prevent replay across TALOSes
-    if (!message.includes(id)) {
+    // Bind the signature to this action, this TALOS and a fresh timestamp so a
+    // proof signed for another owner action or TALOS cannot be replayed here.
+    const proof = validateOwnerProof(message, "delete-agent", id);
+    if (!proof.ok) {
       return Response.json(
-        { error: "Signature message must contain the TALOS ID" },
+        {
+          error: "Invalid owner-proof message",
+          reason: proof.reason,
+          expected: `talos:delete-agent:${id}:<isoTimestamp>`,
+        },
         { status: 400 }
       );
     }

@@ -1,5 +1,14 @@
 This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
 
+## Internationalization
+
+Add visible page copy to the relevant section of `src/lib/i18n/messages/en.ts`
+and read it with `useTranslation()` in client components or
+`getServerTranslations()` in server components. Use `{name}` placeholders with
+the translator's parameter object for dynamic values. The `test` locale prefixes
+the English catalogue automatically; add a focused test that renders or
+translates the new keys in that locale.
+
 ## Activity API
 
 `GET /api/activity` returns the activity summary and a page of commerce transactions:
@@ -20,6 +29,18 @@ This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-
 ```
 
 Pass `limit` (1-100) and the returned `nextCursor` to continue from the next transaction. Results are ordered by timestamp descending with deterministic source and id tie-breakers. Cursors are opaque and malformed cursors return `400`.
+
+## Launch exit guard
+
+The `/launch` flow runs wallet-signed steps (Soroban registry registration, agent identity registration, database save) and then shows the agent API key exactly once on the genesis screen. Losing that screen mid-deployment or before the key is copied loses the work or the credential.
+
+The page therefore installs an exit guard while `submitting` is true or while the genesis API key is displayed but uncopied:
+
+- `beforeunload` blocks tab closes and reloads; the listener is removed as soon as the guard turns off.
+- In-app navigation away from `/launch` (header links, any other `<a>` including Next.js `<Link>`, and the genesis screen's "View TALOS" push) asks a confirmation dialog first.
+- Copying the API key clears the uncopied-key reason; the guard stays inactive on every wizard step before submission.
+
+Guard decisions live in `src/lib/launch-exit-guard.ts`, the confirmation copy in the i18n catalogue under the `launch.exitGuard.*` keys (`src/lib/i18n/messages/en.ts`, fail-closed to English like every other message), and the DOM wiring in `src/app/launch/use-launch-exit-guard.ts`. Focused tests: `tests/launch-exit-guard.unit.test.ts`.
 
 ## Payment route coverage
 
@@ -176,6 +197,13 @@ All public REST endpoints are available at both unversioned (`/api/...`) and ver
 
 The `X-API-Version` response header indicates the effective API version serving the request. When a version is deprecated, the `Deprecation: true` header is added to every response for that version — including `429` rate-limit rejections, so a retried request still carries the signal. `Sunset` is optional metadata set alongside `Deprecation` only when a removal date has been decided; omitting it does not suppress `Deprecation`.
 
+Unversioned requests without an `Accept-Version` header use the default version (v1). A supported path version takes precedence over `Accept-Version`. An explicit request for an unknown version is rejected with a structured error instead of falling back to the default:
+
+- Unknown path version (for example `/api/v2/...`): `404` with code `UNSUPPORTED_API_VERSION`.
+- Unknown `Accept-Version` header (for example `Accept-Version: 2` on an unversioned path): `400` with code `UNSUPPORTED_API_VERSION`.
+
+Both errors use the standard error envelope (`code`, `message`, `requestId`) and name the supported versions in `message` and `supportedVersions`.
+
 ### Adding a new API version
 
 1. Add the version entry to `SUPPORTED_VERSIONS` in `src/lib/api-versioning.ts`.
@@ -266,13 +294,13 @@ When the quota store or database is unavailable:
 
 Every 2xx write response includes quota state headers:
 
-| Header              | Value                                           |
-| ------------------- | ----------------------------------------------- |
-| `X-Quota-Limit`     | Effective limit for this window                 |
-| `X-Quota-Remaining` | Remaining calls after this one                  |
-| `X-Quota-Used`      | Total calls used in this window                 |
-| `X-Quota-Reset`     | Unix timestamp (seconds) when the window resets |
-| `X-Quota-Resource`  | Which resource was checked                      |
+| Header              | Value                                                                      |
+| ------------------- | -------------------------------------------------------------------------- |
+| `X-Quota-Limit`     | Effective limit for this window                                            |
+| `X-Quota-Remaining` | Remaining calls after this one                                             |
+| `X-Quota-Used`      | Total calls used in this window                                            |
+| `X-Quota-Reset`     | Unix timestamp (seconds) when the window resets (omitted if unknown/invalid) |
+| `X-Quota-Resource`  | Which resource was checked                                                 |
 | `X-Quota-Incremented` | `true` when this decision consumed a unit, `false` when the quota is disabled (no write) or the call was a read-only usage lookup |
 
 When a limit is exceeded the API returns `429 Too Many Requests` with the same `X-Quota-*` headers, a bounded `Retry-After` header (whole seconds), and a JSON body:
@@ -359,7 +387,7 @@ x-talos-owner-message: talos:<id>:financial-statement:GET:<13-digit timestamp>
 x-talos-owner-signature: <base64 signature>
 ```
 
-Requires a fresh wallet-ownership proof signed with `creatorPublicKey` or `walletPublicKey` (the same proof scheme as scoped API keys, but bound to the `financial-statement` resource). Returns an `attachment` with canonical revenue and approval activity for the agent. Amounts are exact scaled decimal strings at the database's six-decimal precision, statuses are preserved verbatim, and `bound: "unavailable"` means no amount was observed rather than a verified zero. Private API credentials, secrets, and internal/operator notes are never included in the statement. `?format=csv` returns the same activity as a CSV attachment. Both formats include a deterministic `sha256:` digest in the body (JSON) and in the `X-Financial-Statement-Digest` header.
+Requires a fresh wallet-ownership proof signed with `creatorPublicKey` or `walletPublicKey` (the same proof scheme as scoped API keys, but bound to the `financial-statement` resource). Returns an `attachment` with canonical revenue and approval activity for the agent. Amounts are exact scaled decimal strings at seven-decimal USDC (stroop) precision under statement schema version `2.0.0`, and the CSV amount column is named `amount_usdc_7dp` so the precision is part of the header contract, statuses are preserved verbatim, and `bound: "unavailable"` means no amount was observed rather than a verified zero. Private API credentials, secrets, and internal/operator notes are never included in the statement. `?format=csv` returns the same activity as a CSV attachment. Both formats include a deterministic `sha256:` digest in the body (JSON) and in the `X-Financial-Statement-Digest` header, computed over the canonical statement content (`schemaVersion`, `sourcePolicyVersion`, `talosId`, `agentName`, `network`, `observationWindow`, `observedAt`, `entries`, `totals`, `limits`, and `privacy`) while excluding `generatedAt` so identical data exported at different times shares the same digest.
 
 **Override a quota for a specific agent:**
 
@@ -466,6 +494,18 @@ SSE_MAX_CONNECTIONS=100   # tune per deployment
 
 The cap is enforced per-process. On multi-container deployments each container maintains its own count independently.
 
+A second, optional cap limits how many concurrent streams a single client key
+(wallet) may hold: `SSE_MAX_CONNECTIONS_PER_KEY` (default: unlimited). It is
+enforced on top of the global cap for `/api/events`, which passes the wallet as
+the key; endpoints that stream without a stable client key (job progress) keep
+the global-only behaviour. The per-TALOS `sse_connections` quota window bounds
+how many streams a key may *open* per window.
+
+```
+SSE_MAX_CONNECTIONS=100            # global cap per process
+SSE_MAX_CONNECTIONS_PER_KEY=4       # concurrent streams per wallet
+```
+
 ### Deployment trade-offs
 
 | Deployment           | Behaviour                                                           | Recommendation                            |
@@ -488,8 +528,20 @@ Replace with `GET /api/events/poll` that returns `304 Not Modified` when nothing
 {
   activeConnections: number;
   totalDbQueries: number;
+  keysTracked: number;
+  globalCapRejections: number;
+  perKeyCapRejections: number;
 }
 ```
+
+Rejections are counted by reason. `globalCapRejections` increments when a
+request is refused because the process-wide `SSE_MAX_CONNECTIONS` cap is
+saturated (HTTP 503 + `Retry-After`). `perKeyCapRejections` increments when a
+client is refused because its key hit a per-key limit — either the concurrent
+`SSE_MAX_CONNECTIONS_PER_KEY` cap or the per-TALOS `sse_connections` quota
+window. `keysTracked` reports how many distinct client keys currently hold at
+least one stream. All counters are cumulative for the process lifetime and are
+reset only in tests via `__resetPool()`.
 
 Wire this into `/api/health` or a dedicated `/api/metrics` endpoint for monitoring.
 
@@ -510,7 +562,7 @@ When deploying this application on Vercel, make sure the following Stellar envir
 - `STELLAR_OPERATOR_SECRET_KEY`: The operator treasury secret key (starts with `S`), used for signing transactions.
 - `STELLAR_OPERATOR_PUBLIC_KEY`: The operator treasury public key (starts with `G`), used for server-side auth validation.
 - `STELLAR_NETWORK`: Network to use (`testnet` or `mainnet`).
-- `STELLAR_HORIZON_URL`: URL of the Stellar Horizon server.
+- `STELLAR_HORIZON_URL`: URL of the Stellar Horizon server. Optional; defaults to the SDF Horizon for `STELLAR_NETWORK`. Used by server-side signers (revenue distribution, buyback) and validated against the network (see below).
 - `STELLAR_RPC_URL`: URL of the Soroban RPC server.
 - `STELLAR_USDC_ISSUER`: USDC token issuer public key.
 
@@ -545,3 +597,22 @@ instead of sending payments to the wrong asset.
 Unset or empty values keep the previous defaults (`testnet` and Circle's
 issuer for the resolved network), so existing deployments with a consistent
 config need no changes. Custom issuers remain allowed on testnet.
+
+#### Signing network for revenue distribution and buyback
+
+`POST /api/talos/:id/revenue/distribute` and `POST /api/talos/:id/revenue/buyback`
+take the network passphrase and Horizon endpoint from
+`getStellarNetworkConfig()` in `src/lib/stellar-config.ts`, checked on every
+request. On top of the rules above, `STELLAR_HORIZON_URL` is validated:
+
+| Rule | Error code |
+| --- | --- |
+| Must be an absolute `http(s)://` URL without credentials; on `mainnet` it must be `https://` unless the host is `localhost` / `127.0.0.1` / `[::1]` | `invalid_horizon_url` |
+| Must not be the SDF Horizon of the *other* network (e.g. `horizon-testnet.stellar.org` with `mainnet`) | `horizon_network_mismatch` |
+
+When unset it defaults to `https://horizon-testnet.stellar.org` (testnet) or
+`https://horizon.stellar.org` (mainnet). Custom Horizon providers are allowed.
+An invalid configuration fails closed: the route returns `503` with
+`{"code": "STELLAR_NETWORK_CONFIG_INVALID", "issues": ["<code>", …]}` before
+any idempotency key is claimed or any transaction is signed. The buyback `GET`
+preview skips the on-chain balance read instead.

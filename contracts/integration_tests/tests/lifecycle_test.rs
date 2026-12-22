@@ -39,7 +39,7 @@ fn setup_env() -> Env {
     env.mock_all_auths();
     env.ledger().set(LedgerInfo {
         timestamp: 1_000_000,
-        protocol_version: 22,
+        protocol_version: env.ledger().protocol_version(),
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -118,13 +118,12 @@ fn full_lifecycle_registry_name_governance_dividends_pause_deactivate() {
     governance.initialize(
         &governance_admin,
         &dummy_token,
-        &1i128,    // quorum_threshold — 1 token is enough
+        &800i128,  // quorum_threshold — reached only once both voters (500 + 300) vote
         &5000i128, // consensus_threshold — 50% (bps)
         &10u32,    // voting_period_ledgers
     );
     dividends
-        .initialize(&dividends_admin, &registry_id)
-        .unwrap();
+        .initialize(&dividends_admin, &registry_id);
 
     // ── Step 1: Create a Talos ────────────────────────────────────────────────
     let talos_id = registry.create_talos(
@@ -215,7 +214,7 @@ fn full_lifecycle_registry_name_governance_dividends_pause_deactivate() {
     // Advance the ledger past end_ledger (sequence 100 + voting_period 10 = 110).
     env.ledger().set(LedgerInfo {
         timestamp: 1_100_000,
-        protocol_version: 22,
+        protocol_version: env.ledger().protocol_version(),
         sequence_number: current_seq + 20, // past end_ledger
         network_id: Default::default(),
         base_reserve: 10,
@@ -223,7 +222,12 @@ fn full_lifecycle_registry_name_governance_dividends_pause_deactivate() {
         min_persistent_entry_ttl: 4096,
         max_entry_ttl: 6_312_000,
     });
-    governance.finalize_proposal(&proposal_id);
+    // `vote` finalizes the proposal as soon as quorum is reached, so the
+    // second vote already approved it and an explicit finalize is rejected.
+    assert!(
+        governance.try_finalize_proposal(&proposal_id).is_err(),
+        "finalize must reject a proposal already approved on quorum"
+    );
 
     let finalized = governance
         .get_proposal(&proposal_id)
@@ -253,8 +257,7 @@ fn full_lifecycle_registry_name_governance_dividends_pause_deactivate() {
     let expiry_secs: u64 = 3_600 * 24 * 30; // 30 days
 
     let epoch_id = dividends
-        .commit_epoch(&dividends_admin, &talos_id, &total_dividend, &expiry_secs)
-        .unwrap();
+        .commit_epoch(&dividends_admin, &talos_id, &total_dividend, &expiry_secs);
 
     // Invariant: first epoch_id starts at 1.
     assert_eq!(epoch_id, 1u64, "First epoch_id must be 1");
@@ -265,24 +268,21 @@ fn full_lifecycle_registry_name_governance_dividends_pause_deactivate() {
             &creator, &talos_id, &epoch_id,
             &creator, &investor, &treasury,
             &50u32, &30u32, &20u32,
-        )
-        .unwrap();
+        );
 
     let investor_allocation = dividends
         .claim_dividend(
             &investor, &talos_id, &epoch_id,
             &creator, &investor, &treasury,
             &50u32, &30u32, &20u32,
-        )
-        .unwrap();
+        );
 
     let treasury_allocation = dividends
         .claim_dividend(
             &treasury, &talos_id, &epoch_id,
             &creator, &investor, &treasury,
             &50u32, &30u32, &20u32,
-        )
-        .unwrap();
+        );
 
     // Invariant: exact share-proportional allocations.
     assert_eq!(creator_allocation, 500i128, "Creator (50%) of 1000 = 500");
@@ -299,7 +299,7 @@ fn full_lifecycle_registry_name_governance_dividends_pause_deactivate() {
     );
 
     // ── Step 9: Double-claim is rejected ─────────────────────────────────────
-    let double_claim = dividends.claim_dividend(
+    let double_claim = dividends.try_claim_dividend(
         &creator, &talos_id, &epoch_id,
         &creator, &investor, &treasury,
         &50u32, &30u32, &20u32,
@@ -310,22 +310,28 @@ fn full_lifecycle_registry_name_governance_dividends_pause_deactivate() {
     );
 
     // ── Step 10: Pause a domain and verify state ──────────────────────────────
-    // pause_control writes directly to the shared Env storage, which is the
-    // same storage the registry's check_not_paused reads from.
+    // Contract storage is per-contract, so pause_control must run inside the
+    // registry's frame to touch the storage its check_not_paused reads.
     let pause_domain_id: u32 = talos_registry::PAUSE_TALOS_CREATION;
-    pause_control::pause_domain(&env, pause_domain_id, &admin, 0u64); // indefinite
+    env.as_contract(&registry_id, || {
+        pause_control::pause_domain(&env, pause_domain_id, &admin, 0u64); // indefinite
+    });
 
-    assert!(
-        pause_control::is_paused(&env, pause_domain_id),
-        "TalosCreation domain must be paused after pause_domain()"
-    );
+    env.as_contract(&registry_id, || {
+        assert!(
+            pause_control::is_paused(&env, pause_domain_id),
+            "TalosCreation domain must be paused after pause_domain()"
+        );
+    });
 
-    // Unpause and verify cleared.
-    pause_control::unpause_domain(&env, pause_domain_id, &admin);
-    assert!(
-        !pause_control::is_paused(&env, pause_domain_id),
-        "TalosCreation domain must be unpaused after unpause_domain()"
-    );
+    // Unpause and verify cleared (own frame: one frame may not re-auth `admin`).
+    env.as_contract(&registry_id, || {
+        pause_control::unpause_domain(&env, pause_domain_id, &admin);
+        assert!(
+            !pause_control::is_paused(&env, pause_domain_id),
+            "TalosCreation domain must be unpaused after unpause_domain()"
+        );
+    });
 
     // ── Step 11: Deactivate the Talos ─────────────────────────────────────────
     registry.deactivate_talos(&talos_id, &creator);
@@ -443,7 +449,7 @@ fn dividend_claims_satisfy_accounting_invariant() {
     let registry = TalosRegistryClient::new(&env, &registry_id);
     let dividends = TalosDividendsClient::new(&env, &dividends_id);
 
-    dividends.initialize(&dividends_admin, &registry_id).unwrap();
+    dividends.initialize(&dividends_admin, &registry_id);
 
     let talos_id = registry.create_talos(
         &String::from_str(&env, "AccountingBot"),
@@ -458,18 +464,14 @@ fn dividend_claims_satisfy_accounting_invariant() {
     // total = 9000 so all 50%/30%/20% allocations are whole integers.
     let total: i128 = 9000;
     let epoch_id = dividends
-        .commit_epoch(&dividends_admin, &talos_id, &total, &86_400u64)
-        .unwrap();
+        .commit_epoch(&dividends_admin, &talos_id, &total, &86_400u64);
 
     let c = dividends
-        .claim_dividend(&creator, &talos_id, &epoch_id, &creator, &investor, &treasury, &50u32, &30u32, &20u32)
-        .unwrap();
+        .claim_dividend(&creator, &talos_id, &epoch_id, &creator, &investor, &treasury, &50u32, &30u32, &20u32);
     let i = dividends
-        .claim_dividend(&investor, &talos_id, &epoch_id, &creator, &investor, &treasury, &50u32, &30u32, &20u32)
-        .unwrap();
+        .claim_dividend(&investor, &talos_id, &epoch_id, &creator, &investor, &treasury, &50u32, &30u32, &20u32);
     let t = dividends
-        .claim_dividend(&treasury, &talos_id, &epoch_id, &creator, &investor, &treasury, &50u32, &30u32, &20u32)
-        .unwrap();
+        .claim_dividend(&treasury, &talos_id, &epoch_id, &creator, &investor, &treasury, &50u32, &30u32, &20u32);
 
     assert_eq!(c, 4500i128, "Creator (50%) of 9000 = 4500");
     assert_eq!(i, 2700i128, "Investor (30%) of 9000 = 2700");
@@ -486,7 +488,7 @@ fn dividend_claims_satisfy_accounting_invariant() {
 
 /// Pausing the TalosCreation domain must block create_talos.
 #[test]
-#[should_panic]
+#[should_panic(expected = "Domain is paused")]
 fn paused_registry_creation_domain_blocks_create_talos() {
     let env = setup_env();
 
@@ -498,8 +500,10 @@ fn paused_registry_creation_domain_blocks_create_talos() {
     let registry_id = env.register_contract(None, talos_registry::TalosRegistry);
     let registry = TalosRegistryClient::new(&env, &registry_id);
 
-    // Pause the TalosCreation domain indefinitely.
-    pause_control::pause_domain(&env, talos_registry::PAUSE_TALOS_CREATION, &admin, 0u64);
+    // Pause the TalosCreation domain indefinitely, in the registry's storage.
+    env.as_contract(&registry_id, || {
+        pause_control::pause_domain(&env, talos_registry::PAUSE_TALOS_CREATION, &admin, 0u64);
+    });
 
     // Must panic because the domain is paused.
     registry.create_talos(
@@ -535,7 +539,7 @@ fn heaviest_calls_complete_within_instruction_budget() {
     let governance = TalosGovernanceClient::new(&env, &governance_id);
     let dividends = TalosDividendsClient::new(&env, &dividends_id);
 
-    dividends.initialize(&dividends_admin, &registry_id).unwrap();
+    dividends.initialize(&dividends_admin, &registry_id);
     governance.initialize(&governance_admin, &dummy_token, &1i128, &5000i128, &10u32);
 
     // Heaviest registry call: create_talos.
@@ -562,15 +566,13 @@ fn heaviest_calls_complete_within_instruction_budget() {
 
     // Heaviest dividend call: claim_dividend (requires epoch + accounting update).
     let epoch_id = dividends
-        .commit_epoch(&dividends_admin, &talos_id, &1000i128, &86_400u64)
-        .unwrap();
+        .commit_epoch(&dividends_admin, &talos_id, &1000i128, &86_400u64);
     dividends
         .claim_dividend(
             &creator, &talos_id, &epoch_id,
             &creator, &investor, &treasury,
             &50u32, &30u32, &20u32,
-        )
-        .unwrap();
+        );
 
     // If all calls reached this point the budget ceiling was not exceeded.
 }
