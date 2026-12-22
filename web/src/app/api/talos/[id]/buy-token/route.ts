@@ -5,6 +5,7 @@ import { tlsTalos, tlsPatrons, tlsRevenues, tlsTokenPurchases } from "@/db/schem
 import { eq, and } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { getAccountInfo, getNetworkPassphrase, getUSDCIssuer } from "@/lib/stellar";
+import { isSignedForNetwork } from "@/lib/tx-network";
 import { OPERATOR_PUBLIC_KEY } from "@/lib/stellar-config";
 import {
   computeExpectedUsdcStroops,
@@ -221,6 +222,17 @@ async function _POST(
 
     const tx = TransactionBuilder.fromXDR(txResult.envelope_xdr, networkPassphrase);
     const innerTx = "innerTransaction" in tx ? tx.innerTransaction : tx;
+
+    if (!isSignedForNetwork(innerTx)) {
+      await db
+        .update(tlsTokenPurchases)
+        .set({ status: "failed", updatedAt: new Date() })
+        .where(eq(tlsTokenPurchases.txHash, txHash));
+      return NextResponse.json(
+        { error: "Transaction was signed for a different network" },
+        { status: 400 },
+      );
+    }
 
     if (
       innerTx.source !== buyerPublicKey &&

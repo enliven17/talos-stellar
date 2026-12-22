@@ -74,7 +74,7 @@ const mocks = vi.hoisted(() => {
 
   return {
     // Network passphrase returned by stellar.ts (overridden per-test)
-    networkPassphrase: TESTNET_PASSPHRASE as string,
+    networkPassphrase: "Test SDF Network ; September 2015" as string,
 
     // Shared DB helpers for jobs route
     mockInsert: vi.fn(),
@@ -154,6 +154,7 @@ vi.mock("@/db", () => {
         return chain;
       }),
       where: vi.fn().mockReturnThis(),
+      orderBy: vi.fn().mockReturnThis(),
       limit: vi.fn().mockReturnThis(),
       then: vi.fn().mockImplementation((cb: (r: any) => any) => {
         const syms: symbol[] = resolvedTable
