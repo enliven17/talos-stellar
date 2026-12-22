@@ -385,10 +385,14 @@ export {
   encodeSignature,
   WalletMessageSigner,
   signRequestWithWallet,
+  verifyRequestSignature,
 } from "./signing.js";
 export type {
   CanonicalRequest,
+  RequestNonceStore,
   RequestSigner,
+  RequestVerificationFailure,
+  RequestVerificationResult,
   SignatureResult,
   SignOptions,
   SigningCapability,
@@ -398,6 +402,7 @@ export type {
   SigningPayload,
   SignerCapabilities,
   StellarKeypairSignerOptions,
+  VerifyRequestSignatureOptions,
   WalletMessageSignerOptions,
   WalletSignMessageFn,
   WalletSignMessageResult,

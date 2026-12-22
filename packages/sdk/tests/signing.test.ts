@@ -1,3 +1,4 @@
+import { Keypair } from "@stellar/stellar-sdk";
 import { describe, expect, it, vi } from "vitest";
 import signingVectors from "./fixtures/request-signing-vectors.json" with { type: "json" };
 import {
@@ -8,6 +9,8 @@ import {
   detectSignerCapability,
   WalletMessageSigner,
   signRequestWithWallet,
+  verifyRequestSignature,
+  type RequestNonceStore,
   type RequestSigner,
   type SignatureResult,
   type SigningPayload,
@@ -214,5 +217,317 @@ describe("signRequestWithWallet", () => {
       },
     });
     await expect(signRequestWithWallet(signer, request)).rejects.toMatchObject({ code: "REJECTED" });
+  });
+});
+
+describe("verifyRequestSignature", () => {
+  const now = Date.parse("2026-01-02T03:04:05.000Z");
+
+  const request = {
+    method: "POST",
+    url: "https://api.example.test/v1/payments?b=2&a=1",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: '{"amount":"10"}',
+    timestamp: new Date(now).toISOString(),
+    nonce: "verification-nonce-1",
+  };
+
+  function createNonceStore(): RequestNonceStore & {
+    claim: ReturnType<typeof vi.fn>;
+  } {
+    const claimed = new Set<string>();
+
+    return {
+      claim: vi.fn(async (keyId: string, nonce: string) => {
+        const identity = `${keyId}:${nonce}`;
+
+        if (claimed.has(identity)) {
+          return false;
+        }
+
+        claimed.add(identity);
+        return true;
+      }),
+    };
+  }
+
+  async function createSignedRequest(
+    input = request,
+  ): Promise<{
+    keypair: Keypair;
+    signed: SignatureResult;
+  }> {
+    const keypair = Keypair.random();
+    const bytes = await canonicalizeRequest(input);
+
+    const signed: SignatureResult = {
+      algorithm: "ed25519",
+      keyId: keypair.publicKey(),
+      signature: keypair.sign(Buffer.from(bytes)),
+    };
+
+    return { keypair, signed };
+  }
+
+  it("accepts a valid Ed25519 signature over the canonical request", async () => {
+    const { signed } = await createSignedRequest();
+    const nonceStore = createNonceStore();
+
+    const result = await verifyRequestSignature(request, signed, {
+      now,
+      nonceStore,
+    });
+
+    expect(result).toMatchObject({ valid: true });
+    expect(nonceStore.claim).toHaveBeenCalledOnce();
+    expect(nonceStore.claim).toHaveBeenCalledWith(
+      signed.keyId,
+      request.nonce,
+      expect.any(Number),
+    );
+  });
+
+  it("rejects a signature that does not match the request", async () => {
+    const { signed } = await createSignedRequest();
+
+    const modifiedRequest = {
+      ...request,
+      body: '{"amount":"999"}',
+    };
+
+    const result = await verifyRequestSignature(
+      modifiedRequest,
+      signed,
+      {
+        now,
+        nonceStore: createNonceStore(),
+      },
+    );
+
+    expect(result).toMatchObject({ valid: false });
+  });
+
+  it("rejects a signature from a different public key", async () => {
+    const { signed } = await createSignedRequest();
+
+    const otherKeypair = Keypair.random();
+
+    const result = await verifyRequestSignature(
+      request,
+      {
+        ...signed,
+        keyId: otherKeypair.publicKey(),
+      },
+      {
+        now,
+        nonceStore: createNonceStore(),
+      },
+    );
+
+    expect(result).toMatchObject({ valid: false });
+  });
+
+  it("rejects an unsupported signature algorithm", async () => {
+    const { signed } = await createSignedRequest();
+
+    const result = await verifyRequestSignature(
+      request,
+      {
+        ...signed,
+        algorithm: "unsupported-algorithm",
+      },
+      {
+        now,
+        nonceStore: createNonceStore(),
+      },
+    );
+
+    expect(result).toMatchObject({ valid: false });
+  });
+
+  it("rejects an expired request", async () => {
+    const expiredRequest = {
+      ...request,
+      timestamp: new Date(now - 300_001).toISOString(),
+    };
+
+    const { signed } = await createSignedRequest(expiredRequest);
+
+    const nonceStore = createNonceStore();
+
+    const result = await verifyRequestSignature(
+      expiredRequest,
+      signed,
+      {
+        now,
+        maxAgeMs: 300_000,
+        nonceStore,
+      },
+    );
+
+    expect(result).toMatchObject({ valid: false });
+    expect(nonceStore.claim).not.toHaveBeenCalled();
+  });
+
+  it("rejects a request timestamp too far in the future", async () => {
+    const futureRequest = {
+      ...request,
+      timestamp: new Date(now + 60_001).toISOString(),
+    };
+
+    const { signed } = await createSignedRequest(futureRequest);
+
+    const nonceStore = createNonceStore();
+
+    const result = await verifyRequestSignature(
+      futureRequest,
+      signed,
+      {
+        now,
+        maxFutureSkewMs: 60_000,
+        nonceStore,
+      },
+    );
+
+    expect(result).toMatchObject({ valid: false });
+    expect(nonceStore.claim).not.toHaveBeenCalled();
+  });
+
+  it("accepts a request exactly on the configured age boundary", async () => {
+    const boundaryRequest = {
+      ...request,
+      timestamp: new Date(now - 300_000).toISOString(),
+    };
+
+    const { signed } = await createSignedRequest(boundaryRequest);
+
+    const result = await verifyRequestSignature(
+      boundaryRequest,
+      signed,
+      {
+        now,
+        maxAgeMs: 300_000,
+        nonceStore: createNonceStore(),
+      },
+    );
+
+    expect(result).toMatchObject({ valid: true });
+  });
+
+  it("accepts a request exactly on the configured future-skew boundary", async () => {
+    const boundaryRequest = {
+      ...request,
+      timestamp: new Date(now + 60_000).toISOString(),
+    };
+
+    const { signed } = await createSignedRequest(boundaryRequest);
+
+    const result = await verifyRequestSignature(
+      boundaryRequest,
+      signed,
+      {
+        now,
+        maxFutureSkewMs: 60_000,
+        nonceStore: createNonceStore(),
+      },
+    );
+
+    expect(result).toMatchObject({ valid: true });
+  });
+
+  it("rejects malformed timestamps", async () => {
+    const malformedRequest = {
+      ...request,
+      timestamp: "not-a-timestamp",
+    };
+
+    const nonceStore = createNonceStore();
+
+    const result = await verifyRequestSignature(
+      malformedRequest,
+      signature,
+      {
+        now,
+        nonceStore,
+      },
+    );
+
+    expect(result).toMatchObject({ valid: false });
+    expect(nonceStore.claim).not.toHaveBeenCalled();
+  });
+
+  it("rejects a reused nonce", async () => {
+    const { signed } = await createSignedRequest();
+    const nonceStore = createNonceStore();
+
+    const options = { now, nonceStore };
+
+    const first = await verifyRequestSignature(request, signed, options);
+    const second = await verifyRequestSignature(request, signed, options);
+
+    expect(first).toMatchObject({ valid: true });
+    expect(second).toMatchObject({ valid: false });
+    expect(nonceStore.claim).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not claim a nonce when signature verification fails", async () => {
+    const { signed } = await createSignedRequest();
+
+    const invalidSignature = {
+      ...signed,
+      signature: new Uint8Array(64),
+    };
+
+    const nonceStore = createNonceStore();
+
+    const result = await verifyRequestSignature(
+      request,
+      invalidSignature,
+      {
+        now,
+        nonceStore,
+      },
+    );
+
+    expect(result).toMatchObject({ valid: false });
+    expect(nonceStore.claim).not.toHaveBeenCalled();
+  });
+
+  it("allows only one concurrent verification to claim the same nonce", async () => {
+    const { signed } = await createSignedRequest();
+    const nonceStore = createNonceStore();
+
+    const options = { now, nonceStore };
+
+    const results = await Promise.all([
+      verifyRequestSignature(request, signed, options),
+      verifyRequestSignature(request, signed, options),
+    ]);
+
+    expect(results.filter((result) => result.valid)).toHaveLength(1);
+    expect(results.filter((result) => !result.valid)).toHaveLength(1);
+  });
+
+  it("does not depend on Node Buffer when verifying", async () => {
+    const { signed } = await createSignedRequest();
+
+    vi.stubGlobal("Buffer", undefined);
+
+    try {
+      const result = await verifyRequestSignature(
+        request,
+        signed,
+        {
+          now,
+          nonceStore: createNonceStore(),
+        },
+      );
+
+      expect(result).toMatchObject({ valid: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
