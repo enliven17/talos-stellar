@@ -700,7 +700,11 @@ mod tests {
             // Returns Some(0) …
             assert_eq!(remaining_seconds(&env, 1), Some(0));
             // … but the raw record is untouched — paused is still true.
-            let raw = get_pause_status(&env, 1).expect("record must still exist");
+            let raw = env
+                .storage()
+                .persistent()
+                .get::<_, PauseStatus>(&PauseDataKey::PauseStatus(1))
+                .expect("record must still exist");
             assert!(raw.paused, "remaining_seconds must not write storage");
         });
     }
