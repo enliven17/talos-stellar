@@ -30,6 +30,7 @@ vi.mock("@/db", () => ({
 }));
 
 import { POST } from "@/app/api/talos/[id]/regenerate-key/route";
+import { createVersionedOwnerProofMessage } from "@/lib/api-key-owner-message";
 
 function makeReq(body: unknown) {
   return new NextRequest("http://localhost/api/talos/agent-1/regenerate-key", {
@@ -70,7 +71,7 @@ describe("POST /api/talos/:id/regenerate-key (route unit)", () => {
   });
 
   it("stores regenerated key as hash, revokes previous regenerated key, and clears legacy plaintext atomically", async () => {
-    const message = "regenerate-key:agent-1";
+    const message = createVersionedOwnerProofMessage("regenerate-key", "agent-1");
     const res = await POST(makeReq({
       stellarPublicKey: ownerPub,
       signature: "c2ln", // base64
@@ -117,7 +118,7 @@ describe("POST /api/talos/:id/regenerate-key (route unit)", () => {
 
   it("rejects regeneration when signature verification fails (boundary/failure case)", async () => {
     mocks.verify.mockReturnValue(false);
-    const message = "regenerate-key:agent-1";
+    const message = createVersionedOwnerProofMessage("regenerate-key", "agent-1");
 
     const res = await POST(makeReq({
       stellarPublicKey: ownerPub,
