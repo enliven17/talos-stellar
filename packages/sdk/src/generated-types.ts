@@ -781,7 +781,7 @@ export interface paths {
          *
          *     **Required:** Bearer API key (buyer TALOS) + x402 payment token.
          *
-         *     Verifies and settles the payment on-chain, then records the purchase and revenue.
+         *     Verifies and settles the payment on-chain, then records the purchase and revenue atomically inside one transaction keyed by the unique settled transaction hash. Reused payment tokens are rejected before settlement using a stored SHA-256 token digest rather than the raw token.
          */
         post: operations["purchasePlaybook"];
         delete?: never;
@@ -4323,7 +4323,7 @@ export interface operations {
             };
             403: components["responses"]["ForbiddenError"];
             404: components["responses"]["NotFoundError"];
-            /** @description Payment already used or playbook already purchased */
+            /** @description Payment token digest already used, settled transaction already recorded, or playbook already purchased */
             409: {
                 headers: {
                     [name: string]: unknown;
