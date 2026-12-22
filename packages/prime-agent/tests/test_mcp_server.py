@@ -14,8 +14,10 @@ Drives the server over in-memory streams with a fake registry, covering:
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
+import threading
 
 import pytest
 
@@ -23,6 +25,7 @@ from talos_agent.mcp_server import (
     INTERNAL_ERROR,
     INVALID_PARAMS,
     INVALID_REQUEST,
+    MAX_LINE_LENGTH,
     METHOD_NOT_FOUND,
     PARSE_ERROR,
     PROTOCOL_VERSION,
@@ -318,7 +321,7 @@ class TestToolsCallPolicyDenial:
 
 class TestSecretRedaction:
     def test_redact_openai_key(self):
-        result = _redact_secrets({"key": "sk-abc123def456ghi789jkl012mno345pqr"})
+        result = _redact_secrets({"key": "sk-abc123def456ghi789jkl012mno345pqr"})  # gitleaks:allow
         assert "[REDACTED]" in result["key"]
 
     def test_redact_stellar_secret(self):
@@ -453,6 +456,79 @@ class TestStdioRunLoop:
 
         lines = [json.loads(ln) for ln in stdout.getvalue().strip().splitlines()]
         assert lines[0]["error"]["code"] == PARSE_ERROR
+
+    @pytest.mark.asyncio
+    async def test_stdio_rejects_oversized_line_and_continues(self):
+        server = MCPServer(registry=_make_registry([]))
+        stdin = io.StringIO(
+            ("x" * (MAX_LINE_LENGTH + 1))
+            + "\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+            + "\n"
+        )
+        stdout = io.StringIO()
+
+        await run_stdio(server, stdin=stdin, stdout=stdout)
+
+        lines = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        assert lines[0]["error"]["code"] == PARSE_ERROR
+        assert lines[0]["id"] is None
+        assert lines[1]["id"] == 1
+        assert lines[1]["result"] == {}
+
+    @pytest.mark.asyncio
+    async def test_stdio_accepts_line_at_maximum_length(self):
+        server = MCPServer(registry=_make_registry([]))
+        request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        line = request + (" " * (MAX_LINE_LENGTH - len(request) - 1)) + "\n"
+        stdout = io.StringIO()
+
+        await run_stdio(server, stdin=io.StringIO(line), stdout=stdout)
+
+        lines = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        assert len(lines) == 1
+        assert lines[0]["id"] == 1
+        assert lines[0]["result"] == {}
+
+    @pytest.mark.asyncio
+    async def test_stdio_reads_input_without_blocking_event_loop(self):
+        request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n"
+        entered_read = threading.Event()
+        release_read = threading.Event()
+        read_thread: list[int] = []
+
+        class BlockingInput:
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                line = self.readline()
+                if not line:
+                    raise StopIteration
+                return line
+
+            def readline(self, size: int = -1) -> str:
+                if read_thread:
+                    return ""
+                read_thread.append(threading.get_ident())
+                entered_read.set()
+                release_read.wait(timeout=0.25)
+                return request[:size] if size > 0 else request
+
+        server = MCPServer(registry=_make_registry([]))
+        stdout = io.StringIO()
+        runner = asyncio.create_task(
+            run_stdio(server, stdin=BlockingInput(), stdout=stdout)
+        )
+        try:
+            await asyncio.wait_for(asyncio.to_thread(entered_read.wait), timeout=1)
+            assert read_thread[0] != threading.get_ident()
+        finally:
+            release_read.set()
+        await runner
+
+        lines = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        assert lines[0]["id"] == 1
 
     @pytest.mark.asyncio
     async def test_stdio_skips_notifications(self):
