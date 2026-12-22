@@ -183,6 +183,16 @@ class TestCommercePurchaseFlow:
     @pytest.mark.asyncio
     async def test_purchase_service_budget_exceeded(self, mock_commerce_env: dict):
         """purchase_service rejects purchase if GTM budget exhausted."""
+        # The unit-based reservation is the budget gate, so it runs on the quote.
+        mock_commerce_env["api"].get_service = AsyncMock(
+            return_value=Response(
+                402,
+                json={
+                    "price": 5.0,
+                    "payee": "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX",
+                },
+            )
+        )
         # Set up DB to show high spending
         mock_commerce_env["db"].get_spending_period = MagicMock(
             return_value=200.0  # Already spent full budget
