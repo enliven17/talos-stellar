@@ -8,8 +8,17 @@
  *   Mainnet: https://channels.openzeppelin.com/x402
  */
 
+import { createHash } from "node:crypto";
 import { Keypair, Transaction, TransactionBuilder, type xdr } from "@stellar/stellar-sdk";
 import { USDC_ISSUER } from "./stellar-config";
+
+/**
+ * Compute a deterministic SHA-256 hex digest of a raw x402 payment token.
+ * Used for replay detection without storing or comparing raw payment tokens.
+ */
+export function hashX402PaymentToken(paymentToken: string): string {
+  return createHash("sha256").update(paymentToken, "utf8").digest("hex");
+}
 
 const X402_FACILITATOR_URL =
   process.env.X402_FACILITATOR_URL ??

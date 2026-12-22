@@ -308,4 +308,22 @@ test("doctor --json emits parseable JSON and keeps its exit code in sync", () =>
     typeof finding.expected === "string" &&
     (finding.observed === null || typeof finding.observed === "string"),
   ));
+  const codeowners = report.findings.find((finding) => finding.id === "codeowners");
+  assert.ok(codeowners, "doctor CLI includes the CODEOWNERS pattern check");
+  assert.equal(codeowners.ok, true);
+  assert.match(codeowners.observed, /matched/);
+});
+
+test("adds a stable required finding when tracked source syntax fails", () => {
+  const report = diagnose({ run: tools(healthyTools), nodeVersion: "v22.1.0", platform: "linux",
+    syntaxCheck: () => ({ exitCode: 1, filesChecked: 12,
+      errors: [{ file: "web/src/example.ts", line: 7, column: 3, message: "Unexpected token" }],
+    }),
+  });
+  const finding = report.results.find((result) => result.id === "tracked_syntax");
+  assert.equal(report.exitCode, 1);
+  assert.equal(finding.ok, false);
+  assert.equal(finding.code, "syntax_errors");
+  assert.equal(finding.expected, "all tracked TS/TSX/JS/MJS/Python files parse");
+  assert.match(finding.message, /web\/src\/example\.ts:7:3/);
 });

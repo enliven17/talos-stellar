@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from talos_agent.security.ssrf import (
     BlockedURLError,
     assert_public_url,
+    _is_blocked_ip,
     is_public_url,
 )
 
@@ -131,6 +132,47 @@ class TestIPRangeBlocking:
 # ══════════════════════════════════════════════════════════════════════════════
 # Public URLs pass through
 # ══════════════════════════════════════════════════════════════════════════════
+
+class TestEmbeddedIPv4Blocking:
+    """IPv4-mapped, 6to4, and NAT64 addresses must honor IPv4 restrictions."""
+
+    @pytest.mark.parametrize(
+        "address,blocked",
+        [
+            ("::ffff:127.0.0.1", True),
+            ("::ffff:8.8.8.8", False),
+            ("2002:7f00:1::", True),  # 127.0.0.1 via 6to4
+            ("2002:0808:0808::", False),
+            ("64:ff9b::7f00:1", True),  # 127.0.0.1 via well-known NAT64
+            ("64:ff9b::808:808", False),
+            ("2002:6440::", True),  # 100.64.0.0 via 6to4 (CGNAT)
+            ("2002:643f:ffff::", False),  # immediately outside CGNAT
+            ("64:ff9b::a9fe:a9fe", True),  # 169.254.169.254 metadata
+        ],
+    )
+    def test_embedded_ipv4_literal(self, address: str, blocked: bool):
+        assert _is_blocked_ip(address) is blocked
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "resolved_ip",
+        [
+            "::ffff:127.0.0.1",
+            "2002:7f00:1::",
+            "64:ff9b::a9fe:a9fe",
+        ],
+    )
+    async def test_dns_resolved_embedded_ipv4_is_blocked(self, resolved_ip: str):
+        with patch(
+            "talos_agent.security.ssrf.socket.getaddrinfo",
+            side_effect=_make_getaddrinfo_mock(resolved_ip),
+        ):
+            allowed, reason = await is_public_url("https://embedded.example.com/")
+
+        assert not allowed
+        assert reason is not None
+
+
 
 class TestPublicURLsAllowed:
     """Legitimate public URLs must be allowed."""

@@ -114,11 +114,12 @@ Event types without a declared schema dispatch exactly as before
 
 ## Retry & deduplication
 
-One retry class: full-jitter exponential backoff, 1s base, 5 min cap
+One retry class: full-jitter exponential backoff, 1s base, 5 min cap, with a
+250ms minimum delay floor (never retry immediately)
 (`src/lib/outbox/retry.ts`), up to `maxAttempts` (default
 `OUTBOX_DEFAULT_MAX_ATTEMPTS`, 8), then `dead_letter`.
 
-Retry delays are clamped to a bounded non-negative duration (`[0, 5 min]`) and
+Computed retry delays are clamped to a bounded duration (`[250ms, 5 min]`) and
 scheduled in Postgres as a relative interval (`now() + interval`) rather than
 from the application host's wall clock (`Date.now()`). `dispatchOnce()` also
 tracks an in-process monotonic cooldown (`performance.now()`, overridable via
@@ -140,6 +141,11 @@ logical mutation (e.g. a route already guarded by its own idempotency key).
 `/api/admin/outbox`.
 
 ## Configuration
+
+Integer-valued variables are parsed strictly as positive integers. A value such as
+`10abc`, `1e3`, `0`, or a negative number is treated as malformed: the system
+falls back to the documented default and logs a warning that never includes the
+raw environment value.
 
 | Variable | Default | Meaning |
 |---|---|---|

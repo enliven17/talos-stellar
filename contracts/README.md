@@ -27,6 +27,7 @@ See [EVENTS.md](./EVENTS.md) for the full contract event indexing specification.
   - **Version negotiation** (`supports_version(maj, min, patch)`)
   - **Capability catalogue** (`interface_features()` returns `Vec<Symbol>`)
   - **Deprecation telemetry** (`dep_path` event emitted before panic when timelock is enabled)
+  - **Asset allowlist** (`add_asset_to_allowlist` / `remove_asset_from_allowlist` / `is_asset_allowed` / `migrate_allowlist_entries`): stored in persistent storage with automatic TTL extension (with backward-compatible fallback and migration for legacy instance-storage entries)
   - Events: `tls_crt`, `tls_crt2`, `pat_upd`, `fee_chg`, `adm_prp`, `adm_acc`, `adm_cnl`, `tl_sch`, `tl_exec`, `tl_cnl`, `tl_cfg`, `dep_path`, `tls_paus`, `tls_resu`
 
 ### 2. TalosNameService
@@ -92,7 +93,7 @@ See [EVENTS.md](./EVENTS.md) for the full contract event indexing specification.
   - `vote(voter, proposal_id, choice)`: Cast an `Approve` or `Reject` vote weighted by snapshot balance (voter auth; rejects double voting, zero balance, or ended voting period).
   - `finalize_proposal(proposal_id)`: Finalize status to `Approved` or `Rejected` after voting period ends (permissionless).
   - `execute_proposal(proposal_id)`: Mark an approved proposal as `Executed` (permissionless). When an execution timelock is configured, a proposal that carries an action must first be queued and can execute only in `[eta, eta + grace_period]`.
-  - `set_execution_timelock(admin, config: TimelockConfig)` / `remove_execution_timelock(admin)` / `get_execution_timelock() -> Option<TimelockConfig>`: Opt-in execution delay for proposals that carry an action (admin auth; `min_delay` must be `1..=2_592_000` seconds, `grace_period > 0`). New settings apply to proposals queued afterwards.
+  - `set_execution_timelock(admin, config: TimelockConfig)` / `remove_execution_timelock(admin)` / `get_execution_timelock() -> Option<TimelockConfig>`: Opt-in execution delay for proposals that carry an action (admin auth; `min_delay` must be `1..=2_592_000` seconds, `grace_period` must be `1..=2_592_000` seconds). New settings apply to proposals queued afterwards.
   - `queue_proposal(proposal_id) -> QueuedActionRecord`: Queue an `Approved` proposal that carries an action behind the timelock (permissionless). Writes an immutable record `{ action_digest, queued_at, eta, grace_period }` and moves the proposal to `Queued`.
   - `cancel_queued_proposal(admin, proposal_id) -> CancellationRecord`: Cancel a `Queued` proposal during its delay (admin auth; only while `now < eta`, rejected with `Cancellation window closed` from the ETA on; not blocked by a governance pause). Writes an immutable record `{ cancelled_by, cancelled_at, eta }`, keeps the queue record, and moves the proposal to `Cancelled`. The proposer's `cancel_proposal` is unchanged (active proposals with no votes only).
   - `get_queued_action(proposal_id) -> Option<QueuedActionRecord>` / `get_queue_cancellation(proposal_id) -> Option<CancellationRecord>`: The retained, verifiable record of queued and cancelled intent.
@@ -1050,10 +1051,10 @@ cargo test -p talos-name-service
 
 | Entry-point | Auth | Description |
 |-------------|------|-------------|
-| `schedule_action(action, delay)` | Admin (`ProtocolWallet`) | Queues an `AdminAction` with `eta = now + delay`. `delay` must be ≥ `min_delay`. Returns `proposal_id`. |
+| `schedule_action(action, delay)` | Admin (`ProtocolWallet`) | Queues an `AdminAction` with `eta = now + delay`. `delay` must be ≥ `min_delay` and ≤ 30 days. Returns `proposal_id`. |
 | `execute_action(proposal_id)` | None (permissionless) | Executes a `Scheduled` proposal once `now ≥ eta` and `now ≤ eta + grace_period`. |
 | `cancel_action(proposal_id)` | Admin (`ProtocolWallet`) | Marks a `Scheduled` proposal as `Cancelled`. |
-| `set_timelock_config(min_delay, grace_period)` | Admin (`ProtocolWallet`) | Updates timelock parameters. `min_delay` ≤ 30 days; `grace_period` > 0. |
+| `set_timelock_config(min_delay, grace_period)` | Admin (`ProtocolWallet`) | Updates timelock parameters. `min_delay` ≤ 30 days; `grace_period` must be > 0 and ≤ 30 days. |
 | `get_timelock_config()` | None | Returns current `TimelockConfig`. |
 | `get_timelock_proposal(proposal_id)` | None | Returns `Option<TimelockProposal>` by ID. |
 
@@ -1068,10 +1069,10 @@ cargo test -p talos-name-service
 
 | Entry-point | Auth | Description |
 |-------------|------|-------------|
-| `schedule_action(action, delay)` | Admin | Queues an `AdminAction`. Returns `proposal_id`. |
+| `schedule_action(action, delay)` | Admin | Queues an `AdminAction`. `delay` must be ≥ `min_delay` and ≤ 30 days. Returns `proposal_id`. |
 | `execute_action(proposal_id)` | None (permissionless) | Executes after ETA, within grace window. |
 | `cancel_action(proposal_id)` | Admin | Cancels a pending proposal. |
-| `set_timelock_config(min_delay, grace_period)` | Admin | Updates timelock parameters. |
+| `set_timelock_config(min_delay, grace_period)` | Admin | Updates timelock parameters. `min_delay` ≤ 30 days; `grace_period` must be > 0 and ≤ 30 days. |
 | `get_timelock_config()` | None | Returns current `TimelockConfig`. |
 | `get_timelock_proposal(proposal_id)` | None | Returns `Option<TimelockProposal>` by ID. |
 | `set_admin(new_admin)` | Admin (or open on first call) | Sets/transfers the admin role. Blocked when `min_delay > 0` — use `schedule_action(SetAdmin(...))`. |
@@ -1089,7 +1090,8 @@ cargo test -p talos-name-service
 | Parameter | Default | Maximum | Notes |
 |-----------|---------|---------|-------|
 | `min_delay` | `0` (disabled) | `2,592,000` (30 days) | Minimum number of seconds between scheduling and execution |
-| `grace_period` | `604,800` (7 days) | None | Window after ETA during which execution is valid. Must be > 0. |
+| `grace_period` | `604,800` (7 days) | `2,592,000` (30 days) | Window after ETA during which execution is valid. Must be > 0. |
+| `delay` (per proposal) | n/a | `2,592,000` (30 days) | Seconds between scheduling and ETA. Must also be ≥ `min_delay`. |
 
 ### Proposal storage
 

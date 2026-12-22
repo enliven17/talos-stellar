@@ -1,7 +1,10 @@
 #!/usr/bin/env node
-
 import { spawnSync } from "node:child_process";
-import { pathToFileURL } from "node:url";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { codeownersFinding } from "./check-codeowners-patterns.mjs";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 const MINIMUMS = {
   node: [20, 0, 0],
@@ -181,7 +184,22 @@ function probedVersionResult(name, probed, minimum, hint, id) {
   return versionResult(name, probed.output, minimum, hint, id);
 }
 
-export function diagnose({ run = runCommand, platform = process.platform, nodeVersion = process.version } = {}) {
+function runTrackedSyntaxCheck() {
+  const checker = fileURLToPath(new URL("./check-tracked-syntax.mjs", import.meta.url));
+  const result = spawnSync(process.execPath, [checker, "--json"], {
+    cwd: process.cwd(),
+    encoding: "utf8",
+    maxBuffer: 10 * 1024 * 1024,
+    windowsHide: true,
+  });
+  if (result.error || result.status === 2) {
+    return { exitCode: 2, filesChecked: 0, errors: [{ file: "<syntax-checker>", line: 1, column: 1, message: "The tracked-source syntax checker could not run." }] };
+  }
+  try { return JSON.parse(result.stdout); }
+  catch { return { exitCode: 2, filesChecked: 0, errors: [{ file: "<syntax-checker>", line: 1, column: 1, message: "The tracked-source syntax checker returned invalid output." }] }; }
+}
+
+export function diagnose({ run = runCommand, platform = process.platform, nodeVersion = process.version, syntaxCheck } = {}) {
   const results = [];
   results.push(versionResult("Node.js", nodeVersion, MINIMUMS.node, INSTALL_HINTS.node, "node"));
 
@@ -255,6 +273,28 @@ export function diagnose({ run = runCommand, platform = process.platform, nodeVe
     optional: true,
   }));
 
+  const syntaxReport = syntaxCheck ? syntaxCheck() : run === runCommand
+    ? runTrackedSyntaxCheck()
+    : { exitCode: 0, filesChecked: 0, errors: [] };
+  const syntaxErrors = Array.isArray(syntaxReport.errors) ? syntaxReport.errors : [];
+  const syntaxOk = syntaxReport.exitCode === 0;
+  const syntaxLocations = syntaxErrors.slice(0, 5).map((error) =>
+    error.file + ":" + (error.line ?? 1) + ":" + (error.column ?? 1),
+  ).join(", ");
+  results.push({
+    id: "tracked_syntax",
+    name: "Tracked source syntax",
+    ok: syntaxOk,
+    severity: syntaxOk ? "info" : "error",
+    code: syntaxOk ? "ok" : syntaxReport.exitCode === 2 ? "checker_error" : "syntax_errors",
+    expected: "all tracked TS/TSX/JS/MJS/Python files parse",
+    observed: (syntaxReport.filesChecked ?? 0) + " files checked; " + syntaxErrors.length + " errors",
+    message: syntaxOk
+      ? "tracked source syntax (" + (syntaxReport.filesChecked ?? 0) + " files)"
+      : syntaxReport.exitCode === 2 ? "Tracked-source syntax checker could not complete."
+        : "Syntax errors in tracked source: " + (syntaxLocations || "see syntax:check output"),
+  });
+
   const failedRequired = results.some((result) => !result.ok && !result.optional);
   return { results, exitCode: failedRequired ? 1 : 0 };
 }
@@ -273,7 +313,12 @@ export function formatJsonReport({ results, exitCode }) {
 }
 
 function main(args = process.argv.slice(2)) {
-  const report = diagnose();
+  const base = diagnose();
+  const report = {
+    ...base,
+    results: [...base.results, codeownersFinding({ root: REPO_ROOT })],
+  };
+  report.exitCode = report.results.some((result) => !result.ok && !result.optional) ? 1 : 0;
   console.log(args.includes("--json") ? formatJsonReport(report) : formatReport(report));
   process.exitCode = report.exitCode;
 }

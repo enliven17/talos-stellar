@@ -2571,6 +2571,65 @@ mod tests {
         assert!(result.is_err(), "min_delay above MAX must be rejected");
     }
 
+    /// Timelock grace_period at the maximum allowed value must be accepted.
+    #[test]
+    fn ns_set_timelock_config_at_max_grace_period_is_accepted() {
+        let (env, _registry_contract, contract_id, admin, _registry_client, client) = setup();
+
+        client
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "set_timelock_config",
+                    args: (3600u64, 2_592_000u64).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .set_timelock_config(&3600, &2_592_000);
+
+        assert_eq!(client.get_timelock_config().grace_period, 2_592_000);
+    }
+
+    /// Timelock grace_period above the maximum must be rejected.
+    #[test]
+    fn ns_set_timelock_config_above_max_grace_period_is_rejected() {
+        let (env, _registry_contract, contract_id, admin, _registry_client, client) = setup();
+
+        let result = client
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "set_timelock_config",
+                    args: (3600u64, 2_592_001u64).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_set_timelock_config(&3600, &2_592_001);
+        assert!(result.is_err(), "grace_period above MAX must be rejected");
+    }
+
+    /// Scheduling an action with delay above the maximum must be rejected.
+    #[test]
+    fn ns_schedule_action_above_max_delay_is_rejected() {
+        let (env, _registry_contract, contract_id, admin, _registry_client, client) = setup();
+
+        let action = AdminAction::SetRegistryContract(Address::generate(&env));
+        let result = client
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &MockAuthInvoke {
+                    contract: &contract_id,
+                    fn_name: "schedule_action",
+                    args: (action.clone(), 2_592_001u64).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_schedule_action(&action, &2_592_001);
+        assert!(result.is_err(), "delay above MAX must be rejected");
+    }
+
     // --- Retry scenarios ---
 
     /// Executing an already-cancelled proposal must fail.
