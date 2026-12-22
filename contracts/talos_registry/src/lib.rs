@@ -1308,7 +1308,6 @@ impl TalosRegistry {
             .persistent()
             .get(&DataKey::ProtocolWallet)
             .expect("Contract not initialized");
-        admin.require_auth();
         crate::allowlist::AssetAllowlist::add(&e, &admin, &asset);
         emit_allowlist_added(&e, asset, admin);
     }
@@ -1320,9 +1319,23 @@ impl TalosRegistry {
             .persistent()
             .get(&DataKey::ProtocolWallet)
             .expect("Contract not initialized");
-        admin.require_auth();
         crate::allowlist::AssetAllowlist::remove(&e, &admin, &asset);
         emit_allowlist_removed(&e, asset, admin);
+    }
+
+    /// Migrate legacy instance-storage allowlist entries for `assets` into
+    /// persistent storage with TTL extension and remove the instance entries.
+    ///
+    /// Idempotent: assets not present in instance storage are skipped.
+    /// Returns the number of legacy instance entries migrated.
+    pub fn migrate_allowlist_entries(e: Env, assets: Vec<Address>) -> u32 {
+        let admin: Address = e
+            .storage()
+            .persistent()
+            .get(&DataKey::ProtocolWallet)
+            .expect("Contract not initialized");
+        admin.require_auth();
+        migrations::migrate_allowlist_entries(&e, &assets)
     }
 
     // ── Storage TTL Management ───────────────────────────────────
