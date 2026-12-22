@@ -65,6 +65,11 @@ See [`talos_registry`](../talos_registry/src/lib.rs) (`schema_version`,
   simulates migrating to an explicit target version, predicting step counts and
   rejections. Contracts use `is_step_within_target(step_to, target_version)`
   to safely gate intermediate migration steps.
+- **Read-only status.** `migration_status(e)` returns a `MigrationStatus`
+  with the stored schema `version` (`0` when uninitialized), whether the
+  migration lock is held (`locked`), and the `pending_step` target version
+  recorded by `begin_migration` (`None` when no migration is in progress). It
+  never writes storage, takes the lock, appends history or emits events.
 
 ## Adding a migration step to a contract
 
