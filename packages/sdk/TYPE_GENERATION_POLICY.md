@@ -18,6 +18,7 @@ pnpm generate:types
 ```
 
 This command runs:
+
 ```bash
 npx openapi-typescript "../web/tests/fixtures/openapi.snapshot.json" -o "src/generated-types.ts"
 ```
@@ -34,6 +35,7 @@ Generated types are **committed to the repository**. This is intentional because
 ## When to Regenerate
 
 Regenerate types when:
+
 - The OpenAPI specification changes (`web/src/lib/openapi.ts`)
 - API endpoints are added, modified, or removed
 - Request/response schemas change
@@ -48,6 +50,7 @@ Regenerate types when:
 ## CI Enforcement
 
 The CI pipeline (`sdk-types-ci.yml`) automatically:
+
 1. Regenerates types from the current OpenAPI snapshot
 2. Compares them with the committed `generated-types.ts`
 3. Fails if there's a mismatch (indicating drift)
@@ -57,6 +60,7 @@ This prevents scenarios where the OpenAPI spec changes but types are not updated
 ## Hand-Written Types
 
 The hand-written types in `src/types.ts` are preserved and used by the client. The generated types (`src/generated-types.ts`) provide:
+
 - A complete reference for all API schemas
 - Compile-time validation that the OpenAPI spec is valid TypeScript
 - A fallback for future use if needed
@@ -80,3 +84,7 @@ console.log(GENERATED_TYPES_PROVENANCE);
 ```
 
 Update `src/provenance.ts` whenever the generation tool, version, or source path changes.
+
+CI provenance tests additionally require the runtime metadata to agree with `package.json`,
+with the `generate:types` source argument, and with the tracked OpenAPI snapshot file.
+A mismatch or missing snapshot fails the SDK test suite offline.

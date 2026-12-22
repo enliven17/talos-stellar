@@ -1,11 +1,5 @@
 import { randomUUID } from "crypto";
-
-function envInt(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (!raw) return fallback;
-  const n = parseInt(raw, 10);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
-}
+import { parsePositiveInt } from "../parse-positive-int";
 
 /**
  * Master switch. Defaults to disabled so rollout is opt-in: existing code
@@ -19,34 +13,34 @@ export const jobsConfig = {
   enabled: JOBS_ENABLED,
 
   /** How long a lease is held before it's eligible for reaping, in ms. */
-  leaseDurationMs: envInt("JOBS_LEASE_DURATION_MS", 30_000),
+  leaseDurationMs: parsePositiveInt("JOBS_LEASE_DURATION_MS", 30_000),
 
   /** Maximum duration a single lease extension request may add or set, in ms. */
-  maxLeaseExtensionMs: envInt("JOBS_MAX_LEASE_EXTENSION_MS", 3_600_000),
+  maxLeaseExtensionMs: parsePositiveInt("JOBS_MAX_LEASE_EXTENSION_MS", 3_600_000),
 
   /** Maximum absolute future horizon a lease may be extended to from `now`, in ms. */
-  maxLeaseHorizonMs: envInt("JOBS_MAX_LEASE_HORIZON_MS", 86_400_000),
+  maxLeaseHorizonMs: parsePositiveInt("JOBS_MAX_LEASE_HORIZON_MS", 86_400_000),
 
   /** How often a running handler should be expected to heartbeat, in ms. */
-  heartbeatIntervalMs: envInt("JOBS_HEARTBEAT_INTERVAL_MS", 10_000),
+  heartbeatIntervalMs: parsePositiveInt("JOBS_HEARTBEAT_INTERVAL_MS", 10_000),
 
   /** Max jobs claimed per runOnce() batch. */
-  batchSize: envInt("JOBS_BATCH_SIZE", 10),
+  batchSize: parsePositiveInt("JOBS_BATCH_SIZE", 10),
 
   /** Default maxAttempts for newly enqueued jobs that don't specify one. */
-  defaultMaxAttempts: envInt("JOBS_DEFAULT_MAX_ATTEMPTS", 8),
+  defaultMaxAttempts: parsePositiveInt("JOBS_DEFAULT_MAX_ATTEMPTS", 8),
 
   /** Continuous-worker poll interval when the queue is empty, in ms. */
-  pollIntervalMs: envInt("JOBS_POLL_INTERVAL_MS", 2_000),
+  pollIntervalMs: parsePositiveInt("JOBS_POLL_INTERVAL_MS", 2_000),
 
   /** Grace period for in-flight jobs to finish during graceful shutdown, in ms. */
-  shutdownGraceMs: envInt("JOBS_SHUTDOWN_GRACE_MS", 10_000),
+  shutdownGraceMs: parsePositiveInt("JOBS_SHUTDOWN_GRACE_MS", 10_000),
 
   /** Maximum serialized byte size of a persisted job `result` payload before truncation to a bounded diagnostic. */
-  maxResultBytes: envInt("JOBS_MAX_RESULT_BYTES", 65_536),
+  maxResultBytes: parsePositiveInt("JOBS_MAX_RESULT_BYTES", 65_536),
 
   /** Maximum UTF-8 byte size of a persisted `lastError` diagnostic message before truncation. */
-  maxErrorBytes: envInt("JOBS_MAX_ERROR_BYTES", 500),
+  maxErrorBytes: parsePositiveInt("JOBS_MAX_ERROR_BYTES", 500),
 
   /** Identifies this process in leaseOwner / logs. Stable per process lifetime. */
   workerId: process.env.JOBS_WORKER_ID || `${process.pid}-${randomUUID().slice(0, 8)}`,
@@ -59,7 +53,7 @@ export const jobsConfig = {
    * most this many jobs per queue, bounding one queue's share of the batch so
    * slower queues are not starved by a high-volume one.
    */
-  fairBatchPerQueue: envInt("JOBS_FAIR_BATCH_PER_QUEUE", 0),
+  fairBatchPerQueue: parsePositiveInt("JOBS_FAIR_BATCH_PER_QUEUE", 0),
 
   /**
    * Maximum age a pending job may wait before being transitioned to
@@ -69,7 +63,7 @@ export const jobsConfig = {
    * When 0, expireAgedPendingJobs() is a no-op and pending jobs are
    * never expired by age alone — only by lease reaping or manual action.
    */
-  queueAgeDeadlineMs: envInt("JOBS_QUEUE_AGE_DEADLINE_MS", 0),
+  queueAgeDeadlineMs: parsePositiveInt("JOBS_QUEUE_AGE_DEADLINE_MS", 0),
 };
 
 /** Bearer token for /api/admin/jobs/* inspection endpoints. */

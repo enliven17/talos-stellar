@@ -31,6 +31,7 @@ from talos_agent.idempotency import (
     is_uuid_v4,
     validate_idempotency_key,
 )
+from talos_agent.response_bounds import MAX_REMOTE_ERROR_BODY_BYTES, bounded_error_body
 
 # ─── Key generation ───────────────────────────────────────────────────────────
 
@@ -155,8 +156,32 @@ class TestIdempotencyConflictError:
         )
         assert err.key == "test-key"
         assert err.path == "/api/talos/abc/jobs"
-        assert "test-key" in str(err)
+        assert "test-key" not in str(err)
+        assert "***" in str(err)
         assert "/api/talos/abc/jobs" in str(err)
+
+    def test_message_uses_bounded_redacted_body_and_preserves_raw_values(self):
+        raw_body = (
+            '{"error":"different payload","api_key":"live-secret"}'
+            + "x" * MAX_REMOTE_ERROR_BODY_BYTES
+        )
+        err = IdempotencyConflictError(
+            key="sensitive-idempotency-key",
+            path="/api/talos/abc/jobs",
+            body=raw_body,
+        )
+
+        safe_body = bounded_error_body(raw_body)
+        message = str(err)
+
+        assert err.key == "sensitive-idempotency-key"
+        assert err.body == raw_body
+        assert "sensitive-idempotency-key" not in message
+        assert "sens***-key" in message
+        assert safe_body in message
+        assert "live-secret" not in message
+        assert "[REDACTED]" in message
+        assert len(safe_body.encode("utf-8")) <= MAX_REMOTE_ERROR_BODY_BYTES
 
     def test_is_exception(self):
         err = IdempotencyConflictError(key="k", path="/p", body="b")
