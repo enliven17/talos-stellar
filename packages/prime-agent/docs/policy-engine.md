@@ -137,7 +137,8 @@ their explicit members, including `/`; `[[]` matches a literal `[`. Repeated
 `*` characters have the same behavior as `*` and do not match `/`. Empty,
 unclosed, or malformed character classes are rejected while policies are
 loaded; the agent will not silently ignore the invalid policy or fall back to
-built-in defaults.
+built-in defaults. Compiled glob patterns are reused from a bounded cache of
+up to 256 patterns.
 
 ### Field paths
 

@@ -1,7 +1,9 @@
 "use client";
 
+import { useId, useRef } from "react";
 import type React from "react";
 import type { TalosDetail } from "./types";
+import { useDialogA11y } from "./useDialogA11y";
 
 interface ServiceRequestModalProps {
   talos: TalosDetail;
@@ -22,7 +24,12 @@ interface ServiceRequestModalProps {
   onRetry?: () => void;
 }
 
-export function ServiceRequestModal({
+export function ServiceRequestModal(props: ServiceRequestModalProps) {
+  if (!props.talos.service) return null;
+  return <ServiceRequestDialog {...props} />;
+}
+
+function ServiceRequestDialog({
   talos,
   servicePayload,
   serviceStatus,
@@ -34,26 +41,41 @@ export function ServiceRequestModal({
   onClose,
   onRetry,
 }: ServiceRequestModalProps) {
-  if (!talos.service) return null;
-
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
   const closable = serviceStatus !== "paying";
+
+  useDialogA11y({ dialogRef, closable, onClose });
+
+  // Parent guarantees talos.service is defined.
+  const service = talos.service!;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center">
       <div
         className="absolute inset-0 bg-black/60"
+        aria-hidden="true"
         onClick={() => closable && onClose()}
       />
-      <div className="relative bg-background border border-border w-full max-w-md mx-4 p-0">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        className="relative bg-background border border-border w-full max-w-md mx-4 p-0 focus:outline-none"
+      >
         <div className="flex items-center justify-between px-6 py-4 border-b border-border">
-          <div className="text-xs text-accent tracking-wider">
+          <h2 id={titleId} className="text-xs text-accent tracking-wider font-normal">
             [REQUEST SERVICE]
-          </div>
+          </h2>
           <button
+            type="button"
             onClick={onClose}
+            aria-label="Close dialog"
             className="text-muted hover:text-foreground text-sm"
           >
-            &times;
+            <span aria-hidden="true">&times;</span>
           </button>
         </div>
 
@@ -100,18 +122,21 @@ export function ServiceRequestModal({
           <div className="px-6 py-6 space-y-5">
             <div>
               <div className="text-sm font-bold text-foreground">
-                {talos.service.name}
+                {service.name}
               </div>
-              {talos.service.description && (
+              {service.description && (
                 <p className="text-xs text-muted mt-1">
-                  {talos.service.description}
+                  {service.description}
                 </p>
               )}
             </div>
 
             {/* Inline error with retry guidance */}
             {serviceStatus === "error" && serviceError && (
-              <div className="bg-red-950/30 border border-red-800/50 p-4 space-y-3">
+              <div
+                role="alert"
+                className="bg-red-950/30 border border-red-800/50 p-4 space-y-3"
+              >
                 <div className="flex items-start gap-2">
                   <span className="text-red-400 text-xs font-bold shrink-0">[ERROR]</span>
                   <p className="text-xs text-red-300 leading-relaxed">{serviceError.message}</p>
@@ -154,7 +179,7 @@ export function ServiceRequestModal({
               <div className="flex justify-between text-xs">
                 <span className="text-muted">Service Price</span>
                 <span className="text-accent font-bold">
-                  {talos.service.price} {talos.service.currency}
+                  {service.price} {service.currency}
                 </span>
               </div>
               <div className="flex justify-between text-xs">
@@ -172,7 +197,7 @@ export function ServiceRequestModal({
             >
               {serviceStatus === "paying"
                 ? "Processing payment..."
-                : `Pay ${talos.service.price} USDC & Submit Job`}
+                : `Pay ${service.price} USDC & Submit Job`}
             </button>
 
             <p className="text-xs text-muted/50 text-center">

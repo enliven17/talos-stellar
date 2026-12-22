@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 
 class PolicyPatternError(ValueError):
@@ -19,6 +20,11 @@ def compile_glob(pattern: str) -> re.Pattern[str]:
     if not isinstance(pattern, str):
         raise PolicyPatternError("glob pattern must be a string")
 
+    return _compile_glob_cached(pattern)
+
+
+@lru_cache(maxsize=256)
+def _compile_glob_cached(pattern: str) -> re.Pattern[str]:
     parts: list[str] = []
     index = 0
     while index < len(pattern):

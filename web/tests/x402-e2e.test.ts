@@ -324,16 +324,22 @@ describe("POST /api/talos/:id/regenerate-key — Signature required", () => {
     expect(res.status).toBe(400);
   });
 
-  it("rejects with all fields but invalid signature", async () => {
+  it("rejects with a malformed owner-proof message (missing talos-owner-proof prefix)", async () => {
+    // The old bare format is no longer accepted; the route now requires the
+    // timestamped talos-owner-proof:v1 format.
+    const { Keypair: KP } = await import("@stellar/stellar-sdk");
+    const kp = KP.random();
+    const badMessage = `Regenerate key for ${sellerTalosId}`;
+    const sig = kp.sign(Buffer.from(badMessage, "utf-8")).toString("base64");
     const res = await api(`/api/talos/${sellerTalosId}/regenerate-key`, {
       method: "POST",
       body: JSON.stringify({
-        walletAddress: "0xCreator",
-        signature: "0xbadsig",
-        message: `Regenerate key for ${sellerTalosId}`,
+        stellarPublicKey: kp.publicKey(),
+        signature: sig,
+        message: badMessage,
       }),
     });
-    // Should fail at signature verification
-    expect(res.status).toBe(500); // ethers.verifyMessage will throw on invalid sig
+    // Owner-proof validation rejects the malformed message before hitting the DB
+    expect(res.status).toBe(400);
   });
 });

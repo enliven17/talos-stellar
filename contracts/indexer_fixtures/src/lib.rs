@@ -646,6 +646,61 @@ pub fn budget_gate_fixture(
     }
 }
 
+// ── StorageMigration typed event structs ───────────────────────────
+//
+// Mirrors the event shapes emitted by `contracts/storage_migration`.
+//
+// | Symbol    | Topics      | Data                                   |
+// |-----------|-------------|----------------------------------------|
+// | `sch_mig` | `(symbol,)` | `(from_version: u32, to_version: u32)` |
+// | `sch_rbk` | `(symbol,)` | `(from_version: u32, to_version: u32)` |
+// | `sch_abt` | `(symbol,)` | `(from_version: u32, to_version: u32)` |
+
+/// `sch_mig` — emitted when a schema migration completes successfully.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SchemaMigratedEvent {
+    /// Schema version before the migration.
+    pub from_version: u32,
+    /// Schema version after the migration.
+    pub to_version: u32,
+}
+
+/// `sch_rbk` — emitted when a schema migration is rolled back.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SchemaRolledBackEvent {
+    /// Schema version that was active before the rollback.
+    pub from_version: u32,
+    /// Schema version after the rollback.
+    pub to_version: u32,
+}
+
+/// `sch_abt` — emitted when an in-progress migration is aborted.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SchemaAbortedEvent {
+    /// Schema version at which the migration was attempted.
+    pub from_version: u32,
+    /// Target version that was aborted.
+    pub to_version: u32,
+}
+
+/// Construct a canonical `SchemaMigratedEvent` fixture for test assertions.
+pub fn schema_migrated_fixture(from_version: u32, to_version: u32) -> SchemaMigratedEvent {
+    SchemaMigratedEvent { from_version, to_version }
+}
+
+/// Construct a canonical `SchemaRolledBackEvent` fixture for test assertions.
+pub fn schema_rolled_back_fixture(from_version: u32, to_version: u32) -> SchemaRolledBackEvent {
+    SchemaRolledBackEvent { from_version, to_version }
+}
+
+/// Construct a canonical `SchemaAbortedEvent` fixture for test assertions.
+pub fn schema_aborted_fixture(from_version: u32, to_version: u32) -> SchemaAbortedEvent {
+    SchemaAbortedEvent { from_version, to_version }
+}
+
 // ── Round-trip tests ────────────────────────────────────────────────
 //
 // These tests exercise the full emit → capture → decode pipeline.
@@ -1963,5 +2018,138 @@ mod tests {
         let env = Env::default();
         let f = budget_gate_fixture(&env, "commit_epoch", 600_000, 100_000);
         assert_eq!(f.clone(), f);
+    }
+
+    // ── StorageMigration fixture tests (#1778) ───────────────────────
+
+    /// `schema_migrated_fixture` stores the correct from/to versions.
+    #[test]
+    fn fixture_schema_migrated_basic_fields() {
+        let f = schema_migrated_fixture(0, 1);
+        assert_eq!(f.from_version, 0);
+        assert_eq!(f.to_version, 1);
+    }
+
+    /// `schema_rolled_back_fixture` stores the correct from/to versions.
+    #[test]
+    fn fixture_schema_rolled_back_basic_fields() {
+        let f = schema_rolled_back_fixture(3, 2);
+        assert_eq!(f.from_version, 3);
+        assert_eq!(f.to_version, 2);
+    }
+
+    /// `schema_aborted_fixture` stores the correct from/to versions.
+    #[test]
+    fn fixture_schema_aborted_basic_fields() {
+        let f = schema_aborted_fixture(1, 2);
+        assert_eq!(f.from_version, 1);
+        assert_eq!(f.to_version, 2);
+    }
+
+    /// Fixture equality is reflexive for all three storage-migration events.
+    #[test]
+    fn fixture_storage_migration_equality_is_reflexive() {
+        assert_eq!(schema_migrated_fixture(0, 1).clone(),   schema_migrated_fixture(0, 1));
+        assert_eq!(schema_rolled_back_fixture(1, 0).clone(), schema_rolled_back_fixture(1, 0));
+        assert_eq!(schema_aborted_fixture(0, 1).clone(),    schema_aborted_fixture(0, 1));
+    }
+
+    /// Fixtures with different version pairs must not be equal.
+    #[test]
+    fn fixture_schema_migrated_distinct_versions_not_equal() {
+        assert_ne!(schema_migrated_fixture(0, 1), schema_migrated_fixture(1, 2));
+    }
+
+    /// Boundary: version 0 → 0 is a valid struct (initial / no-op state).
+    #[test]
+    fn fixture_schema_migrated_zero_boundary() {
+        let f = schema_migrated_fixture(0, 0);
+        assert_eq!(f.from_version, 0);
+        assert_eq!(f.to_version, 0);
+    }
+
+    /// Boundary: u32::MAX versions do not overflow the struct.
+    #[test]
+    fn fixture_schema_migrated_max_boundary() {
+        let f = schema_migrated_fixture(u32::MAX - 1, u32::MAX);
+        assert_eq!(f.from_version, u32::MAX - 1);
+        assert_eq!(f.to_version, u32::MAX);
+    }
+
+    /// `sch_mig` live round-trip: emit from storage_migration, decode into
+    /// `SchemaMigratedEvent`, assert against fixture.
+    #[test]
+    fn round_trip_sch_mig_matches_fixture() {
+        use soroban_sdk::Symbol;
+        use storage_migration::{begin_migration, complete_migration, initialize_schema};
+
+        #[soroban_sdk::contract]
+        struct MigContract;
+
+        let env = Env::default();
+        let cid = env.register_contract(None, MigContract);
+        env.as_contract(&cid, || {
+            initialize_schema(&env, 0);
+            begin_migration(&env, 0, 0, 1).unwrap();
+            complete_migration(&env, 0, 1);
+        });
+
+        let events = all_events(&env);
+        let (_, topics, data) = events
+            .iter()
+            .find(|(_, topics, _)| {
+                let sym: Symbol =
+                    TryFromVal::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+                sym == symbol_short!("sch_mig")
+            })
+            .expect("sch_mig event not emitted");
+
+        let sym: Symbol = TryFromVal::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+        let (from_ver, to_ver): (u32, u32) =
+            TryFromVal::try_from_val(&env, &data).unwrap();
+
+        let fixture = schema_migrated_fixture(from_ver, to_ver);
+        assert_eq!(sym, symbol_short!("sch_mig"));
+        assert_eq!(fixture.from_version, 0);
+        assert_eq!(fixture.to_version, 1);
+    }
+
+    /// `sch_rbk` live round-trip: emit from storage_migration, decode into
+    /// `SchemaRolledBackEvent`, assert against fixture.
+    #[test]
+    fn round_trip_sch_rbk_matches_fixture() {
+        use soroban_sdk::Symbol;
+        use storage_migration::{begin_migration, complete_migration, initialize_schema, rollback};
+
+        #[soroban_sdk::contract]
+        struct RbkContract;
+
+        let env = Env::default();
+        let cid = env.register_contract(None, RbkContract);
+        env.as_contract(&cid, || {
+            initialize_schema(&env, 0);
+            begin_migration(&env, 0, 0, 1).unwrap();
+            complete_migration(&env, 0, 1);
+            rollback(&env, 1, 0, 1).unwrap();
+        });
+
+        let events = all_events(&env);
+        let (_, topics, data) = events
+            .iter()
+            .find(|(_, topics, _)| {
+                let sym: Symbol =
+                    TryFromVal::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+                sym == symbol_short!("sch_rbk")
+            })
+            .expect("sch_rbk event not emitted");
+
+        let sym: Symbol = TryFromVal::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+        let (from_ver, to_ver): (u32, u32) =
+            TryFromVal::try_from_val(&env, &data).unwrap();
+
+        let fixture = schema_rolled_back_fixture(from_ver, to_ver);
+        assert_eq!(sym, symbol_short!("sch_rbk"));
+        assert_eq!(fixture.from_version, 1);
+        assert_eq!(fixture.to_version, 0);
     }
 }
