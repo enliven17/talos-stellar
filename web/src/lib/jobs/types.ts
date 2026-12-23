@@ -135,6 +135,10 @@ export interface JobContext<TPayload = unknown> {
   signal: AbortSignal;
 }
 
+/**
+ * A rejected handler may attach `retryAfterMs` to its Error. The queue uses
+ * that delay only for `rate_limited` jobs, clamped to the supported bounds.
+ */
 export type JobHandler<TPayload = unknown, TResult = unknown> = (
   ctx: JobContext<TPayload>,
 ) => Promise<TResult>;

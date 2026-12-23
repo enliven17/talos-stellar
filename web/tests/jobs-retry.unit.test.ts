@@ -1,5 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { backoffMs, decideRetry, MIN_RETRY_DELAY_MS } from "../src/lib/jobs/retry";
+import {
+  backoffMs,
+  decideRetry,
+  getRetryAfterMs,
+  MAX_RATE_LIMITED_RETRY_DELAY_MS,
+  MIN_RETRY_DELAY_MS,
+} from "../src/lib/jobs/retry";
 
 describe("jobs/retry — backoffMs", () => {
   it("grows exponentially with attempts for transient jobs", () => {
@@ -62,5 +68,46 @@ describe("jobs/retry — decideRetry", () => {
   it("retries rate_limited failures the same as transient (just slower backoff)", () => {
     const decision = decideRetry({ retryClass: "rate_limited", attempts: 1, maxAttempts: 10 }, () => 0.5);
     expect(decision.action).toBe("retry");
+  });
+
+  it("uses a valid handler hint for rate_limited jobs instead of jitter", () => {
+    expect(
+      decideRetry({ retryClass: "rate_limited", attempts: 1, maxAttempts: 10, retryAfterMs: 42_000 }, () => 0.5),
+    ).toEqual({ action: "retry", delayMs: 42_000 });
+  });
+
+  it("clamps handler hints to the supported minimum and rate-limited cap", () => {
+    expect(
+      decideRetry({ retryClass: "rate_limited", attempts: 1, maxAttempts: 10, retryAfterMs: 0 }),
+    ).toEqual({ action: "retry", delayMs: MIN_RETRY_DELAY_MS });
+    expect(
+      decideRetry({ retryClass: "rate_limited", attempts: 1, maxAttempts: 10, retryAfterMs: Infinity }),
+    ).toEqual({ action: "retry", delayMs: 10_000 });
+    expect(
+      decideRetry({ retryClass: "rate_limited", attempts: 1, maxAttempts: 10, retryAfterMs: MAX_RATE_LIMITED_RETRY_DELAY_MS * 2 }),
+    ).toEqual({ action: "retry", delayMs: MAX_RATE_LIMITED_RETRY_DELAY_MS });
+  });
+
+  it.each([-1, Number.NaN, Number.POSITIVE_INFINITY])("ignores invalid retry hint %s", (retryAfterMs) => {
+    expect(
+      decideRetry({ retryClass: "rate_limited", attempts: 1, maxAttempts: 10, retryAfterMs }, () => 0.5),
+    ).toEqual({ action: "retry", delayMs: 5_000 });
+  });
+
+  it("ignores handler hints for transient and fatal jobs", () => {
+    expect(
+      decideRetry({ retryClass: "transient", attempts: 1, maxAttempts: 10, retryAfterMs: 42_000 }, () => 0.5),
+    ).toEqual({ action: "retry", delayMs: 500 });
+    expect(
+      decideRetry({ retryClass: "fatal", attempts: 1, maxAttempts: 10, retryAfterMs: 42_000 }),
+    ).toEqual({ action: "dead_letter" });
+  });
+
+  it("reads only finite non-negative retryAfterMs values from thrown errors", () => {
+    expect(getRetryAfterMs(Object.assign(new Error("limited"), { retryAfterMs: 12_000 }))).toBe(12_000);
+    expect(getRetryAfterMs(new Error("ordinary failure"))).toBeUndefined();
+    expect(getRetryAfterMs({ retryAfterMs: -1 })).toBeUndefined();
+    expect(getRetryAfterMs({ retryAfterMs: Number.NaN })).toBeUndefined();
+    expect(getRetryAfterMs(null)).toBeUndefined();
   });
 });

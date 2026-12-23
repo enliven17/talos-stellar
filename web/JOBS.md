@@ -108,6 +108,12 @@ floor (never retry immediately):
 | `rate_limited` | upstream 429 / throttling | 10s | 15 min |
 | `fatal` | bad input, auth failure — won't resolve on retry | — | dead-letters on the first failure |
 
+For a `rate_limited` job, a handler can attach a numeric `retryAfterMs` hint
+to the thrown error (for example, from an upstream `Retry-After` response).
+Finite, non-negative hints override jitter and are clamped to 250ms–15 minutes.
+Invalid hints are ignored; other retry classes keep their existing backoff.
+For example: `throw Object.assign(new Error("upstream rate limited"), { retryAfterMs: 30_000 })`.
+
 `maxAttempts` (default `JOBS_DEFAULT_MAX_ATTEMPTS`, 8) is the ceiling for
 `transient`/`rate_limited`; `fatal` ignores it and always dead-letters
 immediately.
