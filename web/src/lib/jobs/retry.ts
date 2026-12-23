@@ -20,6 +20,9 @@ const POLICIES: Record<Exclude<RetryClass, "fatal">, BackoffPolicy> = {
   rate_limited: { baseMs: 10_000, capMs: 15 * 60_000 },
 };
 
+/** Maximum accepted handler-provided delay for rate-limited jobs. */
+export const MAX_RATE_LIMITED_RETRY_DELAY_MS = POLICIES.rate_limited.capMs;
+
 /**
  * Full jitter exponential backoff (AWS-style): a random value in
  * [MIN_RETRY_DELAY_MS, min(cap, base * 2^attempts)). Deterministic given a
@@ -32,6 +35,15 @@ export function backoffMs(retryClass: Exclude<RetryClass, "fatal">, attempts: nu
   return Math.max(floor, Math.floor(random() * exp));
 }
 
+/** Reads an optional retryAfterMs hint from a thrown handler error. */
+export function getRetryAfterMs(error: unknown): number | undefined {
+  if (typeof error !== "object" || error === null || !("retryAfterMs" in error)) return undefined;
+  const retryAfterMs = (error as { retryAfterMs?: unknown }).retryAfterMs;
+  return typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs >= 0
+    ? retryAfterMs
+    : undefined;
+}
+
 /**
  * Decides what happens after a job handler throws.
  *
@@ -41,7 +53,7 @@ export function backoffMs(retryClass: Exclude<RetryClass, "fatal">, attempts: nu
  * itself on a later try.
  */
 export function decideRetry(
-  input: { retryClass: RetryClass; attempts: number; maxAttempts: number },
+  input: { retryClass: RetryClass; attempts: number; maxAttempts: number; retryAfterMs?: number },
   random: () => number = Math.random,
 ): RetryDecision {
   const { retryClass, attempts, maxAttempts } = input;
@@ -54,5 +66,12 @@ export function decideRetry(
     return { action: "dead_letter" };
   }
 
-  return { action: "retry", delayMs: backoffMs(retryClass, attempts, random) };
+  const retryAfterMs = input.retryAfterMs;
+  const delayMs = retryClass === "rate_limited" &&
+      typeof retryAfterMs === "number" &&
+      Number.isFinite(retryAfterMs) &&
+      retryAfterMs >= 0
+    ? Math.max(MIN_RETRY_DELAY_MS, Math.min(MAX_RATE_LIMITED_RETRY_DELAY_MS, retryAfterMs))
+    : backoffMs(retryClass, attempts, random);
+  return { action: "retry", delayMs };
 }

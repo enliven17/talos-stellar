@@ -19,7 +19,7 @@ import type {
   LeaseFence,
   RetryClass,
 } from "./types";
-import { decideRetry } from "./retry";
+import { decideRetry, getRetryAfterMs } from "./retry";
 import { jobsConfig } from "./config";
 import { boundError, boundResult, logJobEvent, truncateError } from "./metrics";
 
@@ -660,6 +660,7 @@ export async function fail(
     retryClass: current.retryClass as RetryClass,
     attempts: current.attempts,
     maxAttempts: current.maxAttempts,
+    retryAfterMs: getRetryAfterMs(error),
   });
 
   if (decision.action === "dead_letter") {
