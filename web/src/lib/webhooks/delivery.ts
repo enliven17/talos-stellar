@@ -28,6 +28,7 @@ import { isSubscriptionDestinationVerified } from "./verification";
 import {
   BACKOFF_BASE_MS,
   BACKOFF_MAX_MS,
+  RETRY_AFTER_MAX_MS,
   DEFAULT_LEASE_TTL_SECONDS,
   DEFAULT_MAX_ATTEMPTS,
   DELIVERY_TIMEOUT_MS,
@@ -58,6 +59,99 @@ export interface DeliveryResult {
   status: "pending" | "delivered" | "failed" | "dead_letter";
   attempts: number;
   lastStatusCode: number | null;
+}
+
+/**
+ * How one delivery attempt's outcome is treated.
+ *
+ * - `delivered`: 2xx/3xx; the receiver accepted the event.
+ * - `retryable`: transport error, 5xx, 408 Request Timeout or 429 Too Many
+ *   Requests; the attempt is retried with backoff until max attempts.
+ * - `terminal`: any other 4xx; the receiver rejected the event, so retrying
+ *   cannot help. Kept as a completed (`delivered`) row, as before.
+ */
+export type DeliveryOutcome = "delivered" | "retryable" | "terminal";
+
+export interface DeliveryClassification {
+  outcome: DeliveryOutcome;
+  /**
+   * Stable machine-readable label recorded in the delivery row's `last_error`
+   * for every non-delivered outcome, e.g. `http_429_retryable`,
+   * `http_404_terminal`, `http_503_retryable` or `network_error_retryable`.
+   * `null` for delivered attempts.
+   */
+  classification: string | null;
+}
+
+/** 4xx statuses that mean "try again later" rather than "rejected". */
+export const RETRYABLE_CLIENT_STATUS_CODES: ReadonlySet<number> = new Set([408, 429]);
+
+/** Classify the HTTP status (or transport failure) of one delivery attempt. */
+export function classifyDeliveryStatus(statusCode: number | null | undefined): DeliveryClassification {
+  if (statusCode === null || statusCode === undefined || !Number.isInteger(statusCode) || statusCode <= 0) {
+    return { outcome: "retryable", classification: "network_error_retryable" };
+  }
+  if (statusCode >= 200 && statusCode < 400) {
+    return { outcome: "delivered", classification: null };
+  }
+  if (RETRYABLE_CLIENT_STATUS_CODES.has(statusCode) || statusCode >= 500 || statusCode < 200) {
+    return { outcome: "retryable", classification: `http_${statusCode}_retryable` };
+  }
+  return { outcome: "terminal", classification: `http_${statusCode}_terminal` };
+}
+
+/**
+ * Parse a `Retry-After` header value into a delay in milliseconds.
+ *
+ * Accepts delta-seconds (`"120"`) or an HTTP-date. Returns `null` when the
+ * header is absent or unparseable; dates in the past yield `0`. The result is
+ * clamped to `maxMs` so a receiver cannot postpone a delivery indefinitely.
+ */
+export function parseRetryAfterMs(
+  value: string | null | undefined,
+  nowMs: number = Date.now(),
+  maxMs: number = RETRY_AFTER_MAX_MS,
+): number | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+
+  let delayMs: number;
+  if (/^\d+$/.test(trimmed)) {
+    delayMs = Number(trimmed) * 1000;
+  } else {
+    // Every HTTP-date form (IMF-fixdate, RFC 850, asctime) starts with a day
+    // name; requiring it stops Date.parse from accepting values like "1.5".
+    if (!/^[A-Za-z]{3}/.test(trimmed)) return null;
+    const at = Date.parse(trimmed);
+    if (Number.isNaN(at)) return null;
+    delayMs = at - nowMs;
+  }
+  if (!Number.isFinite(delayMs)) return maxMs;
+  return Math.min(Math.max(delayMs, 0), maxMs);
+}
+
+/**
+ * Next attempt time for a retryable failure.
+ *
+ * Uses exponential backoff; for 408/429 a valid `Retry-After` from the
+ * receiver is honoured as a lower bound (bounded by `WEBHOOK_RETRY_AFTER_MAX_MS`),
+ * so the delivery never retries sooner than the receiver asked.
+ */
+export function scheduleRetry(
+  attempt: number,
+  statusCode: number | null | undefined,
+  retryAfter: string | null | undefined,
+  nowMs: number = Date.now(),
+): Date {
+  const backoff = calculateBackoff(attempt, nowMs);
+  if (statusCode === null || statusCode === undefined || !RETRYABLE_CLIENT_STATUS_CODES.has(statusCode)) {
+    return backoff;
+  }
+  const retryAfterMs = parseRetryAfterMs(retryAfter, nowMs);
+  if (retryAfterMs === null) return backoff;
+  const requested = nowMs + retryAfterMs;
+  return requested > backoff.getTime() ? new Date(requested) : backoff;
 }
 
 // ─── Event emission ──────────────────────────────────────────────
@@ -261,6 +355,7 @@ export async function attemptDelivery(
   const startTime = Date.now();
   let statusCode: number | null = null;
   let responseBody: string | null = null;
+  let retryAfter: string | null = null;
   let error: string | null = null;
 
   try {
@@ -281,6 +376,7 @@ export async function attemptDelivery(
 
     clearTimeout(timeoutId);
     statusCode = response.status;
+    retryAfter = response.headers?.get?.("retry-after") ?? null;
     responseBody = await readBoundedResponseBody(response, MAX_RESPONSE_BYTES).catch(() => null);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -289,17 +385,19 @@ export async function attemptDelivery(
 
   const durationMs = Date.now() - startTime;
 
-  // Determine if delivery was successful
-  const isSuccess = statusCode !== null && statusCode >= 200 && statusCode < 500;
+  // 2xx/3xx delivered; other 4xx terminal (completed, not retried);
+  // 408/429, 5xx and transport errors retryable.
+  const { outcome, classification } = classifyDeliveryStatus(statusCode);
   const newAttempts = claimed.attempts + 1;
 
-  if (isSuccess) {
+  if (outcome !== "retryable") {
     await db
       .update(tlsWebhookDeliveries)
       .set({
         status: "delivered",
         attempts: newAttempts,
         lastStatusCode: statusCode,
+        lastError: classification,
         responseBody: responseBody,
         lastAttemptAt: new Date(),
         completedAt: new Date(),
@@ -319,8 +417,9 @@ export async function attemptDelivery(
         statusCode,
         durationMs,
         attempts: newAttempts,
+        classification,
       },
-      "webhook_delivered",
+      outcome === "terminal" ? "webhook_delivery_rejected" : "webhook_delivered",
     );
 
     return {
@@ -338,7 +437,7 @@ export async function attemptDelivery(
       : "failed";
 
     const nextAttemptAt = newStatus === "failed"
-      ? calculateBackoff(newAttempts)
+      ? scheduleRetry(newAttempts, statusCode, retryAfter)
       : null;
 
     await db
@@ -347,7 +446,8 @@ export async function attemptDelivery(
         status: newStatus,
         attempts: newAttempts,
         lastStatusCode: statusCode,
-        lastError: error,
+        // Transport errors keep their (redacted) message; HTTP failures record the classification.
+        lastError: error ?? classification,
         responseBody,
         lastAttemptAt: new Date(),
         nextAttemptAt,
@@ -367,6 +467,7 @@ export async function attemptDelivery(
         subscriptionId: subscription.id,
         statusCode,
         error,
+        classification,
         attempts: newAttempts,
         nextAttemptAt,
       },
@@ -473,14 +574,14 @@ async function markDeliveryFailed(
 /**
  * Calculate the next retry time using exponential backoff with jitter.
  */
-export function calculateBackoff(attempt: number): Date {
+export function calculateBackoff(attempt: number, nowMs: number = Date.now()): Date {
   const delay = Math.min(
     BACKOFF_BASE_MS * Math.pow(2, attempt - 1),
     BACKOFF_MAX_MS,
   );
   // Add ±25% jitter
   const jitter = delay * (0.75 + Math.random() * 0.5);
-  return new Date(Date.now() + jitter);
+  return new Date(nowMs + jitter);
 }
 
 /**
