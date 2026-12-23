@@ -44,8 +44,10 @@ The webhook delivery system enables TALOS agents to send signed event notificati
    - Accepts `fencingToken`, `statusCode`, optional `error`/`responseBody`, and optional `attempt`
    - Binds acknowledgements to the delivery attempt: if `attempt` is provided and does not match the delivery's current `attempts` count (`attempt < delivery.attempts` returns `Stale attempt acknowledgement`; `attempt > delivery.attempts` returns `Attempt mismatch`), the acknowledgement is rejected with HTTP `409 Conflict`, preserving the active lease and status intact
    - Applies the update atomically guarded by `(id, fencingToken, attempts)` so concurrent advancement between read and write also returns HTTP `409 Conflict` without mutating the newer attempt
-   - On success (2xx/3xx/4xx): marks delivery as `delivered` and releases the lease
-   - On failure (5xx/network error): increments attempt count, schedules retry with exponential backoff, or moves to `dead_letter` when max attempts are exhausted, and releases the lease
+   - On success (2xx/3xx): marks delivery as `delivered` and releases the lease
+   - On a terminal client error (any 4xx except 408 and 429): the receiver rejected the event, so it is not retried; the row is completed as `delivered` (unchanged behaviour) with `last_error = "http_<code>_terminal"`
+   - On a retryable failure (408 Request Timeout, 429 Too Many Requests, 5xx or network error): increments attempt count, schedules a retry with exponential backoff, or moves to `dead_letter` when max attempts are exhausted, and releases the lease. HTTP failures record `last_error = "http_<code>_retryable"`; transport errors keep their redacted error message
+   - For 408 and 429, a `Retry-After` header (delta-seconds or HTTP-date) is honoured as a lower bound on the next attempt time, clamped to `WEBHOOK_RETRY_AFTER_MAX_MS`. Missing or unparseable values fall back to normal backoff. Workers reporting results through `POST /api/webhooks/deliveries/:id/result` may pass the header value as the optional `retryAfter` field
 
 ---
 
@@ -116,6 +118,7 @@ All configuration is via environment variables:
 | `WEBHOOK_DEFAULT_MAX_ATTEMPTS` | `5` | Delivery retry limit |
 | `WEBHOOK_BACKOFF_BASE_MS` | `1000` | Exponential backoff base (ms) |
 | `WEBHOOK_BACKOFF_MAX_MS` | `60000` | Backoff ceiling (ms) |
+| `WEBHOOK_RETRY_AFTER_MAX_MS` | `900000` | Cap on a receiver's `Retry-After` for 408/429 responses (ms, 1000–86400000) |
 | `WEBHOOK_DELIVERY_TIMEOUT_MS` | `10000` | HTTP request timeout (ms) |
 | `WEBHOOK_MAX_PAYLOAD_BYTES` | `64000` | Maximum payload size (bytes) |
 | `WEBHOOK_MAX_RESPONSE_BYTES` | `10000` | Maximum response-body capture size (bytes) |
@@ -247,7 +250,7 @@ DROP TABLE IF EXISTS tls_webhook_subscriptions;
 
 5. **Exact-match event routing**: Event type matching uses PostgreSQL's `ANY()` function. Subscriptions must specify exact event type strings.
 
-6. **No delivery receipt verification**: The system considers any HTTP 2xx–4xx response as successful. It does not verify the response body contains an expected acknowledgement.
+6. **No delivery receipt verification**: The system considers any HTTP 2xx–3xx response as delivered, and any 4xx other than 408/429 as a terminal rejection that is not retried. It does not verify the response body contains an expected acknowledgement.
 
 ---
 
@@ -259,6 +262,7 @@ Key metrics available via structured logging (log level and message):
 |-------------|-------|------|
 | `webhook_deliveries_created` | info | Delivery records created |
 | `webhook_delivered` | info | Delivery succeeded |
+| `webhook_delivery_rejected` | info | Receiver answered a terminal 4xx; not retried |
 | `webhook_delivery_failed` | warn | Delivery failed (retryable) |
 | `webhook_dead_letter` | error | Max retries exhausted |
 | `webhook_secret_encrypt_failed` | error | Encryption key missing/invalid |

@@ -13,7 +13,7 @@ import { eq, and } from "drizzle-orm";
 import { logger } from "@/lib/logger";
 import { z } from "zod/v4";
 import { DEFAULT_MAX_ATTEMPTS } from "@/lib/webhooks/config";
-import { calculateBackoff } from "@/lib/webhooks/delivery";
+import { classifyDeliveryStatus, scheduleRetry } from "@/lib/webhooks/delivery";
 
 async function resolveCallerTalos(request: NextRequest): Promise<string | null> {
   const authHeader = request.headers.get("authorization");
@@ -34,6 +34,8 @@ const submitResultSchema = z.object({
   responseBody: z.string().max(1024).nullable().optional(),
   fencingToken: z.number().int().nonnegative(),
   attempt: z.number().int().nonnegative().optional(),
+  /** Receiver's `Retry-After` header, honoured (bounded) for 408/429. */
+  retryAfter: z.string().max(100).nullable().optional(),
 });
 
 async function _POST(
@@ -55,7 +57,7 @@ async function _POST(
       return Response.json({ error: "Invalid request body" }, { status: 400 });
     }
 
-    const { statusCode, error, responseBody, fencingToken, attempt } = body;
+    const { statusCode, error, responseBody, fencingToken, attempt, retryAfter } = body;
 
     // Fetch the current delivery
     const delivery = await db
@@ -97,16 +99,17 @@ async function _POST(
       );
     }
 
-    const sc = statusCode ?? 0;
-    const isSuccess = sc >= 200 && sc < 500;
+    const { outcome, classification } = classifyDeliveryStatus(statusCode);
     const newAttempts = delivery.attempts + 1;
-    const newStatus = isSuccess
+    const newStatus = outcome !== "retryable"
       ? "delivered"
       : newAttempts >= (delivery.maxAttempts || DEFAULT_MAX_ATTEMPTS)
         ? "dead_letter"
         : "failed";
 
-    const nextAttemptAt = newStatus === "failed" ? calculateBackoff(newAttempts) : null;
+    const nextAttemptAt = newStatus === "failed"
+      ? scheduleRetry(newAttempts, statusCode, retryAfter)
+      : null;
 
     const [updated] = await db
       .update(tlsWebhookDeliveries)
@@ -114,7 +117,7 @@ async function _POST(
         status: newStatus,
         attempts: newAttempts,
         lastStatusCode: statusCode,
-        lastError: error ?? null,
+        lastError: error ?? classification,
         responseBody: responseBody ?? null,
         lastAttemptAt: new Date(),
         nextAttemptAt,

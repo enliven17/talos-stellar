@@ -105,6 +105,17 @@ export const BACKOFF_MAX_MS = parsePositiveIntEnv(
   { min: 1, max: 86_400_000 },
 );
 
+/**
+ * Upper bound (ms) on a receiver's `Retry-After` when scheduling the next
+ * attempt for a 408 or 429 response. Longer requests are clamped to this value
+ * so a receiver cannot park a delivery indefinitely.
+ */
+export const RETRY_AFTER_MAX_MS = parsePositiveIntEnv(
+  "WEBHOOK_RETRY_AFTER_MAX_MS",
+  900_000,
+  { min: 1_000, max: 86_400_000 },
+);
+
 /** HTTP request timeout (ms) for outbound webhook delivery. */
 export const DELIVERY_TIMEOUT_MS = parsePositiveIntEnv(
   "WEBHOOK_DELIVERY_TIMEOUT_MS",
