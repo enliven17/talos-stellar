@@ -20,6 +20,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useWallet } from "@/components/wallet-gate";
 import { AgentLifecycleChecklist } from "@/components/agent-lifecycle-checklist";
 import type { LifecycleChecklist } from "@/lib/governance/lifecycle";
+import { createLifecycleProofMessage } from "@/lib/governance/lifecycle-proof";
 
 type LifecycleState =
   | "proposed"
@@ -295,7 +296,7 @@ export function AgentLifecyclePanel({ talosId }: { talosId: string }) {
 
         // The signed message binds the agent, the action, and a timestamp, so a
         // captured signature cannot be replayed for a different transition.
-        const message = `talos:${talosId}:lifecycle:${action}:${network}:${Date.now()}`;
+        const message = createLifecycleProofMessage(talosId, action, network);
         const signature = await signMessage(message);
         if (walletIdentityRef.current !== requestIdentity) {
           setError({
@@ -346,7 +347,7 @@ export function AgentLifecyclePanel({ talosId }: { talosId: string }) {
         setConfirmText("");
       }
     },
-    [address, snapshot, walletIdentity, refreshAddress, talosId, signMessage, load],
+    [address, snapshot, walletIdentity, refreshAddress, talosId, network, signMessage, load],
   );
 
   const onActionClick = useCallback(
