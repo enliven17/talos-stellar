@@ -27,7 +27,9 @@ import {
   type GovernanceRole,
   type LifecycleActor,
 } from "@/lib/governance/lifecycle";
+import { verifyLifecycleProofMessage } from "@/lib/governance/lifecycle-proof";
 import { assertPrerequisites, parseLifecyclePayload } from "@/lib/governance/payloads";
+import { STELLAR_NETWORK } from "@/lib/stellar-config";
 import { databaseEffects } from "@/lib/governance/effects";
 import { submitProvisioningJob, workflowFor } from "@/lib/governance/provisioning";
 import { parseLimit } from "@/lib/parse-limit";
@@ -67,14 +69,19 @@ async function verifySignature(
   message: string,
   signature: string,
   talosId: string,
+  action: string,
 ): Promise<void> {
-  // Binding the agent id into the signed message stops a signature collected
-  // for one agent from being replayed against another.
-  if (!message.includes(talosId)) {
-    throw new LifecycleError(
-      "LIFECYCLE_UNAUTHORIZED",
-      "Signature message must contain the TALOS ID",
-    );
+  // The signed message must name this agent, the exact transition requested,
+  // this deployment's Stellar network, and a fresh timestamp. A signature
+  // collected for another owner action, another transition, another network,
+  // or long ago is rejected before the signature itself is checked.
+  const proof = verifyLifecycleProofMessage(message, {
+    talosId,
+    action,
+    network: STELLAR_NETWORK,
+  });
+  if (!proof.ok) {
+    throw new LifecycleError("LIFECYCLE_UNAUTHORIZED", proof.message, { reason: proof.reason });
   }
 
   try {
@@ -243,7 +250,8 @@ async function _POST(request: NextRequest, { params }: { params: Promise<{ id: s
     const agent = await loadAgent(id);
     if (!agent) return Response.json({ error: "TALOS not found" }, { status: 404 });
 
-    await verifySignature(address, message, signature, id);
+    const requestedAction = typeof body.action === "string" ? body.action : "";
+    await verifySignature(address, message, signature, id, requestedAction);
 
     const actor: LifecycleActor = { id: address, roles: rolesFor(address, agent) };
     if (actor.roles.length === 0) {

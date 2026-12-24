@@ -96,7 +96,7 @@ rather than presenting an old snapshot as current.
     "expectedState": "active"
   },
   "address": "G...",          // the signer
-  "message": "talos:<id>:lifecycle:retire:<ts>",  // must contain the agent id
+  "message": "talos:<id>:lifecycle:retire:<network>:<unixMillis>",
   "signature": "<base64 ed25519>"
 }
 ```
@@ -104,9 +104,31 @@ rather than presenting an old snapshot as current.
 Durable actions return `202` with a `jobId`; the client polls `GET` for
 progress. Inline actions return `200` with the settled state.
 
-Request bodies are capped at 16 KiB. The signed message must contain the agent
-id, which prevents a signature collected for one agent from being replayed
-against another.
+Request bodies are capped at 16 KiB.
+
+The signed message is a lifecycle proof with exactly this shape (built by
+`createLifecycleProofMessage` in `web/src/lib/governance/lifecycle-proof.ts`):
+
+```
+talos:<talosId>:lifecycle:<action>:<network>:<unixMillis>
+```
+
+The request is rejected with `403 LIFECYCLE_UNAUTHORIZED` before the signature
+is checked unless all of these hold. `details.reason` names the failed check:
+
+| Check | `details.reason` |
+|---|---|
+| The message matches the format above | `malformed` |
+| `<talosId>` is the agent in the URL | `wrong-talos` |
+| `<action>` equals the request's `action` | `wrong-action` |
+| `<network>` is this deployment's Stellar network (`testnet` or `mainnet`) | `wrong-network` |
+| `<unixMillis>` is no more than 5 minutes old | `stale` |
+| `<unixMillis>` is no more than 60 seconds in the future | `future-dated` |
+
+This stops a signature collected for another agent, another owner action,
+another lifecycle transition or another network, or an old signature, from
+authorizing a transition. Role resolution (creator, operator, governance) is
+unchanged.
 
 ### Lifecycle reasons
 
