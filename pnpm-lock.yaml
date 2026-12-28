@@ -67,8 +67,8 @@ importers:
         specifier: 16.5.3
         version: 16.5.3(@babel/core@7.29.0(supports-color@10.2.2))(@opentelemetry/api@1.10.0)(@playwright/test@1.66.1)(@types/node@26.6.12)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       openai:
-        specifier: ^7.79.0
-        version: 7.79.0(undici@8.14.1)(zod@4.6.7)
+        specifier: ^7.82.1
+        version: 7.82.1(undici@8.14.1)(zod@4.6.7)
       pg:
         specifier: ^8.23.1
         version: 8.23.1
@@ -5066,8 +5066,8 @@ packages:
   once@1.4.0:
     resolution: {integrity: sha512-lNaJgI+2Q5URQBkccEKHTQOPaXdUxnZZElQTZY0MFUAuaEqe1E+Nyvgdz/aIyNi6Z9MzO5dv1H8n58/GELp3+w==}
 
-  openai@7.79.0:
-    resolution: {integrity: sha512-7xnV6rv/rJjkCcC2KfMWVWAbsDP3n0nWm3z7AtJuigaCYBevxvTtQt5l/G+PC18hbG5fUVl3G/tHActX2SFpFA==}
+  openai@7.82.1:
+    resolution: {integrity: sha512-wp8iUrN4FgrT591fiB1LRBJ8DA30R3cO2CfCpBoARePYtbtVz4u3jTTqY7q5FRdC2w/ZK8fpRPDBn2ZhjfOEtA==}
     engines: {node: '>=22.0.0'}
     peerDependencies:
       '@aws-sdk/credential-provider-node': '>=3.972.0 <4'
@@ -5477,6 +5477,7 @@ packages:
 
   rpc-websockets@9.3.8:
     resolution: {integrity: sha512-7r+fm4tSJmLf9GvZfL1DJ1SJwpagpp6AazqM0FUaeV7CA+7+NYINSk1syWa4tU/6OF2CyBicLtzENGmXRJH6wQ==}
+    deprecated: This version is deprecated. Please upgrade to rpc-websockets@10.
 
   run-parallel@1.2.0:
     resolution: {integrity: sha512-5l4VyZR86LZ/lDxZTR6jqL8AFE2S0IFLMP26AbjsLVADxHdhB/c0GUsH+y39UfCi3dzz8OlQuPmnaJOMoDHQBA==}
@@ -12126,7 +12127,7 @@ snapshots:
     dependencies:
       wrappy: 1.0.2
 
-  openai@7.79.0(undici@8.14.1)(zod@4.6.7):
+  openai@7.82.1(undici@8.14.1)(zod@4.6.7):
     optionalDependencies:
       undici: 8.14.1
       zod: 4.6.7
